@@ -630,3 +630,65 @@ async fn refund_timeout_before_commit_reconcile_not_found_and_safe_retry() {
     assert_eq!(retry_body["status"], "SUCCEEDED");
     assert_eq!(ctx.payment_gateway.committed_refund_count(), 1);
 }
+
+#[tokio::test]
+async fn workflow_status_endpoint_enforces_auth_rbac_and_returns_404_when_temporal_disabled() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let support_hash =
+        PasswordService::hash_password(&SecretString::from("Support123!".to_owned())).unwrap();
+    ctx.users
+        .create(
+            "support@example.com",
+            &support_hash,
+            UserRole::CustomerSupport,
+        )
+        .await
+        .unwrap();
+
+    // Missing JWT -> 401
+    let (unauth_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/workflows/refund-U-DEMO-CUSTOMER-active/status",
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unauth_st, StatusCode::UNAUTHORIZED);
+
+    // CustomerSupport -> 403
+    let support_tok = login_as(&router, "support@example.com", "Support123!")
+        .await
+        .unwrap();
+    let (forbidden_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/workflows/refund-U-DEMO-CUSTOMER-active/status",
+        Some(&support_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden_st, StatusCode::FORBIDDEN);
+
+    // RefundReviewer with RecordingWorkflowDispatcher -> 404
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (not_found_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/workflows/refund-U-DEMO-CUSTOMER-active/status",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(not_found_st, StatusCode::NOT_FOUND);
+}

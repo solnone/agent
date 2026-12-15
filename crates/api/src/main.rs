@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use api::{RecordingWorkflowDispatcher, build_router, state::AppState};
+use api::{
+    RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher, build_router,
+    state::AppState,
+};
 use domain::{LineNotifier, RefundPolicyConfig};
 use infrastructure::{
     AppConfig, AppEnvironment, HttpLineNotifier, JwtService, MockLineNotifier, MockPaymentGateway,
@@ -16,6 +19,7 @@ use migration::{Migrator, MigratorTrait};
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tracing::info;
+use workflows::connect_temporal_client;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -60,6 +64,26 @@ async fn main() -> anyhow::Result<()> {
     let jwt_service =
         JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
 
+    let workflow_dispatcher: Arc<dyn WorkflowDispatcher> = if config.temporal_enabled {
+        let client =
+            connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
+                .await
+                .context("failed to connect API to Temporal")?;
+        info!(
+            temporal_target = %config.temporal_target_url,
+            namespace = %config.temporal_namespace,
+            task_queue = %config.temporal_task_queue,
+            "connected API WorkflowDispatcher to Temporal"
+        );
+        Arc::new(TemporalWorkflowDispatcher::new(
+            client,
+            config.temporal_task_queue.clone(),
+        ))
+    } else {
+        info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
+        Arc::new(RecordingWorkflowDispatcher::new())
+    };
+
     let state = AppState {
         users,
         orders,
@@ -70,7 +94,7 @@ async fn main() -> anyhow::Result<()> {
         audit_logs: Arc::new(PgAuditLogRepository::new(db)),
         payment_gateway: Arc::new(MockPaymentGateway::new()),
         line_notifier,
-        workflow_dispatcher: Arc::new(RecordingWorkflowDispatcher::new()),
+        workflow_dispatcher,
         jwt_service,
         policy: RefundPolicyConfig::default(),
         line_channel_secret: config.line_channel_secret,

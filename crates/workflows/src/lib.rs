@@ -1,12 +1,25 @@
-//! Role 2: Durable Workflow Engine powered by Temporal Rust SDK.
+//! Role 2: Durable Workflow Engine powered by `Temporal` Rust SDK.
 //!
 //! Orchestrates refund lifecycle states, customer clarification signals,
 //! human-in-the-loop approval updates, SLA timers, and timeout reconciliation.
 
-/// Default Temporal task queue name for refund workflows and activities.
+pub mod activities;
+pub mod client;
+pub mod refund_workflow;
+pub mod types;
+
+pub use activities::RefundActivities;
+pub use client::connect_temporal_client;
+pub use refund_workflow::RefundWorkflow;
+pub use types::{
+    CustomerMessageSignal, HumanDecisionAck, HumanDecisionUpdate, RefundWorkflowInput,
+    RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
+};
+
+/// Default `Temporal` task queue name for refund workflows and activities.
 pub const REFUND_TASK_QUEUE: &str = "refund-workflow-queue";
 
-/// Builds the deterministic Temporal workflow ID for a customer refund session.
+/// Builds the deterministic `Temporal` workflow ID for a customer refund session.
 #[must_use]
 pub fn deterministic_refund_workflow_id(customer_line_id: &str, session_key: &str) -> String {
     format!("refund-{customer_line_id}-{session_key}")

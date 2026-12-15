@@ -1,13 +1,20 @@
-//! Workflow engine dispatch port decoupling HTTP ingress from Temporal implementation.
+//! Workflow engine dispatch port decoupling HTTP ingress from `Temporal` implementation.
 
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use domain::{ApprovalDecisionKind, DomainError};
+use temporalio_client::{
+    Client, WorkflowExecuteUpdateOptions, WorkflowIdReusePolicy, WorkflowQueryOptions,
+    WorkflowStartOptions, errors::WorkflowQueryError,
+};
 use uuid::Uuid;
-use workflows::deterministic_refund_workflow_id;
+use workflows::{
+    CustomerMessageSignal, HumanDecisionUpdate, RefundWorkflow, RefundWorkflowInput,
+    RefundWorkflowTimings, WorkflowStatusSnapshot, deterministic_refund_workflow_id,
+};
 
-/// Port used by HTTP handlers to start/signal workflows and submit human decisions.
+/// Port used by HTTP handlers to start/signal/query workflows and submit human decisions.
 #[async_trait]
 pub trait WorkflowDispatcher: Send + Sync {
     /// Starts (or signals) a customer refund workflow with an incoming LINE message.
@@ -28,6 +35,140 @@ pub trait WorkflowDispatcher: Send + Sync {
         decision: ApprovalDecisionKind,
         note: Option<&str>,
     ) -> Result<(), DomainError>;
+
+    /// Queries the live state of a workflow by `workflow_id`, or returns `Ok(None)` if unavailable.
+    async fn query_status(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowStatusSnapshot>, DomainError>;
+}
+
+/// Live `Temporal` implementation of [`WorkflowDispatcher`].
+#[derive(Clone)]
+pub struct TemporalWorkflowDispatcher {
+    client: Client,
+    task_queue: String,
+    timings: RefundWorkflowTimings,
+}
+
+impl TemporalWorkflowDispatcher {
+    /// Creates a dispatcher targeting `task_queue` using default production workflow timings.
+    pub fn new(client: Client, task_queue: impl Into<String>) -> Self {
+        Self {
+            client,
+            task_queue: task_queue.into(),
+            timings: RefundWorkflowTimings::default(),
+        }
+    }
+
+    /// Overrides durable workflow timers (useful in fast E2E runs).
+    #[must_use]
+    pub const fn with_timings(mut self, timings: RefundWorkflowTimings) -> Self {
+        self.timings = timings;
+        self
+    }
+}
+
+#[async_trait]
+impl WorkflowDispatcher for TemporalWorkflowDispatcher {
+    async fn dispatch_line_message(
+        &self,
+        event_id: &str,
+        customer_line_id: &str,
+        text: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let workflow_id = deterministic_refund_workflow_id(customer_line_id, "active");
+        let start_opts = WorkflowStartOptions::new(self.task_queue.clone(), workflow_id.clone())
+            .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
+            .build();
+
+        let workflow_input = RefundWorkflowInput {
+            customer_line_id: customer_line_id.to_owned(),
+            trace_id: format!("line-{event_id}"),
+            timings: self.timings.clone(),
+        };
+        let signal_input = CustomerMessageSignal {
+            event_id: event_id.to_owned(),
+            text: text.to_owned(),
+            reply_token: reply_token.map(str::to_owned),
+        };
+
+        self.client
+            .signal_with_start_workflow(
+                RefundWorkflow::run,
+                workflow_input,
+                RefundWorkflow::customer_message,
+                signal_input,
+                start_opts,
+            )
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!(
+                    "failed to signal_with_start Temporal workflow {workflow_id}: {err}"
+                ))
+            })?;
+
+        Ok(workflow_id)
+    }
+
+    async fn dispatch_human_decision(
+        &self,
+        workflow_id: &str,
+        task_id: Uuid,
+        actor_id: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<&str>,
+    ) -> Result<(), DomainError> {
+        let handle = self
+            .client
+            .get_workflow_handle::<RefundWorkflow>(workflow_id);
+        let opts = WorkflowExecuteUpdateOptions::builder()
+            .update_id(format!("human-decision-{task_id}"))
+            .build();
+
+        let update = HumanDecisionUpdate {
+            task_id,
+            actor_id,
+            decision,
+            note: note.map(str::to_owned),
+        };
+
+        handle
+            .execute_update(RefundWorkflow::submit_human_decision, update, opts)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!(
+                    "failed to execute Temporal approval update on {workflow_id}: {err}"
+                ))
+            })?;
+
+        Ok(())
+    }
+
+    async fn query_status(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowStatusSnapshot>, DomainError> {
+        let handle = self
+            .client
+            .get_workflow_handle::<RefundWorkflow>(workflow_id);
+
+        match handle
+            .query(
+                RefundWorkflow::get_status,
+                (),
+                WorkflowQueryOptions::default(),
+            )
+            .await
+        {
+            Ok(snapshot) => Ok(Some(snapshot)),
+            Err(WorkflowQueryError::NotFound(_)) => Ok(None),
+            Err(err) => Err(DomainError::Infrastructure(format!(
+                "failed to query Temporal workflow {workflow_id}: {err}"
+            ))),
+        }
+    }
 }
 
 /// Recorded workflow message dispatch event for tests and local non-Temporal operation.
@@ -50,7 +191,7 @@ pub struct DispatchedHumanDecision {
     pub note: Option<String>,
 }
 
-/// Thread-safe recording dispatcher used in Phase 2 contract tests and before Phase 4 Temporal wiring.
+/// Thread-safe recording dispatcher used in Phase 2 contract tests and when `Temporal` is disabled.
 #[derive(Debug, Default, Clone)]
 pub struct RecordingWorkflowDispatcher {
     messages: Arc<Mutex<Vec<DispatchedLineMessage>>>,
@@ -120,5 +261,12 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
             note: note.map(str::to_owned),
         });
         Ok(())
+    }
+
+    async fn query_status(
+        &self,
+        _workflow_id: &str,
+    ) -> Result<Option<WorkflowStatusSnapshot>, DomainError> {
+        Ok(None)
     }
 }

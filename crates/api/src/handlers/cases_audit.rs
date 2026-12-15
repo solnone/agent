@@ -10,6 +10,7 @@ use infrastructure::verify_audit_chain;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
+use workflows::WorkflowStatusSnapshot;
 
 use crate::{
     error::ApiError,
@@ -104,6 +105,84 @@ pub struct AuditLogQuery {
 pub struct AuditVerifyResponse {
     pub valid: bool,
     pub checked_entries: usize,
+}
+
+/// Live `Temporal` workflow state returned by `GET /api/v1/workflows/{workflow_id}/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct WorkflowStatusResponse {
+    pub workflow_id: String,
+    pub customer_line_id: String,
+    pub phase: String,
+    pub case_id: Option<Uuid>,
+    pub approval_task_id: Option<Uuid>,
+    pub order_no: Option<String>,
+    pub requested_amount_minor: Option<i64>,
+    pub currency: Option<String>,
+    pub sla_escalated: bool,
+    pub clarification_turns: u32,
+    pub reconcile_attempts: u32,
+    pub last_message: Option<String>,
+}
+
+impl From<WorkflowStatusSnapshot> for WorkflowStatusResponse {
+    fn from(s: WorkflowStatusSnapshot) -> Self {
+        Self {
+            workflow_id: s.workflow_id,
+            customer_line_id: s.customer_line_id,
+            phase: s.phase.as_str().to_owned(),
+            case_id: s.case_id,
+            approval_task_id: s.approval_task_id,
+            order_no: s.order_no,
+            requested_amount_minor: s.requested_amount_minor,
+            currency: s.currency.map(|c| c.as_str().to_owned()),
+            sla_escalated: s.sla_escalated,
+            clarification_turns: s.clarification_turns,
+            reconcile_attempts: s.reconcile_attempts,
+            last_message: s.last_message,
+        }
+    }
+}
+
+/// Queries live `Temporal` workflow execution status.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workflows/{workflow_id}/status",
+    params(("workflow_id" = String, Path, description = "Deterministic Temporal workflow ID")),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Live workflow status snapshot", body = WorkflowStatusResponse),
+        (status = 403, description = "Forbidden role"),
+        (status = 404, description = "Workflow not found or Temporal disabled")
+    )
+)]
+pub async fn get_workflow_status(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    TraceId(trace_id): TraceId,
+    Path(workflow_id): Path<String>,
+) -> Result<Json<WorkflowStatusResponse>, ApiError> {
+    require_role(
+        &user,
+        &[
+            UserRole::RefundReviewer,
+            UserRole::FinanceApprover,
+            UserRole::Auditor,
+            UserRole::Admin,
+        ],
+        &trace_id,
+    )?;
+
+    let snapshot = state
+        .workflow_dispatcher
+        .query_status(&workflow_id)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        .ok_or_else(|| {
+            ApiError::not_found(format!("workflow '{workflow_id}' not found"))
+                .with_trace_id(&trace_id)
+        })?;
+
+    Ok(Json(WorkflowStatusResponse::from(snapshot)))
 }
 
 /// Fetches a refund case by ID.

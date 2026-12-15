@@ -61,6 +61,7 @@ pub struct AppConfig {
     pub app_env: AppEnvironment,
     pub database_url: SecretString,
     pub api_bind_addr: String,
+    pub temporal_enabled: bool,
     pub temporal_target_url: String,
     pub temporal_namespace: String,
     pub temporal_task_queue: String,
@@ -101,6 +102,8 @@ impl AppConfig {
             "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
         ));
         let api_bind_addr = env_or_default("API_BIND_ADDR", "0.0.0.0:3000");
+        let temporal_enabled =
+            parse_bool_env("TEMPORAL_ENABLED", app_env == AppEnvironment::Production)?;
         let temporal_target_url = env_or_default("TEMPORAL_TARGET_URL", "http://localhost:7233");
         let temporal_namespace = env_or_default("TEMPORAL_NAMESPACE", "default");
         let temporal_task_queue = env_or_default("TEMPORAL_TASK_QUEUE", "refund-workflow-queue");
@@ -158,6 +161,7 @@ impl AppConfig {
             app_env,
             database_url,
             api_bind_addr,
+            temporal_enabled,
             temporal_target_url,
             temporal_namespace,
             temporal_task_queue,

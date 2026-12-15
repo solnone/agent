@@ -31,7 +31,9 @@ use crate::{
 
 pub use handlers::health::HealthResponse;
 pub use state::{AppState as ApiState, InMemoryTestContext};
-pub use workflow_port::{RecordingWorkflowDispatcher, WorkflowDispatcher};
+pub use workflow_port::{
+    RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher,
+};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
@@ -63,6 +65,10 @@ pub fn build_router(state: AppState) -> Router {
             post(approvals::submit_approval_decision),
         )
         .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
+        .route(
+            "/api/v1/workflows/{workflow_id}/status",
+            get(cases_audit::get_workflow_status),
+        )
         .route("/api/v1/audit-logs", get(cases_audit::list_audit_logs))
         .route(
             "/api/v1/audit-logs/verify",

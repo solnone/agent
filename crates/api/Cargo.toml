@@ -23,6 +23,7 @@ migration.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+temporalio-client.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tower.workspace = true
