@@ -66,6 +66,7 @@ const OPS_HTML_TEMPLATE: &str = r#"<!doctype html>
   </div>
   <script>
     let jwtToken = "";
+    const escapeHtml = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
     const out = (v) => { document.getElementById("output").textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2); };
 
     async function login() {
@@ -94,19 +95,22 @@ const OPS_HTML_TEMPLATE: &str = r#"<!doctype html>
         tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無待審核任務</td></tr>';
         return;
       }
-      tbody.innerHTML = data.map(t => `
+      tbody.innerHTML = data.map(t => {
+        const id = escapeHtml(t.id);
+        return `
         <tr>
-          <td><code>${t.id}</code></td>
-          <td><code>${t.case_id}</code></td>
-          <td>${t.required_role}</td>
-          <td>${t.status}</td>
-          <td>${t.sla_due_at}</td>
+          <td><code>${id}</code></td>
+          <td><code>${escapeHtml(t.case_id)}</code></td>
+          <td>${escapeHtml(t.required_role)}</td>
+          <td>${escapeHtml(t.status)}</td>
+          <td>${escapeHtml(t.sla_due_at)}</td>
           <td class="row">
-            <button class="approve" onclick="decide('${t.id}','APPROVE')">核准</button>
-            <button class="reject" onclick="decide('${t.id}','REJECT')">拒絕</button>
-            <button class="info" onclick="decide('${t.id}','REQUEST_INFO')">要求補件</button>
+            <button class="approve" onclick="decide('${id}','APPROVE')">核准</button>
+            <button class="reject" onclick="decide('${id}','REJECT')">拒絕</button>
+            <button class="info" onclick="decide('${id}','REQUEST_INFO')">要求補件</button>
           </td>
-        </tr>`).join("");
+        </tr>`;
+      }).join("");
     }
 
     async function decide(taskId, decision) {

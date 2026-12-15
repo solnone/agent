@@ -2,6 +2,7 @@
 
 pub mod error;
 pub mod handlers;
+pub mod idempotency_guard;
 pub mod middleware;
 pub mod openapi;
 pub mod state;
@@ -10,10 +11,14 @@ pub mod workflow_port;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
+    http::{HeaderName, HeaderValue, Method, header},
     middleware::from_fn,
     routing::{get, post},
 };
-use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
 use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
@@ -72,12 +77,36 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
 
+    let cors = build_cors_layer(&state.cors_allowed_origins);
+
     router
         .layer(from_fn(trace_and_security_headers))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .layer(CorsLayer::permissive())
+        .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    let parsed_origins: Vec<HeaderValue> = allowed_origins
+        .iter()
+        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .collect();
+
+    let layer = CorsLayer::new()
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-request-id"),
+        ]);
+
+    if parsed_origins.is_empty() {
+        layer
+    } else {
+        layer.allow_origin(AllowOrigin::list(parsed_origins))
+    }
 }
 
 #[cfg(test)]

@@ -14,7 +14,6 @@ use domain::{
     GatewayRefundResponse, IdempotencyBeginResult, Money, NewAuditLog, Order, RefundCase,
     RefundCaseStatus, RefundTransaction, RefundTxStatus, UserRole,
 };
-use infrastructure::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -22,6 +21,9 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
+    idempotency_guard::{
+        canonical_request_hash, extract_required_idempotency_key, replay_response,
+    },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
@@ -78,12 +80,7 @@ pub async fn execute_refund(
         &trace_id,
     )?;
     let idem_key = extract_required_idempotency_key(&headers, &trace_id)?;
-
-    let req_bytes = serde_json::to_vec(&req).map_err(|err| {
-        ApiError::bad_request(format!("failed to serialize request: {err}"))
-            .with_trace_id(&trace_id)
-    })?;
-    let req_hash = sha256_hex(&req_bytes);
+    let req_hash = canonical_request_hash(&req, &trace_id)?;
 
     if let IdempotencyBeginResult::Replay {
         response_status,
@@ -99,9 +96,7 @@ pub async fn execute_refund(
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
     {
-        let status = StatusCode::from_u16(u16::try_from(response_status).unwrap_or(200))
-            .unwrap_or(StatusCode::OK);
-        return Ok((status, Json(response_body)).into_response());
+        return Ok(replay_response(response_status, response_body));
     }
 
     match execute_refund_inner(&state, &trace_id, &req).await {
@@ -137,24 +132,62 @@ async fn execute_refund_inner(
     let order = load_order(state, &req.order_no, trace_id).await?;
 
     let provider_key = format!("refund-case-{}", req.case_id);
-    if let Some(existing_tx) = state
+    let pending_tx = if let Some(existing_tx) = state
         .refund_txs
         .find_by_idempotency_key(&provider_key)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
     {
-        return handle_existing_tx(&case, &order, existing_tx, trace_id);
-    }
+        match existing_tx.status {
+            RefundTxStatus::Succeeded => {
+                return Ok(RefundExecutionResponse {
+                    tx_id: existing_tx.id,
+                    case_id: case.id,
+                    provider_idempotency_key: existing_tx.provider_idempotency_key,
+                    status: existing_tx.status.as_str().to_owned(),
+                    provider_tx_id: existing_tx.provider_tx_id,
+                    order_status: order.status.as_str().to_owned(),
+                    reconciliation_outcome: Some("ALREADY_SUCCEEDED".to_owned()),
+                });
+            }
+            RefundTxStatus::UnknownTimeout => {
+                return Err(ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "GATEWAY_TIMEOUT_RECONCILE_REQUIRED",
+                    "previous refund attempt timed out with unknown outcome; call reconcile endpoint first",
+                )
+                .with_trace_id(trace_id)
+                .with_details(json!({
+                    "tx_id": existing_tx.id,
+                    "provider_idempotency_key": existing_tx.provider_idempotency_key,
+                    "reconciliation_required": true,
+                })));
+            }
+            // Safe retry after reconciliation confirmed gateway had no record (NOT_FOUND_SAFE_TO_RETRY).
+            RefundTxStatus::Pending => existing_tx,
+            RefundTxStatus::Failed => {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "CONFLICT",
+                    format!(
+                        "refund transaction {} already failed permanently",
+                        existing_tx.id
+                    ),
+                )
+                .with_trace_id(trace_id));
+            }
+        }
+    } else {
+        order
+            .apply_refund(amount)
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-    order
-        .apply_refund(amount)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
-    let pending_tx = state
-        .refund_txs
-        .create_pending(req.case_id, &provider_key, amount)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+        state
+            .refund_txs
+            .create_pending(req.case_id, &provider_key, amount)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+    };
 
     let gw_req = GatewayRefundRequest {
         provider_idempotency_key: pending_tx.provider_idempotency_key.clone(),
@@ -173,45 +206,6 @@ async fn execute_refund_inner(
         Err(other_gw_err) => {
             on_gateway_error(state, &case, &pending_tx, other_gw_err, trace_id).await
         }
-    }
-}
-
-fn handle_existing_tx(
-    case: &RefundCase,
-    order: &Order,
-    existing_tx: RefundTransaction,
-    trace_id: &str,
-) -> Result<RefundExecutionResponse, ApiError> {
-    match existing_tx.status {
-        RefundTxStatus::Succeeded => Ok(RefundExecutionResponse {
-            tx_id: existing_tx.id,
-            case_id: case.id,
-            provider_idempotency_key: existing_tx.provider_idempotency_key,
-            status: existing_tx.status.as_str().to_owned(),
-            provider_tx_id: existing_tx.provider_tx_id,
-            order_status: order.status.as_str().to_owned(),
-            reconciliation_outcome: Some("ALREADY_SUCCEEDED".to_owned()),
-        }),
-        RefundTxStatus::UnknownTimeout => Err(ApiError::new(
-            StatusCode::GATEWAY_TIMEOUT,
-            "GATEWAY_TIMEOUT_RECONCILE_REQUIRED",
-            "previous refund attempt timed out with unknown outcome; call reconcile endpoint first",
-        )
-        .with_trace_id(trace_id)
-        .with_details(json!({
-            "tx_id": existing_tx.id,
-            "provider_idempotency_key": existing_tx.provider_idempotency_key,
-            "reconciliation_required": true,
-        }))),
-        RefundTxStatus::Pending | RefundTxStatus::Failed => Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "CONFLICT",
-            format!(
-                "refund transaction {} already exists in status {}",
-                existing_tx.id, existing_tx.status
-            ),
-        )
-        .with_trace_id(trace_id)),
     }
 }
 
@@ -543,21 +537,6 @@ async fn reconcile_failed(
         order_status: "UNCHANGED".to_owned(),
         reconciliation_outcome: Some("CONFIRMED_FAILED".to_owned()),
     })
-}
-
-fn extract_required_idempotency_key(
-    headers: &HeaderMap,
-    trace_id: &str,
-) -> Result<String, ApiError> {
-    headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ApiError::bad_request("missing required Idempotency-Key header").with_trace_id(trace_id)
-        })
 }
 
 async fn load_case(

@@ -75,6 +75,7 @@ async fn main() -> anyhow::Result<()> {
         policy: RefundPolicyConfig::default(),
         line_channel_secret: config.line_channel_secret,
         enable_line_simulator: config.enable_line_simulator,
+        cors_allowed_origins: config.cors_allowed_origins,
         metrics_handle: Some(metrics_handle),
     };
 

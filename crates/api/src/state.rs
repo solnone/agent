@@ -34,6 +34,7 @@ pub struct AppState {
     pub policy: RefundPolicyConfig,
     pub line_channel_secret: SecretString,
     pub enable_line_simulator: bool,
+    pub cors_allowed_origins: Vec<String>,
     pub metrics_handle: Option<PrometheusHandle>,
 }
 
@@ -86,6 +87,7 @@ impl AppState {
             policy: RefundPolicyConfig::default(),
             line_channel_secret: SecretString::from(line_channel_secret.to_owned()),
             enable_line_simulator,
+            cors_allowed_origins: vec!["http://localhost:3000".to_owned()],
             metrics_handle: None,
         };
 

@@ -11,7 +11,6 @@ use domain::{
     ActorType, ApprovalDecisionKind, ApprovalTask, IdempotencyBeginResult, NewAuditLog, UserRole,
     validate_human_decision,
 };
-use infrastructure::sha256_hex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -19,6 +18,9 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
+    idempotency_guard::{
+        canonical_request_hash, extract_optional_idempotency_key, replay_response,
+    },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
@@ -133,16 +135,11 @@ pub async fn submit_approval_decision(
         &trace_id,
     )?;
 
-    let optional_idem_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|k| format!("{task_id}:{k}"));
+    let optional_idem_key =
+        extract_optional_idempotency_key(&headers).map(|k| format!("{task_id}:{k}"));
 
     if let Some(ref idem_key) = optional_idem_key {
-        let req_bytes = serde_json::to_vec(&req).unwrap_or_default();
-        let req_hash = sha256_hex(&req_bytes);
+        let req_hash = canonical_request_hash(&req, &trace_id)?;
         if let IdempotencyBeginResult::Replay {
             response_status,
             response_body,
@@ -157,9 +154,7 @@ pub async fn submit_approval_decision(
             .await
             .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
         {
-            let status = StatusCode::from_u16(u16::try_from(response_status).unwrap_or(200))
-                .unwrap_or(StatusCode::OK);
-            return Ok((status, Json(response_body)).into_response());
+            return Ok(replay_response(response_status, response_body));
         }
     }
 

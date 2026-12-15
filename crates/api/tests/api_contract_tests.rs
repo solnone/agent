@@ -536,7 +536,7 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     assert_eq!(ops_resp.status(), StatusCode::OK);
 
     let (_prod_ctx, prod_router) = setup_app(false).unwrap();
-    let (prod_sim_status, _, _) = send_json(
+    let (prod_sim_status, _, headers) = send_json(
         &prod_router,
         Method::POST,
         "/dev/line-simulator/send",
@@ -547,4 +547,86 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     .await
     .unwrap();
     assert_eq!(prod_sim_status, StatusCode::NOT_FOUND);
+    assert!(!headers.contains_key("cache-control"));
+}
+
+#[tokio::test]
+async fn refund_timeout_before_commit_reconcile_not_found_and_safe_retry() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+
+    let order = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    let case = create_test_refund_case(&ctx, "CASE-BEFORE-1", "wf-before-1", Some(order.id), 1_200)
+        .await
+        .unwrap();
+
+    let exec_body = json!({
+        "case_id": case.id,
+        "order_no": "ORD-2026-002",
+        "amount_minor": 1200,
+        "currency": "TWD",
+        "reason": "timeout before commit test"
+    });
+
+    // 1. Timeout BEFORE gateway commits -> 504 + cache-control: no-store
+    ctx.payment_gateway
+        .enqueue_fault(FaultMode::TimeoutBeforeCommit);
+    let (timeout_st, timeout_body, timeout_headers) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&service_tok),
+        &[("idempotency-key", "before-key-1")],
+        Some(exec_body.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(timeout_st, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(timeout_headers["cache-control"], "no-store");
+    let tx_id = timeout_body["error"]["details"]["tx_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ctx.payment_gateway.committed_refund_count(), 0);
+
+    // 2. Reconcile discovers gateway never received it -> NOT_FOUND_SAFE_TO_RETRY (tx back to PENDING)
+    let (recon_st, recon_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{tx_id}/reconcile"),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recon_st, StatusCode::OK);
+    assert_eq!(recon_body["status"], "PENDING");
+    assert_eq!(
+        recon_body["reconciliation_outcome"],
+        "NOT_FOUND_SAFE_TO_RETRY"
+    );
+
+    // 3. Safe retry reuses the same PENDING tx & provider_idempotency_key -> SUCCEEDED once!
+    let (retry_st, retry_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&service_tok),
+        &[("idempotency-key", "before-key-2")],
+        Some(exec_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_st, StatusCode::OK);
+    assert_eq!(retry_body["status"], "SUCCEEDED");
+    assert_eq!(ctx.payment_gateway.committed_refund_count(), 1);
 }

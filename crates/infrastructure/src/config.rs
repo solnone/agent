@@ -71,6 +71,7 @@ pub struct AppConfig {
     pub openai_api_key: Option<SecretString>,
     pub gemini_api_key: Option<SecretString>,
     pub enable_line_simulator: bool,
+    pub cors_allowed_origins: Vec<String>,
     pub log_format: LogFormat,
 }
 
@@ -131,6 +132,13 @@ impl AppConfig {
         let gemini_api_key = env_non_empty("GEMINI_API_KEY").map(SecretString::from);
 
         let enable_line_simulator = parse_bool_env("ENABLE_LINE_SIMULATOR", true)?;
+        let cors_allowed_origins: Vec<String> =
+            env_or_default("CORS_ALLOWED_ORIGINS", "http://localhost:3000")
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
 
         let log_format = match env_or_default("LOG_FORMAT", "pretty")
             .to_ascii_lowercase()
@@ -160,6 +168,7 @@ impl AppConfig {
             openai_api_key,
             gemini_api_key,
             enable_line_simulator,
+            cors_allowed_origins,
             log_format,
         };
         config.validate()?;

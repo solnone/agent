@@ -123,6 +123,7 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
 
     let mut response = next.run(req).await;
     let status = response.status().as_u16().to_string();
+    let is_sensitive_path = path.starts_with("/api/") || path.starts_with("/webhooks/");
 
     metrics::counter!(
         "http_requests_total",
@@ -135,6 +136,9 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
     let headers = response.headers_mut();
     if let Ok(val) = HeaderValue::from_str(&trace_id) {
         headers.insert(X_REQUEST_ID, val);
+    }
+    if is_sensitive_path {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,

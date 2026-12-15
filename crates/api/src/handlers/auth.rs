@@ -1,5 +1,7 @@
 //! Operator and service-account authentication endpoint.
 
+use std::sync::OnceLock;
+
 use axum::{Json, extract::State};
 use domain::{ActorType, NewAuditLog};
 use infrastructure::PasswordService;
@@ -30,6 +32,21 @@ pub struct LoginResponse {
     pub user_id: Uuid,
 }
 
+static DUMMY_ARGON2_HASH: OnceLock<String> = OnceLock::new();
+
+fn dummy_password_hash() -> &'static str {
+    DUMMY_ARGON2_HASH
+        .get_or_init(|| {
+            PasswordService::hash_password(&SecretString::from(
+                "constant-time-dummy-password-2026".to_owned(),
+            ))
+            .unwrap_or_else(|_| {
+                "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned()
+            })
+        })
+        .as_str()
+}
+
 /// Authenticates an internal operator or service account and issues an HS256 JWT.
 #[utoipa::path(
     post,
@@ -45,25 +62,28 @@ pub async fn login(
     TraceId(trace_id): TraceId,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    let user = state
+    let maybe_user = state
         .users
         .find_by_email(req.email.trim())
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
-        .ok_or_else(|| {
-            ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id)
-        })?;
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    if !user.is_active {
-        return Err(ApiError::forbidden("account is disabled").with_trace_id(&trace_id));
-    }
+    let password_secret = SecretString::from(req.password);
+    let Some(user) = maybe_user else {
+        // Equalize Argon2id CPU work even when the email does not exist.
+        let _ = PasswordService::verify_password(&password_secret, dummy_password_hash());
+        return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
+    };
 
-    let valid =
-        PasswordService::verify_password(&SecretString::from(req.password), &user.password_hash)
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let valid = PasswordService::verify_password(&password_secret, &user.password_hash)
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     if !valid {
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
+    }
+
+    if !user.is_active {
+        return Err(ApiError::forbidden("account is disabled").with_trace_id(&trace_id));
     }
 
     let token = state
