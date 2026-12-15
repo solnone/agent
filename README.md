@@ -1,0 +1,36 @@
+# Production-Grade AI Agent Refund System (LINE 退款流程實戰)
+
+以 **Rust** 實作「AI Agent 如何真正上線：從一則 LINE 退款訊息說起」的完整可上線系統，嚴格落實 **LLM、Workflow Engine、Business API、Human Reviewer** 四大角色權責分明，並內建認證授權（AuthN/AuthZ）、不可竄改稽核軌跡（Hash-Chained Audit Log）、多層冪等性防護（Idempotency）與逾時對帳機制（Reconcile-Before-Retry）。
+
+## 四大角色與 Workspace 結構
+
+| 角色 | Workspace Crate | 核心技術 | 職責邊界 |
+| :--- | :--- | :--- | :--- |
+| **1. LLM Agent** | `crates/agent` | `rig-core 0.47` | 意圖判讀、缺件補問、唯讀工具呼叫（嚴禁直接寫帳） |
+| **2. Workflow Engine** | `crates/workflows`, `crates/worker` | `temporalio-sdk 1.4` | 持久化狀態機、Signal/Update 停等人工審核、Timer 升級、重試與對帳 |
+| **3. Business API** | `crates/api`, `crates/domain`, `crates/infrastructure`, `crates/migration` | `axum 0.8`, `sea-orm 2.0`, PostgreSQL | LINE 驗簽、資格規則與送審門檻、JWT + RBAC、多層冪等鎖、Hash-Chain 稽核 |
+| **4. Human Reviewer** | `crates/api` (`/api/v1/approvals` & `/ops`) | Axum + JWT + RBAC | 高風險案件審核（Approve / Reject / Request Info）與 Maker-Checker 紀錄 |
+
+## 本地快速檢查與啟動
+
+```powershell
+# 1. 複製環境變數範本
+Copy-Item .env.example .env
+
+# 2. 啟動 PostgreSQL 16 與 Temporal Server (Web UI: http://localhost:8080)
+docker compose up -d
+
+# 3. 程式碼格式、靜態分析與單元測試
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+## 分階段實作進度
+
+- [x] **Phase 0**: Git / Cargo Workspace / 嚴格 Lints / Docker Compose / CI 地基
+- [ ] **Phase 1**: Domain 模型、SeaORM Migrations、冪等引擎、Hash-Chain 稽核鏈與 Auth 基礎設施
+- [ ] **Phase 2**: Axum Business API、LINE HMAC 驗簽、JWT/RBAC、Approval API 與 OpenAPI
+- [ ] **Phase 3**: `rig-core` Agent、唯讀工具與 Prompt Injection 防護
+- [ ] **Phase 4**: Temporal `RefundWorkflow` (Signal/Update/Query/Timer) 與 Worker 串接
+- [ ] **Phase 5**: 逾時對帳故障注入測試、Criterion 效能基準與端對端課程演示

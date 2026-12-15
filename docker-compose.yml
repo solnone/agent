@@ -1,0 +1,51 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: refund-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-refund_agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-refund_agent_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-refund_agent}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-refund_agent} -d ${POSTGRES_DB:-refund_agent}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  # Local Temporal dev server with built-in Web UI (port 8080) and gRPC frontend (port 7233).
+  # Note: For production deployment, replace this with temporalio/auto-setup + PostgreSQL persistence
+  # and temporalio/ui as separate hardened containers.
+  temporal:
+    image: temporalio/temporal:latest
+    container_name: refund-temporal
+    command:
+      - server
+      - start-dev
+      - --ip
+      - 0.0.0.0
+      - --port
+      - "7233"
+      - --ui-port
+      - "8080"
+      - --db-filename
+      - /data/temporal.db
+    ports:
+      - "7233:7233"
+      - "8080:8080"
+    volumes:
+      - temporal_data:/data
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "namespace", "describe", "--namespace", "default", "--address", "127.0.0.1:7233"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  postgres_data:
+  temporal_data:
