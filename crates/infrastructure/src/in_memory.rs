@@ -1,0 +1,528 @@
+//! Thread-safe in-memory repository implementations for fast deterministic tests.
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use domain::{
+    ApprovalDecisionKind, ApprovalStatus, ApprovalTask, ApprovalTaskRepository, AuditLogEntry,
+    AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
+    OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundTransaction,
+    RefundTransactionRepository, RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
+};
+use uuid::Uuid;
+
+use crate::audit::{AuditHashInput, GENESIS_HASH, compute_entry_hash, redact_pii};
+
+fn lock_err<T>(err: &std::sync::PoisonError<T>) -> DomainError {
+    DomainError::Infrastructure(format!("in-memory repository lock poisoned: {err}"))
+}
+
+/// In-memory `UserRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryUserRepository {
+    users: Arc<Mutex<HashMap<Uuid, User>>>,
+}
+
+impl InMemoryUserRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl UserRepository for InMemoryUserRepository {
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError> {
+        let guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.values().find(|u| u.email == email).cloned())
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, DomainError> {
+        let guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.get(&id).cloned())
+    }
+
+    async fn create(
+        &self,
+        email: &str,
+        password_hash: &str,
+        role: UserRole,
+    ) -> Result<User, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        if guard.values().any(|u| u.email == email) {
+            return Err(DomainError::Conflict(format!(
+                "user with email '{email}' already exists"
+            )));
+        }
+        let now = Utc::now();
+        let user = User {
+            id: Uuid::now_v7(),
+            email: email.to_owned(),
+            password_hash: password_hash.to_owned(),
+            role,
+            is_active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        guard.insert(user.id, user.clone());
+        Ok(user)
+    }
+}
+
+/// In-memory `OrderRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryOrderRepository {
+    orders: Arc<Mutex<HashMap<Uuid, Order>>>,
+}
+
+impl InMemoryOrderRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl OrderRepository for InMemoryOrderRepository {
+    async fn find_by_order_no(&self, order_no: &str) -> Result<Option<Order>, DomainError> {
+        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.values().find(|o| o.order_no == order_no).cloned())
+    }
+
+    async fn find_by_order_no_for_customer(
+        &self,
+        order_no: &str,
+        customer_line_id: &str,
+    ) -> Result<Option<Order>, DomainError> {
+        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard
+            .values()
+            .find(|o| o.order_no == order_no && o.customer_line_id == customer_line_id)
+            .cloned())
+    }
+
+    async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError> {
+        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        let mut out: Vec<Order> = guard
+            .values()
+            .filter(|o| o.customer_line_id == customer_line_id)
+            .cloned()
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    async fn create(
+        &self,
+        order_no: &str,
+        customer_line_id: &str,
+        amount: Money,
+        status: OrderStatus,
+        shipped_at: Option<DateTime<Utc>>,
+    ) -> Result<Order, DomainError> {
+        let mut guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        if guard.values().any(|o| o.order_no == order_no) {
+            return Err(DomainError::Conflict(format!(
+                "order '{order_no}' already exists"
+            )));
+        }
+        let now = Utc::now();
+        let order = Order {
+            id: Uuid::now_v7(),
+            order_no: order_no.to_owned(),
+            customer_line_id: customer_line_id.to_owned(),
+            amount,
+            refunded: Money::zero(amount.currency()),
+            status,
+            shipped_at,
+            created_at: now,
+            updated_at: now,
+        };
+        guard.insert(order.id, order.clone());
+        Ok(order)
+    }
+
+    async fn apply_refund_locked(
+        &self,
+        order_id: Uuid,
+        refund_amount: Money,
+    ) -> Result<Order, DomainError> {
+        let mut guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        let order = guard
+            .get_mut(&order_id)
+            .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
+        let (new_refunded, next_status) = order.apply_refund(refund_amount)?;
+        order.refunded = new_refunded;
+        order.status = next_status;
+        order.updated_at = Utc::now();
+        Ok(order.clone())
+    }
+}
+
+/// In-memory `RefundCaseRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryRefundCaseRepository {
+    cases: Arc<Mutex<HashMap<Uuid, RefundCase>>>,
+}
+
+impl InMemoryRefundCaseRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl RefundCaseRepository for InMemoryRefundCaseRepository {
+    async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError> {
+        let mut guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        if guard
+            .values()
+            .any(|c| c.case_no == input.case_no || c.workflow_id == input.workflow_id)
+        {
+            return Err(DomainError::Conflict(
+                "duplicate case_no or workflow_id".to_owned(),
+            ));
+        }
+        let now = Utc::now();
+        let case = RefundCase {
+            id: Uuid::now_v7(),
+            case_no: input.case_no,
+            order_id: input.order_id,
+            workflow_id: input.workflow_id,
+            customer_line_id: input.customer_line_id,
+            requested_amount: input.requested_amount,
+            reason: input.reason,
+            status: input.status,
+            risk_level: input.risk_level,
+            initiator_user_id: input.initiator_user_id,
+            version: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        guard.insert(case.id, case.clone());
+        Ok(case)
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.get(&id).cloned())
+    }
+
+    async fn find_by_workflow_id(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<RefundCase>, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard
+            .values()
+            .find(|c| c.workflow_id == workflow_id)
+            .cloned())
+    }
+
+    async fn update_status_optimistic(
+        &self,
+        id: Uuid,
+        expected_version: i32,
+        next_status: RefundCaseStatus,
+        risk_level: Option<RiskLevel>,
+    ) -> Result<RefundCase, DomainError> {
+        let mut guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let case = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+        if case.version != expected_version {
+            return Err(DomainError::Conflict(format!(
+                "optimistic lock failure updating refund case {id}: expected version {expected_version}, actual {}",
+                case.version
+            )));
+        }
+        case.status = case.status.transition_to(next_status)?;
+        if let Some(risk) = risk_level {
+            case.risk_level = risk;
+        }
+        case.version = case
+            .version
+            .checked_add(1)
+            .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+        case.updated_at = Utc::now();
+        Ok(case.clone())
+    }
+
+    async fn count_recent_by_customer(
+        &self,
+        customer_line_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<u32, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let count = guard
+            .values()
+            .filter(|c| c.customer_line_id == customer_line_id && c.created_at >= since)
+            .count();
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+/// In-memory `ApprovalTaskRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryApprovalTaskRepository {
+    tasks: Arc<Mutex<HashMap<Uuid, ApprovalTask>>>,
+}
+
+impl InMemoryApprovalTaskRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
+    async fn create(
+        &self,
+        case_id: Uuid,
+        required_role: UserRole,
+        sla_due_at: DateTime<Utc>,
+    ) -> Result<ApprovalTask, DomainError> {
+        let mut guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        let task = ApprovalTask {
+            id: Uuid::now_v7(),
+            case_id,
+            required_role,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decision: None,
+            decision_note: None,
+            decided_at: None,
+            sla_due_at,
+            created_at: Utc::now(),
+        };
+        guard.insert(task.id, task.clone());
+        Ok(task)
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<ApprovalTask>, DomainError> {
+        let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.get(&id).cloned())
+    }
+
+    async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
+        let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        let mut pending: Vec<ApprovalTask> = guard
+            .values()
+            .filter(|t| {
+                matches!(
+                    t.status,
+                    ApprovalStatus::Pending | ApprovalStatus::Escalated
+                )
+            })
+            .cloned()
+            .collect();
+        pending.sort_by_key(|a| a.sla_due_at);
+        Ok(pending)
+    }
+
+    async fn record_decision(
+        &self,
+        id: Uuid,
+        decided_by: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<String>,
+    ) -> Result<ApprovalTask, DomainError> {
+        let mut guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        let task = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
+        if !matches!(
+            task.status,
+            ApprovalStatus::Pending | ApprovalStatus::Escalated
+        ) {
+            return Err(DomainError::Conflict(format!(
+                "approval task {id} is already finalized with status {}",
+                task.status
+            )));
+        }
+        task.status = decision.resulting_status();
+        task.decided_by = Some(decided_by);
+        task.decision = Some(decision);
+        task.decision_note = note;
+        task.decided_at = Some(Utc::now());
+        Ok(task.clone())
+    }
+}
+
+/// In-memory `RefundTransactionRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryRefundTransactionRepository {
+    txs: Arc<Mutex<HashMap<Uuid, RefundTransaction>>>,
+}
+
+impl InMemoryRefundTransactionRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
+    async fn create_pending(
+        &self,
+        case_id: Uuid,
+        provider_idempotency_key: &str,
+        amount: Money,
+    ) -> Result<RefundTransaction, DomainError> {
+        let mut guard = self.txs.lock().map_err(|e| lock_err(&e))?;
+        if guard
+            .values()
+            .any(|t| t.provider_idempotency_key == provider_idempotency_key)
+        {
+            return Err(DomainError::Conflict(format!(
+                "duplicate provider_idempotency_key '{provider_idempotency_key}'"
+            )));
+        }
+        let now = Utc::now();
+        let tx = RefundTransaction {
+            id: Uuid::now_v7(),
+            case_id,
+            provider_idempotency_key: provider_idempotency_key.to_owned(),
+            amount,
+            status: RefundTxStatus::Pending,
+            provider_tx_id: None,
+            failure_reason: None,
+            attempt_count: 1,
+            last_reconciled_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        guard.insert(tx.id, tx.clone());
+        Ok(tx)
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundTransaction>, DomainError> {
+        let guard = self.txs.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.get(&id).cloned())
+    }
+
+    async fn find_by_idempotency_key(
+        &self,
+        provider_idempotency_key: &str,
+    ) -> Result<Option<RefundTransaction>, DomainError> {
+        let guard = self.txs.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard
+            .values()
+            .find(|t| t.provider_idempotency_key == provider_idempotency_key)
+            .cloned())
+    }
+
+    async fn update_status(
+        &self,
+        id: Uuid,
+        status: RefundTxStatus,
+        provider_tx_id: Option<String>,
+        failure_reason: Option<String>,
+        increment_attempt: bool,
+        reconciled_at: Option<DateTime<Utc>>,
+    ) -> Result<RefundTransaction, DomainError> {
+        let mut guard = self.txs.lock().map_err(|e| lock_err(&e))?;
+        let tx = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("refund transaction {id} not found")))?;
+        tx.status = tx.status.transition_to(status)?;
+        if increment_attempt {
+            tx.attempt_count = tx.attempt_count.saturating_add(1);
+        }
+        if let Some(ptx) = provider_tx_id {
+            tx.provider_tx_id = Some(ptx);
+        }
+        if let Some(reason) = failure_reason {
+            tx.failure_reason = Some(reason);
+        }
+        if let Some(ts) = reconciled_at {
+            tx.last_reconciled_at = Some(ts);
+        }
+        tx.updated_at = Utc::now();
+        Ok(tx.clone())
+    }
+}
+
+/// In-memory hash-chained `AuditLogRepository`.
+#[derive(Debug, Default, Clone)]
+pub struct InMemoryAuditLogRepository {
+    entries: Arc<Mutex<Vec<AuditLogEntry>>>,
+}
+
+impl InMemoryAuditLogRepository {
+    /// Creates an empty repository.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl AuditLogRepository for InMemoryAuditLogRepository {
+    async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+        let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let prev_hash = guard
+            .last()
+            .map_or_else(|| GENESIS_HASH.to_owned(), |last| last.entry_hash.clone());
+        let id = i64::try_from(guard.len() + 1)
+            .map_err(|err| DomainError::Infrastructure(format!("audit id overflow: {err}")))?;
+        let now = Utc::now();
+        let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
+            .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
+        let redacted = redact_pii(&entry.payload_json);
+        let entry_hash = compute_entry_hash(&AuditHashInput {
+            prev_hash: &prev_hash,
+            trace_id: &entry.trace_id,
+            workflow_id: entry.workflow_id.as_deref(),
+            entity_type: &entry.entity_type,
+            entity_id: &entry.entity_id,
+            actor_type: entry.actor_type,
+            actor_id: &entry.actor_id,
+            action: &entry.action,
+            payload_json: &redacted,
+            created_at: now_millis,
+        })?;
+
+        let record = AuditLogEntry {
+            id,
+            trace_id: entry.trace_id,
+            workflow_id: entry.workflow_id,
+            entity_type: entry.entity_type,
+            entity_id: entry.entity_id,
+            actor_type: entry.actor_type,
+            actor_id: entry.actor_id,
+            action: entry.action,
+            payload_json: redacted,
+            prev_hash,
+            entry_hash,
+            created_at: now_millis,
+        };
+        guard.push(record.clone());
+        Ok(record)
+    }
+
+    async fn list_by_entity(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard
+            .iter()
+            .filter(|e| e.entity_type == entity_type && e.entity_id == entity_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let max_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(guard.iter().take(max_len).cloned().collect())
+    }
+}

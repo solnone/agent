@@ -97,6 +97,7 @@ base64 = "0.22"
 subtle = "2.6"
 argon2 = { version = "0.5", features = ["std"] }
 jsonwebtoken = "9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # LLM Agent (Rig 0.47)
 rig-core = { version = "0.47.2", default-features = true }

@@ -7,8 +7,11 @@ pub mod config;
 pub mod db;
 pub mod entities;
 pub mod idempotency;
+pub mod in_memory;
+pub mod line;
 pub mod payment_gateway;
 pub mod repositories;
+pub mod seed;
 pub mod telemetry;
 
 pub use audit::{
@@ -22,11 +25,17 @@ pub use auth::{
 pub use config::{AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat};
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
+pub use in_memory::{
+    InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
+    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, InMemoryUserRepository,
+};
+pub use line::{HttpLineNotifier, MockLineNotifier, RecordedLineMessage};
 pub use payment_gateway::{FaultMode, MockPaymentGateway};
 pub use repositories::{
     PgApprovalTaskRepository, PgOrderRepository, PgRefundCaseRepository,
     PgRefundTransactionRepository, PgUserRepository,
 };
+pub use seed::seed_demo_data;
 pub use telemetry::init_tracing;
 
 #[cfg(test)]

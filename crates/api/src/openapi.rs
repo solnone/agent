@@ -1,0 +1,86 @@
+//! `OpenAPI` 3.1 specification and Bearer JWT security scheme definition.
+
+use utoipa::{
+    Modify, OpenApi,
+    openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme},
+};
+
+use crate::{
+    error::{ErrorBody, ErrorEnvelope},
+    handlers::{
+        approvals::{ApprovalDecisionRequest, ApprovalTaskDto},
+        auth::{LoginRequest, LoginResponse},
+        cases_audit::{AuditLogDto, AuditVerifyResponse, RefundCaseDto},
+        health::{HealthResponse, ReadyResponse},
+        orders::{EligibilityRequest, EligibilityResponseDto, OrderDto},
+        refunds::{ExecuteRefundRequest, RefundExecutionResponse},
+        webhooks::{LineSimulatorRequest, LineSimulatorResponse, LineWebhookResponse},
+    },
+};
+
+struct BearerSecurityAddon;
+
+impl Modify for BearerSecurityAddon {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        if let Some(components) = openapi.components.as_mut() {
+            components.add_security_scheme(
+                "bearer_auth",
+                SecurityScheme::Http(
+                    HttpBuilder::new()
+                        .scheme(HttpAuthScheme::Bearer)
+                        .bearer_format("JWT")
+                        .build(),
+                ),
+            );
+        }
+    }
+}
+
+/// Compiled `OpenAPI` document served at `/api-docs/openapi.json` and `/swagger-ui`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "LINE AI Refund Agent Business API",
+        version = "0.1.0",
+        description = "Production-grade Rust API implementing Role 3 (Business Rules & Idempotency) and Role 4 (Human-in-the-Loop Approvals & Audit)."
+    ),
+    modifiers(&BearerSecurityAddon),
+    paths(
+        crate::handlers::health::healthz,
+        crate::handlers::health::readyz,
+        crate::handlers::auth::login,
+        crate::handlers::orders::get_order,
+        crate::handlers::orders::check_eligibility,
+        crate::handlers::refunds::execute_refund,
+        crate::handlers::refunds::reconcile_refund,
+        crate::handlers::approvals::list_pending_approvals,
+        crate::handlers::approvals::submit_approval_decision,
+        crate::handlers::cases_audit::get_case,
+        crate::handlers::cases_audit::list_audit_logs,
+        crate::handlers::cases_audit::verify_audit_logs,
+        crate::handlers::webhooks::line_webhook,
+        crate::handlers::webhooks::line_simulator_send,
+    ),
+    components(schemas(
+        ErrorBody,
+        ErrorEnvelope,
+        HealthResponse,
+        ReadyResponse,
+        LoginRequest,
+        LoginResponse,
+        OrderDto,
+        EligibilityRequest,
+        EligibilityResponseDto,
+        ExecuteRefundRequest,
+        RefundExecutionResponse,
+        ApprovalTaskDto,
+        ApprovalDecisionRequest,
+        RefundCaseDto,
+        AuditLogDto,
+        AuditVerifyResponse,
+        LineWebhookResponse,
+        LineSimulatorRequest,
+        LineSimulatorResponse,
+    ))
+)]
+pub struct ApiDoc;

@@ -1,0 +1,274 @@
+//! LINE Messaging API webhook ingress (HMAC-SHA256 + event dedup) and local simulator.
+
+use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use domain::{ActorType, IdempotencyBeginResult, NewAuditLog};
+use infrastructure::{sha256_hex, verify_line_signature};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{error::ApiError, middleware::TraceId, state::AppState};
+
+const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
+const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
+
+#[derive(Debug, Deserialize)]
+struct LineWebhookPayload {
+    #[serde(default)]
+    events: Vec<LineEvent>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct LineEvent {
+    #[serde(rename = "type")]
+    event_type: String,
+    #[serde(rename = "webhookEventId")]
+    webhook_event_id: String,
+    #[serde(rename = "replyToken")]
+    reply_token: Option<String>,
+    source: Option<LineSource>,
+    message: Option<LineMessage>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct LineSource {
+    #[serde(rename = "userId")]
+    user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct LineMessage {
+    #[serde(rename = "type")]
+    message_type: String,
+    text: Option<String>,
+}
+
+/// Summary returned after processing a LINE webhook batch.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LineWebhookResponse {
+    pub processed: usize,
+    pub deduplicated: usize,
+    pub workflow_ids: Vec<String>,
+}
+
+/// Request body for the local development LINE simulator.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct LineSimulatorRequest {
+    pub customer_line_id: String,
+    pub text: String,
+    pub event_id: Option<String>,
+}
+
+/// Response returned by the local development LINE simulator.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LineSimulatorResponse {
+    pub event_id: String,
+    pub workflow_id: String,
+    pub deduplicated: bool,
+}
+
+/// Receives signed LINE Messaging API webhooks, enforces HMAC-SHA256 and `webhookEventId` deduplication.
+#[utoipa::path(
+    post,
+    path = "/webhooks/line",
+    request_body(content = String, content_type = "application/json", description = "Raw LINE webhook JSON payload"),
+    responses(
+        (status = 200, description = "Webhook batch processed", body = LineWebhookResponse),
+        (status = 400, description = "Malformed payload"),
+        (status = 401, description = "Missing or invalid X-Line-Signature")
+    )
+)]
+pub async fn line_webhook(
+    State(state): State<AppState>,
+    TraceId(trace_id): TraceId,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<LineWebhookResponse>, ApiError> {
+    let signature = headers
+        .get("x-line-signature")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized("missing X-Line-Signature header").with_trace_id(&trace_id)
+        })?;
+
+    if !verify_line_signature(&state.line_channel_secret, &body, signature) {
+        return Err(ApiError::unauthorized("invalid X-Line-Signature").with_trace_id(&trace_id));
+    }
+
+    let payload: LineWebhookPayload = serde_json::from_slice(&body).map_err(|err| {
+        ApiError::bad_request(format!("invalid LINE webhook JSON: {err}")).with_trace_id(&trace_id)
+    })?;
+
+    let mut processed = 0usize;
+    let mut deduplicated = 0usize;
+    let mut workflow_ids = Vec::new();
+
+    for event in payload.events {
+        if event.event_type != "message" {
+            continue;
+        }
+        let Some(text) = event
+            .message
+            .as_ref()
+            .filter(|m| m.message_type == "text")
+            .and_then(|m| m.text.as_deref())
+        else {
+            continue;
+        };
+        let Some(customer_line_id) = event.source.as_ref().and_then(|s| s.user_id.as_deref())
+        else {
+            continue;
+        };
+
+        let wf = ingest_line_text_event(
+            &state,
+            &trace_id,
+            &event.webhook_event_id,
+            customer_line_id,
+            text,
+            event.reply_token.as_deref(),
+        )
+        .await?;
+
+        match wf {
+            Some(workflow_id) => {
+                processed += 1;
+                workflow_ids.push(workflow_id);
+            }
+            None => {
+                deduplicated += 1;
+            }
+        }
+    }
+
+    Ok(Json(LineWebhookResponse {
+        processed,
+        deduplicated,
+        workflow_ids,
+    }))
+}
+
+/// Local development simulator endpoint allowing demo walkthroughs without ngrok/LINE OA.
+#[utoipa::path(
+    post,
+    path = "/dev/line-simulator/send",
+    request_body = LineSimulatorRequest,
+    responses(
+        (status = 200, description = "Simulated message dispatched", body = LineSimulatorResponse),
+        (status = 400, description = "Invalid input")
+    )
+)]
+pub async fn line_simulator_send(
+    State(state): State<AppState>,
+    TraceId(trace_id): TraceId,
+    Json(req): Json<LineSimulatorRequest>,
+) -> Result<Json<LineSimulatorResponse>, ApiError> {
+    if req.customer_line_id.trim().is_empty() || req.text.trim().is_empty() {
+        return Err(
+            ApiError::bad_request("customer_line_id and text must not be empty")
+                .with_trace_id(&trace_id),
+        );
+    }
+
+    let event_id = req
+        .event_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| format!("sim-{}", Uuid::new_v4()));
+
+    match ingest_line_text_event(
+        &state,
+        &trace_id,
+        &event_id,
+        req.customer_line_id.trim(),
+        req.text.trim(),
+        None,
+    )
+    .await?
+    {
+        Some(workflow_id) => Ok(Json(LineSimulatorResponse {
+            event_id,
+            workflow_id,
+            deduplicated: false,
+        })),
+        None => Ok(Json(LineSimulatorResponse {
+            event_id,
+            workflow_id: workflows::deterministic_refund_workflow_id(
+                req.customer_line_id.trim(),
+                "active",
+            ),
+            deduplicated: true,
+        })),
+    }
+}
+
+async fn ingest_line_text_event(
+    state: &AppState,
+    trace_id: &str,
+    event_id: &str,
+    customer_line_id: &str,
+    text: &str,
+    reply_token: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:{text}").as_bytes());
+    match state
+        .idempotency
+        .begin(
+            LINE_WEBHOOK_SCOPE,
+            event_id,
+            &fingerprint,
+            IDEMPOTENCY_TTL_SECS,
+        )
+        .await
+    {
+        Ok(IdempotencyBeginResult::Replay { .. })
+        | Err(domain::DomainError::IdempotencyInProgress { .. }) => {
+            return Ok(None);
+        }
+        Ok(IdempotencyBeginResult::Acquired) => {}
+        Err(err) => return Err(ApiError::from(err).with_trace_id(trace_id)),
+    }
+
+    let dispatch_res = state
+        .workflow_dispatcher
+        .dispatch_line_message(event_id, customer_line_id, text, reply_token)
+        .await;
+
+    match dispatch_res {
+        Ok(workflow_id) => {
+            let _ = state
+                .audit_logs
+                .append(NewAuditLog {
+                    trace_id: trace_id.to_owned(),
+                    workflow_id: Some(workflow_id.clone()),
+                    entity_type: "line_event".to_owned(),
+                    entity_id: event_id.to_owned(),
+                    actor_type: ActorType::Customer,
+                    actor_id: customer_line_id.to_owned(),
+                    action: "LINE_MESSAGE_RECEIVED".to_owned(),
+                    payload_json: json!({
+                        "event_id": event_id,
+                        "text_length": text.chars().count(),
+                    }),
+                })
+                .await;
+            let _ = state
+                .idempotency
+                .complete(
+                    LINE_WEBHOOK_SCOPE,
+                    event_id,
+                    200,
+                    json!({ "workflow_id": workflow_id }),
+                )
+                .await;
+            Ok(Some(workflow_id))
+        }
+        Err(err) => {
+            let _ = state
+                .idempotency
+                .release(LINE_WEBHOOK_SCOPE, event_id)
+                .await;
+            Err(ApiError::from(err).with_trace_id(trace_id))
+        }
+    }
+}

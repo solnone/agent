@@ -1,0 +1,124 @@
+//! Workflow engine dispatch port decoupling HTTP ingress from Temporal implementation.
+
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use domain::{ApprovalDecisionKind, DomainError};
+use uuid::Uuid;
+use workflows::deterministic_refund_workflow_id;
+
+/// Port used by HTTP handlers to start/signal workflows and submit human decisions.
+#[async_trait]
+pub trait WorkflowDispatcher: Send + Sync {
+    /// Starts (or signals) a customer refund workflow with an incoming LINE message.
+    async fn dispatch_line_message(
+        &self,
+        event_id: &str,
+        customer_line_id: &str,
+        text: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError>;
+
+    /// Submits a validated human-in-the-loop approval decision to a waiting workflow.
+    async fn dispatch_human_decision(
+        &self,
+        workflow_id: &str,
+        task_id: Uuid,
+        actor_id: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<&str>,
+    ) -> Result<(), DomainError>;
+}
+
+/// Recorded workflow message dispatch event for tests and local non-Temporal operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchedLineMessage {
+    pub workflow_id: String,
+    pub event_id: String,
+    pub customer_line_id: String,
+    pub text: String,
+    pub reply_token: Option<String>,
+}
+
+/// Recorded human decision dispatch event for tests and local non-Temporal operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchedHumanDecision {
+    pub workflow_id: String,
+    pub task_id: Uuid,
+    pub actor_id: Uuid,
+    pub decision: ApprovalDecisionKind,
+    pub note: Option<String>,
+}
+
+/// Thread-safe recording dispatcher used in Phase 2 contract tests and before Phase 4 Temporal wiring.
+#[derive(Debug, Default, Clone)]
+pub struct RecordingWorkflowDispatcher {
+    messages: Arc<Mutex<Vec<DispatchedLineMessage>>>,
+    decisions: Arc<Mutex<Vec<DispatchedHumanDecision>>>,
+}
+
+impl RecordingWorkflowDispatcher {
+    /// Creates an empty recording dispatcher.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns all recorded LINE message dispatches.
+    pub fn line_messages(&self) -> Vec<DispatchedLineMessage> {
+        self.messages
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+
+    /// Returns all recorded human decision dispatches.
+    pub fn human_decisions(&self) -> Vec<DispatchedHumanDecision> {
+        self.decisions
+            .lock()
+            .map_or_else(|_| Vec::new(), |g| g.clone())
+    }
+}
+
+#[async_trait]
+impl WorkflowDispatcher for RecordingWorkflowDispatcher {
+    async fn dispatch_line_message(
+        &self,
+        event_id: &str,
+        customer_line_id: &str,
+        text: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let workflow_id = deterministic_refund_workflow_id(customer_line_id, "active");
+        let mut guard = self.messages.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
+        })?;
+        guard.push(DispatchedLineMessage {
+            workflow_id: workflow_id.clone(),
+            event_id: event_id.to_owned(),
+            customer_line_id: customer_line_id.to_owned(),
+            text: text.to_owned(),
+            reply_token: reply_token.map(str::to_owned),
+        });
+        Ok(workflow_id)
+    }
+
+    async fn dispatch_human_decision(
+        &self,
+        workflow_id: &str,
+        task_id: Uuid,
+        actor_id: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<&str>,
+    ) -> Result<(), DomainError> {
+        let mut guard = self.decisions.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
+        })?;
+        guard.push(DispatchedHumanDecision {
+            workflow_id: workflow_id.to_owned(),
+            task_id,
+            actor_id,
+            decision,
+            note: note.map(str::to_owned),
+        });
+        Ok(())
+    }
+}

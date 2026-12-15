@@ -19,6 +19,7 @@ dotenvy.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
+reqwest.workspace = true
 sea-orm.workspace = true
 secrecy.workspace = true
 serde.workspace = true

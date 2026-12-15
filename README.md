@@ -30,7 +30,7 @@ cargo test --workspace
 
 - [x] **Phase 0**: Git / Cargo Workspace / 嚴格 Lints / Docker Compose / CI 地基
 - [x] **Phase 1**: Domain 模型、SeaORM Migrations、冪等引擎、Hash-Chain 稽核鏈與 Auth 基礎設施
-- [ ] **Phase 2**: Axum Business API、LINE HMAC 驗簽、JWT/RBAC、Approval API 與 OpenAPI
+- [x] **Phase 2**: Axum Business API、LINE HMAC 驗簽、JWT/RBAC、Approval API 與 OpenAPI
 - [ ] **Phase 3**: `rig-core` Agent、唯讀工具與 Prompt Injection 防護
 - [ ] **Phase 4**: Temporal `RefundWorkflow` (Signal/Update/Query/Timer) 與 Worker 串接
 - [ ] **Phase 5**: 逾時對帳故障注入測試、Criterion 效能基準與端對端課程演示

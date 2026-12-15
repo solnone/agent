@@ -1,0 +1,79 @@
+//! Liveness, readiness, and Prometheus metrics endpoints.
+
+use axum::{
+    Json,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::{error::ApiError, middleware::TraceId, state::AppState};
+
+/// Health check payload returned by `GET /healthz`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct HealthResponse {
+    pub status: String,
+    pub service: String,
+}
+
+/// Readiness check payload returned by `GET /readyz`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct ReadyResponse {
+    pub status: String,
+}
+
+/// Liveness probe.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    responses((status = 200, description = "API process is alive", body = HealthResponse))
+)]
+pub async fn healthz() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        service: "refund-api".to_owned(),
+    })
+}
+
+/// Readiness probe checking backing store availability.
+#[utoipa::path(
+    get,
+    path = "/readyz",
+    responses(
+        (status = 200, description = "Dependencies ready", body = ReadyResponse),
+        (status = 503, description = "Backing dependencies unavailable")
+    )
+)]
+pub async fn readyz(
+    State(state): State<AppState>,
+    TraceId(trace_id): TraceId,
+) -> Result<Json<ReadyResponse>, ApiError> {
+    state
+        .approvals
+        .list_pending()
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    Ok(Json(ReadyResponse {
+        status: "ready".to_owned(),
+    }))
+}
+
+/// `Prometheus` metrics scrape endpoint.
+pub async fn metrics(State(state): State<AppState>) -> Response {
+    let body = state.metrics_handle.as_ref().map_or_else(
+        String::new,
+        metrics_exporter_prometheus::PrometheusHandle::render,
+    );
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}

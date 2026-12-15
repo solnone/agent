@@ -1,0 +1,150 @@
+//! HTTP middleware & Axum extractors for trace correlation, security headers, JWT `AuthN`, and RBAC.
+
+use std::future::Future;
+
+use axum::{
+    extract::{FromRequestParts, Request},
+    http::{HeaderName, HeaderValue, header},
+    middleware::Next,
+    response::Response,
+};
+use domain::UserRole;
+use infrastructure::AuthClaims;
+use uuid::Uuid;
+
+use crate::{error::ApiError, state::AppState};
+
+const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Request trace identifier extracted from `x-request-id` or generated per request.
+#[derive(Debug, Clone)]
+pub struct TraceId(pub String);
+
+impl<S> FromRequestParts<S> for TraceId
+where
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let value = if let Some(existing) = parts.extensions.get::<Self>() {
+            existing.clone()
+        } else {
+            let id = parts
+                .headers
+                .get(&X_REQUEST_ID)
+                .and_then(|v| v.to_str().ok())
+                .filter(|s| !s.trim().is_empty())
+                .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+            Self(id)
+        };
+        std::future::ready(Ok(value))
+    }
+}
+
+/// Authenticated operator or internal service principal extracted from `Authorization: Bearer`.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedUser(pub AuthClaims);
+
+impl FromRequestParts<AppState> for AuthenticatedUser {
+    type Rejection = ApiError;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        std::future::ready(extract_authenticated_user(parts, state))
+    }
+}
+
+fn extract_authenticated_user(
+    parts: &axum::http::request::Parts,
+    state: &AppState,
+) -> Result<AuthenticatedUser, ApiError> {
+    let trace_id = parts
+        .extensions
+        .get::<TraceId>()
+        .map_or_else(|| "unknown".to_owned(), |t| t.0.clone());
+
+    let auth_header = parts
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized("missing Authorization header").with_trace_id(&trace_id)
+        })?;
+
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("expected Bearer token").with_trace_id(&trace_id))?;
+
+    let claims = state
+        .jwt_service
+        .verify_token(token)
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+    Ok(AuthenticatedUser(claims))
+}
+
+/// Enforces RBAC role membership on a handler.
+pub fn require_role(
+    claims: &AuthClaims,
+    allowed: &[UserRole],
+    trace_id: &str,
+) -> Result<(), ApiError> {
+    if allowed.contains(&claims.role) {
+        return Ok(());
+    }
+    Err(ApiError::forbidden(format!(
+        "role '{}' is not permitted for this operation",
+        claims.role
+    ))
+    .with_trace_id(trace_id))
+}
+
+/// Middleware attaching `x-request-id`, hardened HTTP security headers, and request counters.
+pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Response {
+    let trace_id = req
+        .headers()
+        .get(&X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.trim().is_empty())
+        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
+
+    let method = req.method().as_str().to_owned();
+    let path = req.uri().path().to_owned();
+    req.extensions_mut().insert(TraceId(trace_id.clone()));
+
+    let mut response = next.run(req).await;
+    let status = response.status().as_u16().to_string();
+
+    metrics::counter!(
+        "http_requests_total",
+        "method" => method,
+        "path" => path,
+        "status" => status
+    )
+    .increment(1);
+
+    let headers = response.headers_mut();
+    if let Ok(val) = HeaderValue::from_str(&trace_id) {
+        headers.insert(X_REQUEST_ID, val);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+
+    response
+}

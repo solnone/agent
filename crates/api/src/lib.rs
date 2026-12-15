@@ -1,28 +1,83 @@
 //! Role 3 & 4 Ingress: Axum Business API, LINE Webhook, AuthN/RBAC, and HITL Approval API.
 
-use axum::{Json, Router, routing::get};
-use serde::{Deserialize, Serialize};
-use tower_http::trace::TraceLayer;
+pub mod error;
+pub mod handlers;
+pub mod middleware;
+pub mod openapi;
+pub mod state;
+pub mod workflow_port;
 
-/// Health check payload returned by `GET /healthz`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct HealthResponse {
-    pub status: String,
-    pub service: String,
-}
+use axum::{
+    Router,
+    extract::DefaultBodyLimit,
+    middleware::from_fn,
+    routing::{get, post},
+};
+use tower_http::{cors::CorsLayer, trace::TraceLayer};
+use utoipa::OpenApi;
+use utoipa_swagger_ui::SwaggerUi;
 
-async fn healthz() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".to_owned(),
-        service: "refund-api".to_owned(),
-    })
-}
+use crate::{
+    handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, webhooks},
+    middleware::trace_and_security_headers,
+    openapi::ApiDoc,
+    state::AppState,
+};
 
-/// Builds the Axum application router.
-pub fn build_router() -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
+pub use handlers::health::HealthResponse;
+pub use state::{AppState as ApiState, InMemoryTestContext};
+pub use workflow_port::{RecordingWorkflowDispatcher, WorkflowDispatcher};
+
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Builds the full Axum application router with security headers, limits, `OpenAPI`, and routes.
+pub fn build_router(state: AppState) -> Router {
+    let mut router = Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route("/metrics", get(health::metrics))
+        .route("/ops", get(ops::ops_dashboard))
+        .route("/webhooks/line", post(webhooks::line_webhook))
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/orders/{order_no}", get(orders::get_order))
+        .route(
+            "/api/v1/orders/{order_no}/eligibility",
+            post(orders::check_eligibility),
+        )
+        .route(
+            "/api/v1/internal/refunds/execute",
+            post(refunds::execute_refund),
+        )
+        .route(
+            "/api/v1/internal/refunds/{tx_id}/reconcile",
+            post(refunds::reconcile_refund),
+        )
+        .route("/api/v1/approvals", get(approvals::list_pending_approvals))
+        .route(
+            "/api/v1/approvals/{task_id}/decision",
+            post(approvals::submit_approval_decision),
+        )
+        .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
+        .route("/api/v1/audit-logs", get(cases_audit::list_audit_logs))
+        .route(
+            "/api/v1/audit-logs/verify",
+            get(cases_audit::verify_audit_logs),
+        )
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
+
+    if state.enable_line_simulator {
+        router = router.route(
+            "/dev/line-simulator/send",
+            post(webhooks::line_simulator_send),
+        );
+    }
+
+    router
+        .layer(from_fn(trace_and_security_headers))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
+        .with_state(state)
 }
 
 #[cfg(test)]
@@ -34,7 +89,13 @@ mod tests {
 
     #[tokio::test]
     async fn healthz_returns_ok_json() {
-        let app = build_router();
+        let ctx = AppState::in_memory_for_test(
+            "test-jwt-secret-must-be-at-least-32-bytes-long",
+            "test-line-secret",
+            true,
+        )
+        .unwrap();
+        let app = build_router(ctx.state);
         let response = app
             .oneshot(
                 Request::builder()
