@@ -1140,8 +1140,10 @@ dependencies = [
 name = "domain"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -1958,6 +1960,7 @@ name = "infrastructure"
 version = "0.1.0"
 dependencies = [
  "argon2",
+ "async-trait",
  "base64 0.22.1",
  "chrono",
  "domain",
@@ -1965,6 +1968,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "jsonwebtoken",
+ "migration",
  "reqwest 0.12.28",
  "sea-orm",
  "secrecy",

@@ -1,0 +1,182 @@
+//! `PostgreSQL` repository for refund cases with optimistic version locking.
+
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use domain::{
+    CreateRefundCase, Currency, DomainError, Money, RefundCase, RefundCaseRepository,
+    RefundCaseStatus, RiskLevel,
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+    Set,
+};
+use uuid::Uuid;
+
+use crate::entities::refund_cases;
+
+/// `SeaORM`-backed `RefundCaseRepository`.
+#[derive(Clone)]
+pub struct PgRefundCaseRepository {
+    db: DatabaseConnection,
+}
+
+impl PgRefundCaseRepository {
+    /// Creates a new `PgRefundCaseRepository`.
+    pub const fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl RefundCaseRepository for PgRefundCaseRepository {
+    async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError> {
+        let now = Utc::now().fixed_offset();
+        let active = refund_cases::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            case_no: Set(input.case_no),
+            order_id: Set(input.order_id),
+            workflow_id: Set(input.workflow_id),
+            customer_line_id: Set(input.customer_line_id),
+            requested_minor: Set(input.requested_amount.map(Money::minor)),
+            currency: Set(input
+                .requested_amount
+                .map(|m| m.currency().as_str().to_owned())),
+            reason: Set(input.reason),
+            status: Set(input.status.as_str().to_owned()),
+            risk_level: Set(input.risk_level.as_str().to_owned()),
+            initiator_user_id: Set(input.initiator_user_id),
+            version: Set(1),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
+
+        let inserted = active
+            .insert(&self.db)
+            .await
+            .map_err(|err| DomainError::Conflict(format!("failed to create refund case: {err}")))?;
+
+        model_to_domain(inserted)
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError> {
+        let row = refund_cases::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case query failed: {err}"))
+            })?;
+
+        row.map(model_to_domain).transpose()
+    }
+
+    async fn find_by_workflow_id(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<RefundCase>, DomainError> {
+        let row = refund_cases::Entity::find()
+            .filter(refund_cases::Column::WorkflowId.eq(workflow_id))
+            .one(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case query failed: {err}"))
+            })?;
+
+        row.map(model_to_domain).transpose()
+    }
+
+    async fn update_status_optimistic(
+        &self,
+        id: Uuid,
+        expected_version: i32,
+        next_status: RefundCaseStatus,
+        risk_level: Option<RiskLevel>,
+    ) -> Result<RefundCase, DomainError> {
+        let existing = self
+            .find_by_id(id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+
+        let validated_status = existing.status.transition_to(next_status)?;
+        let next_version = expected_version
+            .checked_add(1)
+            .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+
+        let mut active = refund_cases::ActiveModel {
+            id: Set(id),
+            status: Set(validated_status.as_str().to_owned()),
+            version: Set(next_version),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+        if let Some(risk) = risk_level {
+            active.risk_level = Set(risk.as_str().to_owned());
+        }
+
+        let res = refund_cases::Entity::update_many()
+            .set(active)
+            .filter(refund_cases::Column::Id.eq(id))
+            .filter(refund_cases::Column::Version.eq(expected_version))
+            .exec(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case update failed: {err}"))
+            })?;
+
+        if res.rows_affected == 0 {
+            return Err(DomainError::Conflict(format!(
+                "optimistic lock failure updating refund case {id} at version {expected_version}"
+            )));
+        }
+
+        self.find_by_id(id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} missing after update")))
+    }
+
+    async fn count_recent_by_customer(
+        &self,
+        customer_line_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<u32, DomainError> {
+        let count = refund_cases::Entity::find()
+            .filter(refund_cases::Column::CustomerLineId.eq(customer_line_id))
+            .filter(refund_cases::Column::CreatedAt.gte(since.fixed_offset()))
+            .count(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case count failed: {err}"))
+            })?;
+
+        Ok(u32::try_from(count).unwrap_or(u32::MAX))
+    }
+}
+
+fn model_to_domain(m: refund_cases::Model) -> Result<RefundCase, DomainError> {
+    let requested_amount = match (m.requested_minor, m.currency) {
+        (Some(minor), Some(curr)) => Some(Money::new(minor, Currency::from_str(&curr)?)?),
+        (None, None) => None,
+        _ => {
+            return Err(DomainError::Infrastructure(
+                "corrupted refund_case: partial requested_minor/currency".to_owned(),
+            ));
+        }
+    };
+
+    Ok(RefundCase {
+        id: m.id,
+        case_no: m.case_no,
+        order_id: m.order_id,
+        workflow_id: m.workflow_id,
+        customer_line_id: m.customer_line_id,
+        requested_amount,
+        reason: m.reason,
+        status: RefundCaseStatus::from_str(&m.status)?,
+        risk_level: RiskLevel::from_str(&m.risk_level)?,
+        initiator_user_id: m.initiator_user_id,
+        version: m.version,
+        created_at: m.created_at.with_timezone(&Utc),
+        updated_at: m.updated_at.with_timezone(&Utc),
+    })
+}

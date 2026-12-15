@@ -1,0 +1,9 @@
+//! `SeaORM` entity definitions mapped to the 7 core `PostgreSQL` tables.
+
+pub mod approval_tasks;
+pub mod audit_logs;
+pub mod idempotency_keys;
+pub mod orders;
+pub mod refund_cases;
+pub mod refund_transactions;
+pub mod users;

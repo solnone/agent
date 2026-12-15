@@ -1,0 +1,252 @@
+//! Port traits defining boundaries between pure domain logic and infrastructure adapters.
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+use crate::{
+    error::DomainError,
+    model::{
+        ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, NewAuditLog, Order,
+        OrderStatus, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel,
+        User, UserRole,
+    },
+    money::Money,
+};
+
+/// Request sent to an external payment gateway for executing a refund.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayRefundRequest {
+    pub provider_idempotency_key: String,
+    pub order_no: String,
+    pub amount: Money,
+    pub reason: String,
+}
+
+/// Confirmed response returned by a payment gateway after executing a refund.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayRefundResponse {
+    pub provider_tx_id: String,
+    pub settled_at: DateTime<Utc>,
+}
+
+/// Status returned when querying a payment gateway by `provider_idempotency_key`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatewayQueryResult {
+    /// Gateway confirmed the refund completed under this idempotency key.
+    FoundSucceeded {
+        provider_tx_id: String,
+        amount_minor: i64,
+    },
+    /// Gateway recorded a permanent failure for this idempotency key.
+    FoundFailed { reason: String },
+    /// Gateway has no record of this idempotency key (safe to retry).
+    NotFound,
+}
+
+/// Errors emitted by payment gateway adapters, distinguishing unknown timeout outcomes.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum GatewayError {
+    /// Network timeout or truncated response; gateway state is unknown and MUST be reconciled.
+    #[error("gateway timeout with unknown outcome: {0}")]
+    TimeoutUnknownOutcome(String),
+
+    /// Gateway explicitly reported transient unavailability (e.g. HTTP 503).
+    #[error("gateway transiently unavailable: {0}")]
+    TransientUnavailable(String),
+
+    /// Gateway permanently rejected the refund request.
+    #[error("gateway permanently declined refund: {0}")]
+    PermanentDecline(String),
+}
+
+/// Result of attempting to acquire an idempotency slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdempotencyBeginResult {
+    /// Caller owns the in-progress lock and must either `complete` or `release` it.
+    Acquired,
+    /// Request with matching key and payload hash already completed; replay cached response.
+    Replay {
+        response_status: i16,
+        response_body: serde_json::Value,
+    },
+}
+
+/// Persistence port for internal user accounts.
+#[async_trait]
+pub trait UserRepository: Send + Sync {
+    async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError>;
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, DomainError>;
+    async fn create(
+        &self,
+        email: &str,
+        password_hash: &str,
+        role: UserRole,
+    ) -> Result<User, DomainError>;
+}
+
+/// Persistence port for customer orders.
+#[async_trait]
+pub trait OrderRepository: Send + Sync {
+    async fn find_by_order_no(&self, order_no: &str) -> Result<Option<Order>, DomainError>;
+    async fn find_by_order_no_for_customer(
+        &self,
+        order_no: &str,
+        customer_line_id: &str,
+    ) -> Result<Option<Order>, DomainError>;
+    async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError>;
+    async fn create(
+        &self,
+        order_no: &str,
+        customer_line_id: &str,
+        amount: Money,
+        status: OrderStatus,
+        shipped_at: Option<DateTime<Utc>>,
+    ) -> Result<Order, DomainError>;
+    /// Atomically locks the order row (`SELECT ... FOR UPDATE`), verifies balance, and applies refund.
+    async fn apply_refund_locked(
+        &self,
+        order_id: Uuid,
+        refund_amount: Money,
+    ) -> Result<Order, DomainError>;
+}
+
+/// Input parameters for creating a refund case.
+#[derive(Debug, Clone)]
+pub struct CreateRefundCase {
+    pub case_no: String,
+    pub order_id: Option<Uuid>,
+    pub workflow_id: String,
+    pub customer_line_id: String,
+    pub requested_amount: Option<Money>,
+    pub reason: Option<String>,
+    pub status: RefundCaseStatus,
+    pub risk_level: RiskLevel,
+    pub initiator_user_id: Option<Uuid>,
+}
+
+/// Persistence port for refund cases.
+#[async_trait]
+pub trait RefundCaseRepository: Send + Sync {
+    async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError>;
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError>;
+    async fn find_by_workflow_id(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<RefundCase>, DomainError>;
+    async fn update_status_optimistic(
+        &self,
+        id: Uuid,
+        expected_version: i32,
+        next_status: RefundCaseStatus,
+        risk_level: Option<RiskLevel>,
+    ) -> Result<RefundCase, DomainError>;
+    async fn count_recent_by_customer(
+        &self,
+        customer_line_id: &str,
+        since: DateTime<Utc>,
+    ) -> Result<u32, DomainError>;
+}
+
+/// Persistence port for human-in-the-loop approval tasks.
+#[async_trait]
+pub trait ApprovalTaskRepository: Send + Sync {
+    async fn create(
+        &self,
+        case_id: Uuid,
+        required_role: UserRole,
+        sla_due_at: DateTime<Utc>,
+    ) -> Result<ApprovalTask, DomainError>;
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<ApprovalTask>, DomainError>;
+    async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError>;
+    async fn record_decision(
+        &self,
+        id: Uuid,
+        decided_by: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<String>,
+        next_status: ApprovalStatus,
+    ) -> Result<ApprovalTask, DomainError>;
+}
+
+/// Persistence port for two-phase payment gateway refund transactions.
+#[async_trait]
+pub trait RefundTransactionRepository: Send + Sync {
+    async fn create_pending(
+        &self,
+        case_id: Uuid,
+        provider_idempotency_key: &str,
+        amount: Money,
+    ) -> Result<RefundTransaction, DomainError>;
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundTransaction>, DomainError>;
+    async fn find_by_idempotency_key(
+        &self,
+        provider_idempotency_key: &str,
+    ) -> Result<Option<RefundTransaction>, DomainError>;
+    async fn update_status(
+        &self,
+        id: Uuid,
+        status: RefundTxStatus,
+        provider_tx_id: Option<String>,
+        failure_reason: Option<String>,
+        increment_attempt: bool,
+        reconciled_at: Option<DateTime<Utc>>,
+    ) -> Result<RefundTransaction, DomainError>;
+}
+
+/// Distributed/DB-backed idempotency store port.
+#[async_trait]
+pub trait IdempotencyStore: Send + Sync {
+    async fn begin(
+        &self,
+        scope: &str,
+        key: &str,
+        request_hash: &str,
+        ttl_secs: i64,
+    ) -> Result<IdempotencyBeginResult, DomainError>;
+
+    async fn complete(
+        &self,
+        scope: &str,
+        key: &str,
+        response_status: i16,
+        response_body: serde_json::Value,
+    ) -> Result<(), DomainError>;
+
+    async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError>;
+}
+
+/// Append-only tamper-evident audit log repository port.
+#[async_trait]
+pub trait AuditLogRepository: Send + Sync {
+    async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError>;
+    async fn list_by_entity(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+    ) -> Result<Vec<AuditLogEntry>, DomainError>;
+    async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError>;
+}
+
+/// External payment gateway port supporting both execution and timeout reconciliation.
+#[async_trait]
+pub trait PaymentGateway: Send + Sync {
+    async fn execute_refund(
+        &self,
+        req: GatewayRefundRequest,
+    ) -> Result<GatewayRefundResponse, GatewayError>;
+
+    async fn query_refund_by_idempotency_key(
+        &self,
+        provider_idempotency_key: &str,
+    ) -> Result<GatewayQueryResult, GatewayError>;
+}
+
+/// LINE Messaging API notification port.
+#[async_trait]
+pub trait LineNotifier: Send + Sync {
+    async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError>;
+    async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError>;
+}

@@ -1,0 +1,213 @@
+//! Deterministic refund eligibility rules, human review thresholds, and Maker-Checker checks.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{
+    error::DomainError,
+    model::{ApprovalStatus, ApprovalTask, Order, OrderStatus, RiskLevel, UserRole},
+    money::Money,
+};
+
+/// Configurable business thresholds for refund eligibility and human review routing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefundPolicyConfig {
+    /// Maximum number of days since order creation within which refunds are allowed.
+    pub refund_window_days: i64,
+    /// Refund amount (in minor units) at or above which human reviewer approval is required.
+    pub human_review_threshold_minor: i64,
+    /// Refund amount (in minor units) at or above which finance approver sign-off is required.
+    pub finance_approval_threshold_minor: i64,
+    /// Customer refund count threshold that triggers manual review.
+    pub frequent_refund_threshold: u32,
+}
+
+impl Default for RefundPolicyConfig {
+    fn default() -> Self {
+        Self {
+            refund_window_days: 14,
+            human_review_threshold_minor: 3_000,
+            finance_approval_threshold_minor: 20_000,
+            frequent_refund_threshold: 3,
+        }
+    }
+}
+
+/// Machine-readable reason code when a refund request is ineligible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IneligibilityCode {
+    InvalidAmount,
+    CurrencyMismatch,
+    OrderStatusNotRefundable,
+    ExceedsRefundableBalance,
+    RefundWindowExpired,
+}
+
+/// Deterministic outcome of evaluating refund eligibility and risk rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EligibilityOutcome {
+    /// Low-risk request eligible for automated refund execution.
+    EligibleAutoApprove {
+        risk_level: RiskLevel,
+        reasons: Vec<String>,
+    },
+    /// Request is eligible in principle, but must pause for human review.
+    EligibleNeedsHumanReview {
+        risk_level: RiskLevel,
+        required_role: UserRole,
+        reasons: Vec<String>,
+    },
+    /// Request fails business eligibility rules and is rejected.
+    Ineligible {
+        code: IneligibilityCode,
+        reason: String,
+    },
+}
+
+/// Evaluates deterministic refund eligibility and human-approval routing rules.
+pub fn evaluate_refund_eligibility(
+    config: &RefundPolicyConfig,
+    order: &Order,
+    requested_amount: Money,
+    now: DateTime<Utc>,
+    customer_recent_refund_count: u32,
+) -> Result<EligibilityOutcome, DomainError> {
+    if requested_amount.is_zero() {
+        return Ok(EligibilityOutcome::Ineligible {
+            code: IneligibilityCode::InvalidAmount,
+            reason: "requested refund amount must be greater than zero".to_owned(),
+        });
+    }
+
+    if requested_amount.currency() != order.currency() {
+        return Ok(EligibilityOutcome::Ineligible {
+            code: IneligibilityCode::CurrencyMismatch,
+            reason: format!(
+                "requested currency {} does not match order currency {}",
+                requested_amount.currency(),
+                order.currency()
+            ),
+        });
+    }
+
+    if matches!(
+        order.status,
+        OrderStatus::PendingPayment | OrderStatus::Cancelled | OrderStatus::Refunded
+    ) {
+        return Ok(EligibilityOutcome::Ineligible {
+            code: IneligibilityCode::OrderStatusNotRefundable,
+            reason: format!("order status '{}' is not eligible for refund", order.status),
+        });
+    }
+
+    let remaining = order.remaining_refundable()?;
+    if requested_amount.minor() > remaining.minor() {
+        return Ok(EligibilityOutcome::Ineligible {
+            code: IneligibilityCode::ExceedsRefundableBalance,
+            reason: format!(
+                "requested {requested_amount} exceeds remaining refundable balance {remaining}"
+            ),
+        });
+    }
+
+    let age_days = (now - order.created_at).num_days();
+    if age_days > config.refund_window_days {
+        return Ok(EligibilityOutcome::Ineligible {
+            code: IneligibilityCode::RefundWindowExpired,
+            reason: format!(
+                "order age of {age_days} days exceeds {}-day refund window",
+                config.refund_window_days
+            ),
+        });
+    }
+
+    let mut triggers = Vec::new();
+    let mut risk_level = RiskLevel::Low;
+    let mut required_role: Option<UserRole> = None;
+
+    if requested_amount.minor() >= config.finance_approval_threshold_minor {
+        triggers.push(format!(
+            "amount {} meets high-value finance threshold ({})",
+            requested_amount, config.finance_approval_threshold_minor
+        ));
+        risk_level = RiskLevel::Critical;
+        required_role = Some(UserRole::FinanceApprover);
+    } else if requested_amount.minor() >= config.human_review_threshold_minor {
+        triggers.push(format!(
+            "amount {} meets manual review threshold ({})",
+            requested_amount, config.human_review_threshold_minor
+        ));
+        risk_level = risk_level.max(RiskLevel::High);
+        required_role = Some(UserRole::RefundReviewer);
+    }
+
+    if matches!(order.status, OrderStatus::Shipping | OrderStatus::Shipped) {
+        triggers.push(format!(
+            "order is already in fulfillment state '{}' and requires shipment-interception check",
+            order.status
+        ));
+        risk_level = risk_level.max(RiskLevel::High);
+        if required_role.is_none() {
+            required_role = Some(UserRole::RefundReviewer);
+        }
+    }
+
+    if customer_recent_refund_count >= config.frequent_refund_threshold {
+        triggers.push(format!(
+            "customer has {customer_recent_refund_count} recent refunds (threshold {})",
+            config.frequent_refund_threshold
+        ));
+        risk_level = risk_level.max(RiskLevel::Medium);
+        if required_role.is_none() {
+            required_role = Some(UserRole::RefundReviewer);
+        }
+    }
+
+    if let Some(role) = required_role {
+        Ok(EligibilityOutcome::EligibleNeedsHumanReview {
+            risk_level,
+            required_role: role,
+            reasons: triggers,
+        })
+    } else {
+        Ok(EligibilityOutcome::EligibleAutoApprove {
+            risk_level: RiskLevel::Low,
+            reasons: vec!["low-risk order within auto-approve policy".to_owned()],
+        })
+    }
+}
+
+/// Validates authorization, task state, and Maker-Checker separation of duties for human approval.
+pub fn validate_human_decision(
+    task: &ApprovalTask,
+    actor_id: Uuid,
+    actor_role: UserRole,
+    initiator_user_id: Option<Uuid>,
+) -> Result<(), DomainError> {
+    if !matches!(
+        task.status,
+        ApprovalStatus::Pending | ApprovalStatus::Escalated
+    ) {
+        return Err(DomainError::Conflict(format!(
+            "approval task {} is already finalized with status {}",
+            task.id, task.status
+        )));
+    }
+
+    if !actor_role.can_approve(task.required_role) {
+        return Err(DomainError::Forbidden(format!(
+            "role {} cannot approve task requiring {}",
+            actor_role, task.required_role
+        )));
+    }
+
+    if initiator_user_id == Some(actor_id) {
+        return Err(DomainError::Forbidden(
+            "maker-checker violation: cannot approve own initiated request".to_owned(),
+        ));
+    }
+
+    Ok(())
+}

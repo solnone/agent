@@ -1,0 +1,147 @@
+//! `PostgreSQL` repository for human-in-the-loop approval tasks.
+
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use domain::{
+    ApprovalDecisionKind, ApprovalStatus, ApprovalTask, ApprovalTaskRepository, DomainError,
+    UserRole,
+};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+};
+use uuid::Uuid;
+
+use crate::entities::approval_tasks;
+
+/// `SeaORM`-backed `ApprovalTaskRepository`.
+#[derive(Clone)]
+pub struct PgApprovalTaskRepository {
+    db: DatabaseConnection,
+}
+
+impl PgApprovalTaskRepository {
+    /// Creates a new `PgApprovalTaskRepository`.
+    pub const fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl ApprovalTaskRepository for PgApprovalTaskRepository {
+    async fn create(
+        &self,
+        case_id: Uuid,
+        required_role: UserRole,
+        sla_due_at: DateTime<Utc>,
+    ) -> Result<ApprovalTask, DomainError> {
+        let now = Utc::now().fixed_offset();
+        let active = approval_tasks::ActiveModel {
+            id: Set(Uuid::now_v7()),
+            case_id: Set(case_id),
+            required_role: Set(required_role.as_str().to_owned()),
+            status: Set(ApprovalStatus::Pending.as_str().to_owned()),
+            decided_by: Set(None),
+            decision: Set(None),
+            decision_note: Set(None),
+            decided_at: Set(None),
+            sla_due_at: Set(sla_due_at.fixed_offset()),
+            created_at: Set(now),
+        };
+
+        let inserted = active.insert(&self.db).await.map_err(|err| {
+            DomainError::Infrastructure(format!("failed to create approval task: {err}"))
+        })?;
+
+        model_to_domain(inserted)
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<ApprovalTask>, DomainError> {
+        let row = approval_tasks::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval task query failed: {err}"))
+            })?;
+
+        row.map(model_to_domain).transpose()
+    }
+
+    async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
+        let rows = approval_tasks::Entity::find()
+            .filter(approval_tasks::Column::Status.is_in([
+                ApprovalStatus::Pending.as_str(),
+                ApprovalStatus::Escalated.as_str(),
+            ]))
+            .order_by_asc(approval_tasks::Column::SlaDueAt)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval task list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn record_decision(
+        &self,
+        id: Uuid,
+        decided_by: Uuid,
+        decision: ApprovalDecisionKind,
+        note: Option<String>,
+        next_status: ApprovalStatus,
+    ) -> Result<ApprovalTask, DomainError> {
+        let active = approval_tasks::ActiveModel {
+            id: Set(id),
+            status: Set(next_status.as_str().to_owned()),
+            decided_by: Set(Some(decided_by)),
+            decision: Set(Some(decision.as_str().to_owned())),
+            decision_note: Set(note),
+            decided_at: Set(Some(Utc::now().fixed_offset())),
+            ..Default::default()
+        };
+
+        let res = approval_tasks::Entity::update_many()
+            .set(active)
+            .filter(approval_tasks::Column::Id.eq(id))
+            .filter(approval_tasks::Column::Status.is_in([
+                ApprovalStatus::Pending.as_str(),
+                ApprovalStatus::Escalated.as_str(),
+            ]))
+            .exec(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval decision update failed: {err}"))
+            })?;
+
+        if res.rows_affected == 0 {
+            return Err(DomainError::Conflict(format!(
+                "approval task {id} is not pending or does not exist"
+            )));
+        }
+
+        self.find_by_id(id)
+            .await?
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))
+    }
+}
+
+fn model_to_domain(m: approval_tasks::Model) -> Result<ApprovalTask, DomainError> {
+    Ok(ApprovalTask {
+        id: m.id,
+        case_id: m.case_id,
+        required_role: UserRole::from_str(&m.required_role)?,
+        status: ApprovalStatus::from_str(&m.status)?,
+        decided_by: m.decided_by,
+        decision: m
+            .decision
+            .as_deref()
+            .map(ApprovalDecisionKind::from_str)
+            .transpose()?,
+        decision_note: m.decision_note,
+        decided_at: m.decided_at.map(|dt| dt.with_timezone(&Utc)),
+        sla_due_at: m.sla_due_at.with_timezone(&Utc),
+        created_at: m.created_at.with_timezone(&Utc),
+    })
+}
