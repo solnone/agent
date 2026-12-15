@@ -69,6 +69,26 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         row.map(model_to_domain).transpose()
     }
 
+    async fn find_open_by_case_id(
+        &self,
+        case_id: Uuid,
+    ) -> Result<Option<ApprovalTask>, DomainError> {
+        let row = approval_tasks::Entity::find()
+            .filter(approval_tasks::Column::CaseId.eq(case_id))
+            .filter(approval_tasks::Column::Status.is_in([
+                ApprovalStatus::Pending.as_str(),
+                ApprovalStatus::Escalated.as_str(),
+            ]))
+            .order_by_desc(approval_tasks::Column::CreatedAt)
+            .one(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("open approval task query failed: {err}"))
+            })?;
+
+        row.map(model_to_domain).transpose()
+    }
+
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
         let rows = approval_tasks::Entity::find()
             .filter(approval_tasks::Column::Status.is_in([
@@ -83,6 +103,50 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             })?;
 
         rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval escalate tx begin failed: {err}"))
+        })?;
+
+        let existing_model = approval_tasks::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval escalate lock query failed: {err}"))
+            })?
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
+
+        let existing = model_to_domain(existing_model)?;
+        if existing.status == ApprovalStatus::Escalated {
+            tx.commit().await.map_err(|err| {
+                DomainError::Infrastructure(format!("approval escalate commit failed: {err}"))
+            })?;
+            return Ok(existing);
+        }
+        if existing.status != ApprovalStatus::Pending {
+            return Err(DomainError::Conflict(format!(
+                "approval task {id} cannot be escalated from status {}",
+                existing.status
+            )));
+        }
+
+        let active = approval_tasks::ActiveModel {
+            id: Set(id),
+            status: Set(ApprovalStatus::Escalated.as_str().to_owned()),
+            ..Default::default()
+        };
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval escalate update failed: {err}"))
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval escalate commit failed: {err}"))
+        })?;
+
+        model_to_domain(updated)
     }
 
     async fn record_decision(

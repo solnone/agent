@@ -4,7 +4,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use agent::MockRefundAgent;
 use domain::{
-    ApprovalDecisionKind, OrderRepository, OrderStatus, RefundCaseStatus, RefundPolicyConfig,
+    ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, OrderRepository, OrderStatus,
+    RefundCaseStatus, RefundPolicyConfig,
 };
 use infrastructure::{
     FaultMode, InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
@@ -29,6 +30,7 @@ struct LiveTemporalContext {
     client: Client,
     task_queue: String,
     orders: Arc<InMemoryOrderRepository>,
+    approvals: Arc<InMemoryApprovalTaskRepository>,
     gateway: Arc<MockPaymentGateway>,
     line_notifier: Arc<MockLineNotifier>,
 }
@@ -65,7 +67,7 @@ where
         agent,
         orders: orders.clone(),
         cases,
-        approvals,
+        approvals: approvals.clone(),
         refund_txs,
         audit_logs,
         payment_gateway: gateway.clone(),
@@ -87,6 +89,7 @@ where
         client,
         task_queue,
         orders,
+        approvals,
         gateway,
         line_notifier,
     };
@@ -270,6 +273,12 @@ async fn live_temporal_sla_escalation_and_update_validator() {
         let task_id = escalated
             .approval_task_id
             .ok_or("missing approval_task_id")?;
+        let task = ctx
+            .approvals
+            .find_by_id(task_id)
+            .await?
+            .ok_or("approval task missing")?;
+        assert_eq!(task.status, ApprovalStatus::Escalated);
 
         // Invalid task_id is rejected by #[update_validator].
         let handle = ctx
@@ -353,6 +362,137 @@ async fn live_temporal_timeout_after_commit_reconciles_with_zero_double_refund()
         assert!(output.provider_tx_id.is_some());
         assert_eq!(ctx.gateway.committed_refund_count(), 1);
         assert_eq!(ctx.gateway.total_execute_calls(), 1);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+async fn send_customer_signal(
+    client: &Client,
+    task_queue: &str,
+    workflow_id: &str,
+    wf_input: &RefundWorkflowInput,
+    event_id: &str,
+    text: &str,
+) -> TestResult {
+    let start_opts = WorkflowStartOptions::new(task_queue, workflow_id)
+        .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
+        .build();
+    client
+        .signal_with_start_workflow(
+            RefundWorkflow::run,
+            wf_input.clone(),
+            RefundWorkflow::customer_message,
+            CustomerMessageSignal {
+                event_id: event_id.to_owned(),
+                text: text.to_owned(),
+                reply_token: None,
+            },
+            start_opts,
+        )
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires running Temporal server (docker compose up -d temporal)"]
+async fn live_temporal_request_info_loop_and_signal_dedup() {
+    run_with_live_worker(|ctx| async move {
+        let workflow_id = format!("refund-e2e-reqinfo-{}", Uuid::new_v4());
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-e2e-reqinfo".to_owned(),
+            timings: RefundWorkflowTimings::fast_for_test(),
+        };
+
+        // Send exact same event_id twice; workflow deduplicates and processes 1 turn.
+        for _ in 0..2 {
+            send_customer_signal(
+                &ctx.client,
+                &ctx.task_queue,
+                &workflow_id,
+                &wf_input,
+                "evt-req-dup-1",
+                "我要退款訂單 ORD-2026-001，已經出貨想退",
+            )
+            .await?;
+        }
+
+        let first_pending = poll_until_phase(
+            &ctx.client,
+            &workflow_id,
+            &[RefundCaseStatus::PendingHumanApproval],
+        )
+        .await?;
+        assert_eq!(first_pending.clarification_turns, 1);
+        let first_task_id = first_pending
+            .approval_task_id
+            .ok_or("missing first approval_task_id")?;
+
+        let handle = ctx
+            .client
+            .get_workflow_handle::<RefundWorkflow>(&workflow_id);
+        handle
+            .execute_update(
+                RefundWorkflow::submit_human_decision,
+                HumanDecisionUpdate {
+                    task_id: first_task_id,
+                    actor_id: Uuid::new_v4(),
+                    decision: ApprovalDecisionKind::RequestInfo,
+                    note: Some("請補充物流追蹤單號或收件狀況".to_owned()),
+                },
+                WorkflowExecuteUpdateOptions::default(),
+            )
+            .await?;
+
+        let waiting = poll_until_phase(
+            &ctx.client,
+            &workflow_id,
+            &[RefundCaseStatus::WaitingCustomerInfo],
+        )
+        .await?;
+        assert_eq!(waiting.approval_task_id, None);
+        assert!(!waiting.sla_escalated);
+
+        send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-req-follow-2",
+            "已拒收商品，訂單 ORD-2026-001 麻煩取消出貨並退款",
+        )
+        .await?;
+
+        let second_pending = poll_until_phase(
+            &ctx.client,
+            &workflow_id,
+            &[RefundCaseStatus::PendingHumanApproval],
+        )
+        .await?;
+        let second_task_id = second_pending
+            .approval_task_id
+            .ok_or("missing second approval_task_id")?;
+        assert_ne!(first_task_id, second_task_id);
+
+        handle
+            .execute_update(
+                RefundWorkflow::submit_human_decision,
+                HumanDecisionUpdate {
+                    task_id: second_task_id,
+                    actor_id: Uuid::new_v4(),
+                    decision: ApprovalDecisionKind::Approve,
+                    note: Some("confirmed parcel refused".to_owned()),
+                },
+                WorkflowExecuteUpdateOptions::default(),
+            )
+            .await?;
+
+        let output = handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+        assert_eq!(output.final_status, RefundCaseStatus::Refunded);
         Ok(())
     })
     .await

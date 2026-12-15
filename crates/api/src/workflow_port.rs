@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use domain::{ApprovalDecisionKind, DomainError};
 use temporalio_client::{
     Client, WorkflowExecuteUpdateOptions, WorkflowIdReusePolicy, WorkflowQueryOptions,
-    WorkflowStartOptions, errors::WorkflowQueryError,
+    WorkflowStartOptions,
+    errors::{WorkflowQueryError, WorkflowUpdateError},
 };
 use uuid::Uuid;
 use workflows::{
@@ -137,10 +138,17 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
         handle
             .execute_update(RefundWorkflow::submit_human_decision, update, opts)
             .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!(
-                    "failed to execute Temporal approval update on {workflow_id}: {err}"
-                ))
+            .map_err(|err| match err {
+                WorkflowUpdateError::Failed(failure) => DomainError::Conflict(format!(
+                    "workflow rejected human decision update: {}",
+                    failure.message
+                )),
+                WorkflowUpdateError::NotFound(_) => {
+                    DomainError::NotFound(format!("workflow '{workflow_id}' not found"))
+                }
+                other => DomainError::Infrastructure(format!(
+                    "failed to execute Temporal approval update on {workflow_id}: {other}"
+                )),
             })?;
 
         Ok(())

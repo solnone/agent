@@ -131,6 +131,7 @@ pub struct CreateRefundCase {
 pub trait RefundCaseRepository: Send + Sync {
     async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError>;
+    async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError>;
     async fn find_by_workflow_id(
         &self,
         workflow_id: &str,
@@ -159,7 +160,12 @@ pub trait ApprovalTaskRepository: Send + Sync {
         sla_due_at: DateTime<Utc>,
     ) -> Result<ApprovalTask, DomainError>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<ApprovalTask>, DomainError>;
+    async fn find_open_by_case_id(
+        &self,
+        case_id: Uuid,
+    ) -> Result<Option<ApprovalTask>, DomainError>;
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError>;
+    async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError>;
     async fn record_decision(
         &self,
         id: Uuid,

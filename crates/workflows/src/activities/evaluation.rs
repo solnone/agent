@@ -1,0 +1,384 @@
+//! Idempotent case preparation, eligibility evaluation, SLA escalation, and HITL decision activities.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use domain::{
+    CreateRefundCase, DomainError, EligibilityOutcome, Money, Order, OrderRepository, RefundCase,
+    RefundCaseRepository, RefundCaseStatus, RiskLevel, evaluate_refund_eligibility,
+};
+use serde_json::json;
+use temporalio_sdk::activities::ActivityError;
+use uuid::Uuid;
+
+use crate::types::{
+    ApplyHumanDecisionInput, EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput,
+};
+
+use super::{
+    RefundActivities, append_case_audit,
+    errors::{map_domain_error, non_retryable},
+    load_case,
+};
+
+pub(super) async fn run_evaluate_and_prepare(
+    act: &RefundActivities,
+    input: &EvaluateCaseInput,
+) -> Result<EvaluateCaseOutput, ActivityError> {
+    let order = load_owned_order(&act.orders, &input.order_no, &input.customer_line_id).await?;
+    let amount = resolve_requested_amount(&order, input.requested_minor)?;
+    let now = Utc::now();
+
+    let recent_count = act
+        .cases
+        .count_recent_by_customer(&input.customer_line_id, now - Duration::days(30))
+        .await
+        .map_err(map_domain_error)?;
+
+    let eligibility = evaluate_refund_eligibility(&act.policy, &order, amount, now, recent_count)
+        .map_err(map_domain_error)?;
+
+    let case = prepare_evaluating_case(&act.cases, input, &order, amount).await?;
+    let (final_case, approval_task_id, customer_message) =
+        finalize_evaluation_state(act, input, &case, &eligibility, now).await?;
+
+    append_case_audit(
+        &act.audit_logs,
+        &input.trace_id,
+        &final_case,
+        "ELIGIBILITY_EVALUATED",
+        json!({
+            "order_no": order.order_no,
+            "amount_minor": amount.minor(),
+            "currency": amount.currency().as_str(),
+            "eligibility": &eligibility,
+            "approval_task_id": approval_task_id,
+        }),
+    )
+    .await;
+
+    Ok(EvaluateCaseOutput {
+        case_id: final_case.id,
+        order_no: order.order_no,
+        requested_amount: amount,
+        eligibility,
+        approval_task_id,
+        customer_message,
+    })
+}
+
+pub(super) async fn run_escalate_approval(
+    act: &RefundActivities,
+    input: &EscalateApprovalInput,
+) -> Result<(), ActivityError> {
+    match act.approvals.mark_escalated(input.approval_task_id).await {
+        Ok(_) | Err(DomainError::Conflict(_)) => {}
+        Err(err) => return Err(map_domain_error(err)),
+    }
+
+    let case = load_case(&act.cases, input.case_id).await?;
+    if case.status == RefundCaseStatus::PendingHumanApproval {
+        let updated = act
+            .cases
+            .update_status_optimistic(
+                case.id,
+                case.version,
+                RefundCaseStatus::EscalatedApproval,
+                Some(RiskLevel::Critical),
+            )
+            .await
+            .map_err(map_domain_error)?;
+
+        append_case_audit(
+            &act.audit_logs,
+            &input.trace_id,
+            &updated,
+            "APPROVAL_SLA_ESCALATED",
+            json!({
+                "approval_task_id": input.approval_task_id,
+                "workflow_id": input.workflow_id,
+            }),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+pub(super) async fn run_apply_human_decision(
+    act: &RefundActivities,
+    input: &ApplyHumanDecisionInput,
+) -> Result<(), ActivityError> {
+    match act
+        .approvals
+        .record_decision(
+            input.approval_task_id,
+            input.actor_id,
+            input.decision,
+            input.note.clone(),
+        )
+        .await
+    {
+        Ok(_) | Err(DomainError::Conflict(_)) => {}
+        Err(err) => return Err(map_domain_error(err)),
+    }
+
+    let target_status = match input.decision {
+        domain::ApprovalDecisionKind::Approve => RefundCaseStatus::RefundExecuting,
+        domain::ApprovalDecisionKind::Reject => RefundCaseStatus::HumanRejected,
+        domain::ApprovalDecisionKind::RequestInfo => RefundCaseStatus::WaitingCustomerInfo,
+    };
+
+    let case = load_case(&act.cases, input.case_id).await?;
+    if case.status.can_transition_to(target_status) {
+        let updated = act
+            .cases
+            .update_status_optimistic(case.id, case.version, target_status, None)
+            .await
+            .map_err(map_domain_error)?;
+
+        append_case_audit(
+            &act.audit_logs,
+            &input.trace_id,
+            &updated,
+            "WORKFLOW_HUMAN_DECISION_APPLIED",
+            json!({
+                "approval_task_id": input.approval_task_id,
+                "actor_id": input.actor_id,
+                "decision": input.decision.as_str(),
+                "note": input.note,
+            }),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+async fn prepare_evaluating_case(
+    cases: &Arc<dyn RefundCaseRepository>,
+    input: &EvaluateCaseInput,
+    order: &Order,
+    amount: Money,
+) -> Result<RefundCase, ActivityError> {
+    if let Some(existing_id) = input.existing_case_id {
+        let mut current = load_case(cases, existing_id).await?;
+        if current.status == RefundCaseStatus::WaitingCustomerInfo {
+            current = cases
+                .update_status_optimistic(
+                    current.id,
+                    current.version,
+                    RefundCaseStatus::Analyzing,
+                    None,
+                )
+                .await
+                .map_err(map_domain_error)?;
+        }
+        if current.status == RefundCaseStatus::Analyzing {
+            current = cases
+                .update_status_optimistic(
+                    current.id,
+                    current.version,
+                    RefundCaseStatus::EvaluatingEligibility,
+                    None,
+                )
+                .await
+                .map_err(map_domain_error)?;
+        }
+        return Ok(current);
+    }
+
+    let case_no = deterministic_case_no(&input.run_id);
+    if let Some(existing) = cases
+        .find_by_case_no(&case_no)
+        .await
+        .map_err(map_domain_error)?
+    {
+        return Ok(existing);
+    }
+
+    cases
+        .create(CreateRefundCase {
+            case_no,
+            order_id: Some(order.id),
+            workflow_id: input.workflow_id.clone(),
+            customer_line_id: input.customer_line_id.clone(),
+            requested_amount: Some(amount),
+            reason: Some(input.reason.clone()),
+            status: RefundCaseStatus::EvaluatingEligibility,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .map_err(map_domain_error)
+}
+
+async fn finalize_evaluation_state(
+    act: &RefundActivities,
+    input: &EvaluateCaseInput,
+    case: &RefundCase,
+    eligibility: &EligibilityOutcome,
+    now: DateTime<Utc>,
+) -> Result<(RefundCase, Option<Uuid>, String), ActivityError> {
+    match eligibility {
+        EligibilityOutcome::EligibleAutoApprove { risk_level, .. } => {
+            let updated = if case.status == RefundCaseStatus::RefundExecuting {
+                case.clone()
+            } else {
+                act.cases
+                    .update_status_optimistic(
+                        case.id,
+                        case.version,
+                        RefundCaseStatus::RefundExecuting,
+                        Some(*risk_level),
+                    )
+                    .await
+                    .map_err(map_domain_error)?
+            };
+            Ok((
+                updated,
+                None,
+                format!(
+                    "您的訂單 {} 退款申請符合自動核准條件，正在為您辦理退款中。",
+                    input.order_no
+                ),
+            ))
+        }
+        EligibilityOutcome::EligibleNeedsHumanReview {
+            risk_level,
+            required_role,
+            reasons,
+        } => {
+            let updated = if matches!(
+                case.status,
+                RefundCaseStatus::PendingHumanApproval | RefundCaseStatus::EscalatedApproval
+            ) {
+                case.clone()
+            } else {
+                act.cases
+                    .update_status_optimistic(
+                        case.id,
+                        case.version,
+                        RefundCaseStatus::PendingHumanApproval,
+                        Some(*risk_level),
+                    )
+                    .await
+                    .map_err(map_domain_error)?
+            };
+            let task_id =
+                ensure_open_approval_task(act, input, &updated, *required_role, reasons, now)
+                    .await?;
+            let case_no = updated.case_no.clone();
+            Ok((
+                updated,
+                Some(task_id),
+                format!(
+                    "已收到您的訂單 {} 退款申請（案件編號 {}），目前由專員人工審核中，完成後將立即通知您。",
+                    input.order_no, case_no
+                ),
+            ))
+        }
+        EligibilityOutcome::Ineligible { reason, .. } => {
+            let updated = if case.status == RefundCaseStatus::AutoRejected {
+                case.clone()
+            } else {
+                act.cases
+                    .update_status_optimistic(
+                        case.id,
+                        case.version,
+                        RefundCaseStatus::AutoRejected,
+                        None,
+                    )
+                    .await
+                    .map_err(map_domain_error)?
+            };
+            Ok((
+                updated,
+                None,
+                format!("很抱歉，訂單 {} 無法辦理退款：{reason}", input.order_no),
+            ))
+        }
+    }
+}
+
+async fn ensure_open_approval_task(
+    act: &RefundActivities,
+    input: &EvaluateCaseInput,
+    case: &RefundCase,
+    required_role: domain::UserRole,
+    reasons: &[String],
+    now: DateTime<Utc>,
+) -> Result<Uuid, ActivityError> {
+    if let Some(existing_task) = act
+        .approvals
+        .find_open_by_case_id(case.id)
+        .await
+        .map_err(map_domain_error)?
+    {
+        return Ok(existing_task.id);
+    }
+
+    let sla_secs = i64::try_from(input.approval_sla_secs).unwrap_or(14_400);
+    let task = act
+        .approvals
+        .create(
+            case.id,
+            required_role,
+            now + Duration::seconds(sla_secs.max(1)),
+        )
+        .await
+        .map_err(map_domain_error)?;
+
+    append_case_audit(
+        &act.audit_logs,
+        &input.trace_id,
+        case,
+        "APPROVAL_TASK_CREATED",
+        json!({
+            "approval_task_id": task.id,
+            "required_role": required_role.as_str(),
+            "reasons": reasons,
+        }),
+    )
+    .await;
+
+    Ok(task.id)
+}
+
+fn deterministic_case_no(run_id: &str) -> String {
+    let suffix: String = run_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(16)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if suffix.is_empty() {
+        "RC-UNKNOWN".to_owned()
+    } else {
+        format!("RC-{suffix}")
+    }
+}
+
+async fn load_owned_order(
+    orders: &Arc<dyn OrderRepository>,
+    order_no: &str,
+    customer_line_id: &str,
+) -> Result<Order, ActivityError> {
+    orders
+        .find_by_order_no_for_customer(order_no, customer_line_id)
+        .await
+        .map_err(map_domain_error)?
+        .ok_or_else(|| {
+            non_retryable(format!(
+                "order '{order_no}' not found for customer '{customer_line_id}'"
+            ))
+        })
+}
+
+fn resolve_requested_amount(
+    order: &Order,
+    requested_minor: Option<i64>,
+) -> Result<Money, ActivityError> {
+    match requested_minor {
+        Some(minor) => Money::new(minor, order.currency()).map_err(map_domain_error),
+        None => order.remaining_refundable().map_err(map_domain_error),
+    }
+}

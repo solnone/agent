@@ -131,11 +131,13 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
         .await?;
 
     let case_repo = PgRefundCaseRepository::new(db.clone());
+    let shared_wf_id = format!("wf-{}", Uuid::new_v4());
+    let case_no = format!("CASE-{}", Uuid::new_v4());
     let case = case_repo
         .create(CreateRefundCase {
-            case_no: format!("CASE-{}", Uuid::new_v4()),
+            case_no: case_no.clone(),
             order_id: Some(order_id),
-            workflow_id: format!("wf-{}", Uuid::new_v4()),
+            workflow_id: shared_wf_id.clone(),
             customer_line_id: "U-IT-001".to_owned(),
             requested_amount: Some(Money::new(800, Currency::Twd)?),
             reason: Some("duplicate order".to_owned()),
@@ -145,6 +147,32 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
         })
         .await?;
     assert_eq!(case.version, 1);
+    assert_eq!(
+        case_repo.find_by_case_no(&case_no).await?.map(|c| c.id),
+        Some(case.id)
+    );
+
+    // Migration 2 allows reusing workflow_id across sequential runs.
+    let second_case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-{}", Uuid::new_v4()),
+            order_id: Some(order_id),
+            workflow_id: shared_wf_id.clone(),
+            customer_line_id: "U-IT-001".to_owned(),
+            requested_amount: Some(Money::new(400, Currency::Twd)?),
+            reason: Some("second run".to_owned()),
+            status: RefundCaseStatus::EvaluatingEligibility,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    assert_eq!(
+        case_repo
+            .find_by_workflow_id(&shared_wf_id)
+            .await?
+            .map(|c| c.id),
+        Some(second_case.id)
+    );
 
     let updated_case = case_repo
         .update_status_optimistic(
@@ -162,27 +190,49 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
         .await;
     assert!(matches!(stale_update, Err(DomainError::Conflict(_))));
 
+    verify_approval_lifecycle(db, case.id, reviewer.id).await?;
+    Ok(case.id)
+}
+
+async fn verify_approval_lifecycle(
+    db: &DatabaseConnection,
+    case_id: Uuid,
+    reviewer_id: Uuid,
+) -> TestResult {
     let approval_repo = PgApprovalTaskRepository::new(db.clone());
     let task = approval_repo
         .create(
-            case.id,
+            case_id,
             UserRole::RefundReviewer,
             Utc::now() + Duration::hours(4),
         )
         .await?;
+    assert_eq!(
+        approval_repo
+            .find_open_by_case_id(case_id)
+            .await?
+            .map(|t| t.id),
+        Some(task.id)
+    );
+    let escalated = approval_repo.mark_escalated(task.id).await?;
+    assert_eq!(escalated.status, ApprovalStatus::Escalated);
+    let escalated_again = approval_repo.mark_escalated(task.id).await?;
+    assert_eq!(escalated_again.status, ApprovalStatus::Escalated);
+
     let approved = approval_repo
         .record_decision(
             task.id,
-            reviewer.id,
+            reviewer_id,
             ApprovalDecisionKind::Approve,
             Some("verified".to_owned()),
         )
         .await?;
     assert_eq!(approved.status, ApprovalStatus::Approved);
+    assert!(approval_repo.find_open_by_case_id(case_id).await?.is_none());
 
     assert!(matches!(
         approval_repo
-            .record_decision(task.id, reviewer.id, ApprovalDecisionKind::Reject, None)
+            .record_decision(task.id, reviewer_id, ApprovalDecisionKind::Reject, None)
             .await,
         Err(DomainError::Conflict(_))
     ));
@@ -190,14 +240,14 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
         approval_repo
             .record_decision(
                 Uuid::new_v4(),
-                reviewer.id,
+                reviewer_id,
                 ApprovalDecisionKind::Approve,
                 None
             )
             .await,
         Err(DomainError::NotFound(_))
     ));
-    Ok(case.id)
+    Ok(())
 }
 
 async fn verify_refund_transactions(db: &DatabaseConnection, case_id: Uuid) -> TestResult {

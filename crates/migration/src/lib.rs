@@ -4,6 +4,7 @@ pub use sea_orm_migration::MigratorTrait;
 use sea_orm_migration::prelude::*;
 
 mod m20261215_000001_create_core_tables;
+mod m20261215_000002_relax_refund_case_workflow_id_unique;
 
 /// Workspace migration registry.
 pub struct Migrator;
@@ -11,7 +12,10 @@ pub struct Migrator;
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![Box::new(m20261215_000001_create_core_tables::Migration)]
+        vec![
+            Box::new(m20261215_000001_create_core_tables::Migration),
+            Box::new(m20261215_000002_relax_refund_case_workflow_id_unique::Migration),
+        ]
     }
 }
 
@@ -21,6 +25,6 @@ mod tests {
 
     #[test]
     fn migrator_registers_core_migration() {
-        assert_eq!(Migrator::migrations().len(), 1);
+        assert_eq!(Migrator::migrations().len(), 2);
     }
 }

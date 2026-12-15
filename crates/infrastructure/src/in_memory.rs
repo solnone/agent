@@ -180,13 +180,11 @@ impl InMemoryRefundCaseRepository {
 impl RefundCaseRepository for InMemoryRefundCaseRepository {
     async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError> {
         let mut guard = self.cases.lock().map_err(|e| lock_err(&e))?;
-        if guard
-            .values()
-            .any(|c| c.case_no == input.case_no || c.workflow_id == input.workflow_id)
-        {
-            return Err(DomainError::Conflict(
-                "duplicate case_no or workflow_id".to_owned(),
-            ));
+        if guard.values().any(|c| c.case_no == input.case_no) {
+            return Err(DomainError::Conflict(format!(
+                "duplicate case_no '{}'",
+                input.case_no
+            )));
         }
         let now = Utc::now();
         let case = RefundCase {
@@ -213,6 +211,11 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         Ok(guard.get(&id).cloned())
     }
 
+    async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.values().find(|c| c.case_no == case_no).cloned())
+    }
+
     async fn find_by_workflow_id(
         &self,
         workflow_id: &str,
@@ -220,7 +223,8 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
         Ok(guard
             .values()
-            .find(|c| c.workflow_id == workflow_id)
+            .filter(|c| c.workflow_id == workflow_id)
+            .max_by_key(|c| c.created_at)
             .cloned())
     }
 
@@ -310,6 +314,24 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         Ok(guard.get(&id).cloned())
     }
 
+    async fn find_open_by_case_id(
+        &self,
+        case_id: Uuid,
+    ) -> Result<Option<ApprovalTask>, DomainError> {
+        let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard
+            .values()
+            .filter(|t| {
+                t.case_id == case_id
+                    && matches!(
+                        t.status,
+                        ApprovalStatus::Pending | ApprovalStatus::Escalated
+                    )
+            })
+            .max_by_key(|t| t.created_at)
+            .cloned())
+    }
+
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
         let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
         let mut pending: Vec<ApprovalTask> = guard
@@ -324,6 +346,24 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
             .collect();
         pending.sort_by_key(|a| a.sla_due_at);
         Ok(pending)
+    }
+
+    async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError> {
+        let mut guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        let task = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
+        if task.status == ApprovalStatus::Escalated {
+            return Ok(task.clone());
+        }
+        if task.status != ApprovalStatus::Pending {
+            return Err(DomainError::Conflict(format!(
+                "approval task {id} cannot be escalated from status {}",
+                task.status
+            )));
+        }
+        task.status = ApprovalStatus::Escalated;
+        Ok(task.clone())
     }
 
     async fn record_decision(

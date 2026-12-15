@@ -10,7 +10,6 @@ pub struct Model {
     #[sea_orm(unique)]
     pub case_no: String,
     pub order_id: Option<Uuid>,
-    #[sea_orm(unique)]
     pub workflow_id: String,
     pub customer_line_id: String,
     pub requested_minor: Option<i64>,

@@ -10,7 +10,7 @@ use domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    QuerySelect, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -71,12 +71,25 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         row.map(model_to_domain).transpose()
     }
 
+    async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError> {
+        let row = refund_cases::Entity::find()
+            .filter(refund_cases::Column::CaseNo.eq(case_no))
+            .one(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case query failed: {err}"))
+            })?;
+
+        row.map(model_to_domain).transpose()
+    }
+
     async fn find_by_workflow_id(
         &self,
         workflow_id: &str,
     ) -> Result<Option<RefundCase>, DomainError> {
         let row = refund_cases::Entity::find()
             .filter(refund_cases::Column::WorkflowId.eq(workflow_id))
+            .order_by_desc(refund_cases::Column::CreatedAt)
             .one(&self.db)
             .await
             .map_err(|err| {

@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use agent::MockRefundAgent;
 use domain::{
-    OrderRepository, OrderStatus, RefundPolicyConfig, RefundTransactionRepository, RefundTxStatus,
+    ApprovalStatus, ApprovalTaskRepository, OrderRepository, OrderStatus, RefundCaseRepository,
+    RefundCaseStatus, RefundPolicyConfig, RefundTransactionRepository, RefundTxStatus,
 };
 use infrastructure::{
     FaultMode, InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
@@ -15,8 +16,8 @@ use temporalio_sdk::testing::ActivityEnvironment;
 use workflows::{
     RefundActivities,
     types::{
-        EvaluateCaseInput, ExecuteRefundActivityInput, ExecuteRefundActivityOutput,
-        ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+        EscalateApprovalInput, EvaluateCaseInput, ExecuteRefundActivityInput,
+        ExecuteRefundActivityOutput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
     },
 };
 
@@ -25,6 +26,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 struct ActivityTestHarness {
     activities: RefundActivities,
     orders: Arc<InMemoryOrderRepository>,
+    cases: Arc<InMemoryRefundCaseRepository>,
+    approvals: Arc<InMemoryApprovalTaskRepository>,
     refund_txs: Arc<InMemoryRefundTransactionRepository>,
     gateway: Arc<MockPaymentGateway>,
 }
@@ -51,8 +54,8 @@ async fn setup_harness() -> TestResult<ActivityTestHarness> {
     let activities = RefundActivities {
         agent,
         orders: orders.clone(),
-        cases,
-        approvals,
+        cases: cases.clone(),
+        approvals: approvals.clone(),
         refund_txs: refund_txs.clone(),
         audit_logs,
         payment_gateway: gateway.clone(),
@@ -63,6 +66,8 @@ async fn setup_harness() -> TestResult<ActivityTestHarness> {
     Ok(ActivityTestHarness {
         activities,
         orders,
+        cases,
+        approvals,
         refund_txs,
         gateway,
     })
@@ -82,6 +87,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
             RefundActivities::evaluate_eligibility_and_prepare_case,
             EvaluateCaseInput {
                 workflow_id: "wf-act-1".to_owned(),
+                run_id: "01949cf8-0000-7000-8000-000000000001".to_owned(),
                 trace_id: "trace-act-1".to_owned(),
                 customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
                 existing_case_id: None,
@@ -164,6 +170,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
             RefundActivities::evaluate_eligibility_and_prepare_case,
             EvaluateCaseInput {
                 workflow_id: "wf-act-2".to_owned(),
+                run_id: "01949cf8-0000-7000-8000-000000000002".to_owned(),
                 trace_id: "trace-act-2".to_owned(),
                 customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
                 existing_case_id: None,
@@ -220,4 +227,99 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
         ExecuteRefundActivityOutput::Succeeded { .. }
     ));
     assert_eq!(harness.gateway.committed_refund_count(), 1);
+}
+
+#[tokio::test]
+async fn evaluate_case_retry_is_idempotent_and_avoids_duplicate_approval_tasks() {
+    let harness = setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_input = EvaluateCaseInput {
+        workflow_id: "wf-act-retry".to_owned(),
+        run_id: "01949cf8-0000-7000-8000-000000000003".to_owned(),
+        trace_id: "trace-act-retry".to_owned(),
+        customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+        existing_case_id: None,
+        order_no: "ORD-2026-001".to_owned(),
+        requested_minor: Some(3_500),
+        reason: "已經出貨想取消".to_owned(),
+        customer_summary: "retry idempotency".to_owned(),
+        approval_sla_secs: 60,
+    };
+
+    let first = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input.clone(),
+        )
+        .await
+        .unwrap();
+    let second = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(first.case_id, second.case_id);
+    assert_eq!(first.approval_task_id, second.approval_task_id);
+    assert_eq!(harness.approvals.list_pending().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn escalate_approval_task_marks_both_task_and_case_escalated() {
+    let harness = setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            EvaluateCaseInput {
+                workflow_id: "wf-act-esc".to_owned(),
+                run_id: "01949cf8-0000-7000-8000-000000000004".to_owned(),
+                trace_id: "trace-act-esc".to_owned(),
+                customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+                existing_case_id: None,
+                order_no: "ORD-2026-001".to_owned(),
+                requested_minor: Some(3_500),
+                reason: "SLA 測試".to_owned(),
+                customer_summary: "sla test".to_owned(),
+                approval_sla_secs: 60,
+            },
+        )
+        .await
+        .unwrap();
+    let task_id = eval.approval_task_id.unwrap();
+
+    env.run(
+        RefundActivities::escalate_approval_task,
+        EscalateApprovalInput {
+            workflow_id: "wf-act-esc".to_owned(),
+            trace_id: "trace-act-esc".to_owned(),
+            case_id: eval.case_id,
+            approval_task_id: task_id,
+        },
+    )
+    .await
+    .unwrap();
+
+    let task = harness
+        .approvals
+        .find_by_id(task_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(task.status, ApprovalStatus::Escalated);
+    let case = harness
+        .cases
+        .find_by_id(eval.case_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(case.status, RefundCaseStatus::EscalatedApproval);
 }

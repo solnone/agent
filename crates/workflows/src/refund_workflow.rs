@@ -1,6 +1,10 @@
 //! Role 2: Durable `RefundWorkflow` managing conversation signals, HITL updates, SLA timers, and timeout reconciliation.
 
-use std::{collections::VecDeque, pin::pin, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    pin::pin,
+    time::Duration,
+};
 
 use agent::{AgentAnalysisInput, ConversationTurn, RefundIntentDecision, TurnRole};
 use domain::{ApprovalDecisionKind, EligibilityOutcome, Money, RefundCaseStatus};
@@ -27,11 +31,13 @@ use crate::{
 #[workflow]
 pub struct RefundWorkflow {
     workflow_id: String,
+    run_id: String,
     customer_line_id: String,
     trace_id: String,
     timings: RefundWorkflowTimings,
     phase: RefundCaseStatus,
     history: Vec<ConversationTurn>,
+    seen_event_ids: BTreeSet<String>,
     pending_messages: VecDeque<CustomerMessageSignal>,
     last_reply_token: Option<String>,
     case_id: Option<Uuid>,
@@ -52,11 +58,13 @@ impl RefundWorkflow {
     pub fn new(ctx: &WorkflowContextView, input: RefundWorkflowInput) -> Self {
         Self {
             workflow_id: ctx.workflow_id().to_owned(),
+            run_id: ctx.run_id().to_owned(),
             customer_line_id: input.customer_line_id,
             trace_id: input.trace_id,
             timings: input.timings,
             phase: RefundCaseStatus::Analyzing,
             history: Vec::new(),
+            seen_event_ids: BTreeSet::new(),
             pending_messages: VecDeque::new(),
             last_reply_token: None,
             case_id: None,
@@ -71,14 +79,16 @@ impl RefundWorkflow {
         }
     }
 
-    /// Receives an incoming customer LINE message asynchronously via Temporal signal.
+    /// Receives an incoming customer `LINE` message asynchronously via `Temporal` signal, deduplicated by `event_id`.
     #[signal]
     pub fn customer_message(
         &mut self,
         _ctx: &mut SyncWorkflowContext<Self>,
         msg: CustomerMessageSignal,
     ) {
-        self.pending_messages.push_back(msg);
+        if self.seen_event_ids.insert(msg.event_id.clone()) {
+            self.pending_messages.push_back(msg);
+        }
     }
 
     /// Validates that human approval update targets an awaiting approval task.
@@ -161,15 +171,16 @@ impl RefundWorkflow {
             let eval = evaluate_case(ctx, &ready).await?;
             match &eval.eligibility {
                 EligibilityOutcome::Ineligible { reason, .. } => {
-                    ctx.state_mut(|s| s.phase = RefundCaseStatus::AutoRejected);
-                    notify_customer(ctx, &eval.customer_message).await?;
-                    return Ok(RefundWorkflowOutput {
-                        final_status: RefundCaseStatus::AutoRejected,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no),
-                        provider_tx_id: None,
-                        summary: reason.clone(),
-                    });
+                    return finish_with_notification(
+                        ctx,
+                        RefundCaseStatus::AutoRejected,
+                        Some(eval.case_id),
+                        Some(eval.order_no.clone()),
+                        None,
+                        &eval.customer_message,
+                        reason.clone(),
+                    )
+                    .await;
                 }
                 EligibilityOutcome::EligibleAutoApprove { .. } => {
                     return execute_and_reconcile_refund(ctx, &eval, &ready.reason).await;
@@ -186,19 +197,25 @@ impl RefundWorkflow {
                                 "很抱歉，您的訂單 {} 退款申請經人工審核後未通過：{summary}",
                                 eval.order_no
                             );
-                            notify_customer(ctx, &msg).await?;
-                            return Ok(RefundWorkflowOutput {
-                                final_status: RefundCaseStatus::HumanRejected,
-                                case_id: Some(eval.case_id),
-                                order_no: Some(eval.order_no),
-                                provider_tx_id: None,
+                            return finish_with_notification(
+                                ctx,
+                                RefundCaseStatus::HumanRejected,
+                                Some(eval.case_id),
+                                Some(eval.order_no),
+                                None,
+                                &msg,
                                 summary,
-                            });
+                            )
+                            .await;
                         }
                         HumanStepOutcome::RequestInfo(note) => {
                             let prompt = note.unwrap_or_else(|| {
                                 "審核專員請您補充說明退款原因或商品狀況，請直接回覆訊息。"
                                     .to_owned()
+                            });
+                            ctx.state_mut(|s| {
+                                s.approval_task_id = None;
+                                s.sla_escalated = false;
                             });
                             notify_customer(ctx, &prompt).await?;
                         }
@@ -235,31 +252,35 @@ async fn collect_and_analyze_intent(
     loop {
         let turns = ctx.state(|s| s.clarification_turns);
         if turns >= timings.max_clarification_turns {
-            ctx.state_mut(|s| s.phase = RefundCaseStatus::Expired);
-            let msg = "本次退款諮詢次數已達上限，案件已關閉；若仍需協助請重新發起對話。";
-            notify_customer(ctx, msg).await?;
-            return Ok(IntentLoopOutcome::Finished(RefundWorkflowOutput {
-                final_status: RefundCaseStatus::Expired,
-                case_id: ctx.state(|s| s.case_id),
-                order_no: ctx.state(|s| s.order_no.clone()),
-                provider_tx_id: None,
-                summary: "maximum clarification turns exceeded".to_owned(),
-            }));
+            let (case_id, order_no) = ctx.state(|s| (s.case_id, s.order_no.clone()));
+            let out = finish_with_notification(
+                ctx,
+                RefundCaseStatus::Expired,
+                case_id,
+                order_no,
+                None,
+                "本次退款諮詢次數已達上限，案件已關閉；若仍需協助請重新發起對話。",
+                "maximum clarification turns exceeded".to_owned(),
+            )
+            .await?;
+            return Ok(IntentLoopOutcome::Finished(out));
         }
 
         let Some(signal) =
             wait_next_customer_message(ctx, timings.clarification_timeout_secs).await?
         else {
-            ctx.state_mut(|s| s.phase = RefundCaseStatus::Expired);
-            let msg = "等待補充資料逾時，本次退款申請已自動關閉。";
-            notify_customer(ctx, msg).await?;
-            return Ok(IntentLoopOutcome::Finished(RefundWorkflowOutput {
-                final_status: RefundCaseStatus::Expired,
-                case_id: ctx.state(|s| s.case_id),
-                order_no: ctx.state(|s| s.order_no.clone()),
-                provider_tx_id: None,
-                summary: "customer clarification timeout".to_owned(),
-            }));
+            let (case_id, order_no) = ctx.state(|s| (s.case_id, s.order_no.clone()));
+            let out = finish_with_notification(
+                ctx,
+                RefundCaseStatus::Expired,
+                case_id,
+                order_no,
+                None,
+                "等待補充資料逾時，本次退款申請已自動關閉。",
+                "customer clarification timeout".to_owned(),
+            )
+            .await?;
+            return Ok(IntentLoopOutcome::Finished(out));
         };
 
         let analysis_input = ctx.state_mut(|s| {
@@ -354,6 +375,7 @@ async fn evaluate_case(
 ) -> WorkflowResult<EvaluateCaseOutput> {
     let input = ctx.state(|s| EvaluateCaseInput {
         workflow_id: s.workflow_id.clone(),
+        run_id: s.run_id.clone(),
         trace_id: s.trace_id.clone(),
         customer_line_id: s.customer_line_id.clone(),
         existing_case_id: s.case_id,
@@ -504,34 +526,36 @@ async fn execute_and_reconcile_refund(
 
         match exec_res {
             ExecuteRefundActivityOutput::Succeeded { provider_tx_id, .. } => {
-                ctx.state_mut(|s| s.phase = RefundCaseStatus::Refunded);
                 let msg = format!(
                     "您的訂單 {} 已完成退款（交易編號 {}），款項將退回原付款方式。",
                     eval.order_no, provider_tx_id
                 );
-                notify_customer(ctx, &msg).await?;
-                return Ok(RefundWorkflowOutput {
-                    final_status: RefundCaseStatus::Refunded,
-                    case_id: Some(eval.case_id),
-                    order_no: Some(eval.order_no.clone()),
-                    provider_tx_id: Some(provider_tx_id),
-                    summary: "refund executed".to_owned(),
-                });
+                return finish_with_notification(
+                    ctx,
+                    RefundCaseStatus::Refunded,
+                    Some(eval.case_id),
+                    Some(eval.order_no.clone()),
+                    Some(provider_tx_id),
+                    &msg,
+                    "refund executed".to_owned(),
+                )
+                .await;
             }
             ExecuteRefundActivityOutput::HardDeclined { reason, .. } => {
-                ctx.state_mut(|s| s.phase = RefundCaseStatus::FailedManualReview);
                 let msg = format!(
                     "您的訂單 {} 退款撥款暫時未能完成（原因：{reason}），已轉由財務專員人工處理。",
                     eval.order_no
                 );
-                notify_customer(ctx, &msg).await?;
-                return Ok(RefundWorkflowOutput {
-                    final_status: RefundCaseStatus::FailedManualReview,
-                    case_id: Some(eval.case_id),
-                    order_no: Some(eval.order_no.clone()),
-                    provider_tx_id: None,
-                    summary: reason,
-                });
+                return finish_with_notification(
+                    ctx,
+                    RefundCaseStatus::FailedManualReview,
+                    Some(eval.case_id),
+                    Some(eval.order_no.clone()),
+                    None,
+                    &msg,
+                    reason,
+                )
+                .await;
             }
             ExecuteRefundActivityOutput::TimeoutUnknown { tx_id, .. } => {
                 if let Some(done) = reconcile_after_timeout(ctx, eval, tx_id, &timings).await? {
@@ -541,19 +565,20 @@ async fn execute_and_reconcile_refund(
         }
     }
 
-    ctx.state_mut(|s| s.phase = RefundCaseStatus::FailedManualReview);
     let msg = format!(
         "您的訂單 {} 退款對帳次數達上限，已轉請財務專員人工確認，請放心不會重複扣款或漏退。",
         eval.order_no
     );
-    notify_customer(ctx, &msg).await?;
-    Ok(RefundWorkflowOutput {
-        final_status: RefundCaseStatus::FailedManualReview,
-        case_id: Some(eval.case_id),
-        order_no: Some(eval.order_no.clone()),
-        provider_tx_id: None,
-        summary: "reconciliation attempts exhausted".to_owned(),
-    })
+    finish_with_notification(
+        ctx,
+        RefundCaseStatus::FailedManualReview,
+        Some(eval.case_id),
+        Some(eval.order_no.clone()),
+        None,
+        &msg,
+        "reconciliation attempts exhausted".to_owned(),
+    )
+    .await
 }
 
 async fn reconcile_after_timeout(
@@ -587,37 +612,63 @@ async fn reconcile_after_timeout(
 
     match rec {
         ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
-            ctx.state_mut(|s| s.phase = RefundCaseStatus::Refunded);
             let msg = format!(
                 "您的訂單 {} 已透過系統對帳確認退款成功（交易編號 {}），未發生重複退款。",
                 eval.order_no, provider_tx_id
             );
-            notify_customer(ctx, &msg).await?;
-            Ok(Some(RefundWorkflowOutput {
-                final_status: RefundCaseStatus::Refunded,
-                case_id: Some(eval.case_id),
-                order_no: Some(eval.order_no.clone()),
-                provider_tx_id: Some(provider_tx_id),
-                summary: "confirmed succeeded via reconciliation".to_owned(),
-            }))
+            Ok(Some(
+                finish_with_notification(
+                    ctx,
+                    RefundCaseStatus::Refunded,
+                    Some(eval.case_id),
+                    Some(eval.order_no.clone()),
+                    Some(provider_tx_id),
+                    &msg,
+                    "confirmed succeeded via reconciliation".to_owned(),
+                )
+                .await?,
+            ))
         }
         ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
-            ctx.state_mut(|s| s.phase = RefundCaseStatus::FailedManualReview);
             let msg = format!(
                 "您的訂單 {} 退款經對帳確認失敗（{reason}），已轉交人工專員協助。",
                 eval.order_no
             );
-            notify_customer(ctx, &msg).await?;
-            Ok(Some(RefundWorkflowOutput {
-                final_status: RefundCaseStatus::FailedManualReview,
-                case_id: Some(eval.case_id),
-                order_no: Some(eval.order_no.clone()),
-                provider_tx_id: None,
-                summary: reason,
-            }))
+            Ok(Some(
+                finish_with_notification(
+                    ctx,
+                    RefundCaseStatus::FailedManualReview,
+                    Some(eval.case_id),
+                    Some(eval.order_no.clone()),
+                    None,
+                    &msg,
+                    reason,
+                )
+                .await?,
+            ))
         }
         ReconcileRefundActivityOutput::NotFoundSafeToRetry => Ok(None),
     }
+}
+
+async fn finish_with_notification(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    phase: RefundCaseStatus,
+    case_id: Option<Uuid>,
+    order_no: Option<String>,
+    provider_tx_id: Option<String>,
+    customer_message: &str,
+    summary: String,
+) -> WorkflowResult<RefundWorkflowOutput> {
+    ctx.state_mut(|s| s.phase = phase);
+    notify_customer(ctx, customer_message).await?;
+    Ok(RefundWorkflowOutput {
+        final_status: phase,
+        case_id,
+        order_no,
+        provider_tx_id,
+        summary,
+    })
 }
 
 async fn notify_customer(

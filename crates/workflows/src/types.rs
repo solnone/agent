@@ -124,6 +124,7 @@ pub struct AnalyzeMessageOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluateCaseInput {
     pub workflow_id: String,
+    pub run_id: String,
     pub trace_id: String,
     pub customer_line_id: String,
     pub existing_case_id: Option<Uuid>,

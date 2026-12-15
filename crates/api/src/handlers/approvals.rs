@@ -212,12 +212,8 @@ async fn process_approval_decision(
     validate_human_decision(&task, user.sub, user.role, case.initiator_user_id)
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-    let updated = state
-        .approvals
-        .record_decision(task.id, user.sub, req.decision, req.note.clone())
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
+    // Dispatch to Temporal BEFORE mutating approval_tasks so validation rejection or
+    // Temporal outage leaves the task Pending and retryable instead of split-brained.
     state
         .workflow_dispatcher
         .dispatch_human_decision(
@@ -229,6 +225,37 @@ async fn process_approval_decision(
         )
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+    let updated = match state
+        .approvals
+        .record_decision(task.id, user.sub, req.decision, req.note.clone())
+        .await
+    {
+        Ok(saved) => saved,
+        Err(domain::DomainError::Conflict(msg)) => {
+            // Worker activity `apply_human_decision` may race ahead after Temporal accepts
+            // the update; treat matching actor + decision as idempotent success.
+            let latest = state
+                .approvals
+                .find_by_id(task.id)
+                .await
+                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+            match latest {
+                Some(existing)
+                    if existing.decided_by == Some(user.sub)
+                        && existing.decision == Some(req.decision) =>
+                {
+                    existing
+                }
+                _ => {
+                    return Err(
+                        ApiError::from(domain::DomainError::Conflict(msg)).with_trace_id(trace_id)
+                    );
+                }
+            }
+        }
+        Err(err) => return Err(ApiError::from(err).with_trace_id(trace_id)),
+    };
 
     let _ = state
         .audit_logs
