@@ -1,0 +1,28 @@
+//! Error types emitted by the LLM Agent role.
+
+use domain::DomainError;
+use thiserror::Error;
+
+/// Errors returned during agent configuration, tool invocation, or model completion.
+#[derive(Debug, Error)]
+pub enum AgentError {
+    /// Missing or invalid LLM provider configuration.
+    #[error("agent configuration error: {0}")]
+    Configuration(String),
+
+    /// Upstream LLM provider request failed.
+    #[error("LLM provider error: {0}")]
+    Provider(String),
+
+    /// Read-only tool execution failed.
+    #[error("tool execution error: {0}")]
+    ToolExecution(String),
+
+    /// Model returned invalid or unparseable structured output.
+    #[error("invalid model output: {0}")]
+    InvalidOutput(String),
+
+    /// Underlying domain or persistence port error.
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+}

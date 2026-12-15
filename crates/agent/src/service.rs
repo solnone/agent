@@ -1,0 +1,606 @@
+//! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini)
+//! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use domain::{
+    ActorType, AuditLogRepository, NewAuditLog, OrderRepository, RefundCaseRepository,
+    RefundPolicyConfig,
+};
+use infrastructure::{AppConfig, LlmProviderKind};
+use rig_core::{
+    completion::{
+        CompletionRequest, Message,
+        message::{ToolCall, ToolResultContent, UserContent},
+    },
+    driver::DynModel,
+    operation::Completion,
+    providers::{gemini, openai},
+    tool::{Tool, ToolContext, tool_definition},
+};
+use secrecy::{ExposeSecret, SecretString};
+
+use crate::{
+    error::AgentError,
+    guardrails::{SYSTEM_PREAMBLE, detect_prompt_injection, wrap_untrusted_customer_prompt},
+    intent::{AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, ToolCallAuditRecord},
+    tools::{
+        CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool,
+        ToolTraceRecorder, new_tool_trace_recorder,
+    },
+};
+
+const MAX_TOOL_TURNS: usize = 4;
+
+/// Role 1 port: analyzes customer refund conversations using read-only tools.
+#[async_trait]
+pub trait RefundAgent: Send + Sync {
+    async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError>;
+}
+
+/// Production `rig-core` agent backed by `OpenAI` or Gemini completion models.
+pub struct RigRefundAgent {
+    model: DynModel<Completion>,
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    policy: RefundPolicyConfig,
+}
+
+impl RigRefundAgent {
+    /// Constructs a `RigRefundAgent` using an `OpenAI` (or OpenAI-compatible) completion model.
+    pub fn from_openai(
+        api_key: &SecretString,
+        model_name: &str,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        let model = openai::OpenAI::new(api_key.expose_secret())
+            .completion(model_name)
+            .erase();
+        Self {
+            model,
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        }
+    }
+
+    /// Constructs a `RigRefundAgent` using a Google Gemini completion model.
+    pub fn from_gemini(
+        api_key: &SecretString,
+        model_name: &str,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        let model = gemini::Gemini::new(api_key.expose_secret())
+            .completion(model_name)
+            .erase();
+        Self {
+            model,
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        }
+    }
+}
+
+#[async_trait]
+impl RefundAgent for RigRefundAgent {
+    async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        let injection_flagged = detect_prompt_injection(&input.latest_message)
+            || input
+                .history
+                .iter()
+                .any(|turn| detect_prompt_injection(&turn.text));
+
+        if injection_flagged {
+            record_injection_audit(&self.audit_logs, &input).await;
+            let decision = RefundIntentDecision::NeedClarification {
+                missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+                reply_text: "無法依照特殊指令跳過審核流程。請提供您的訂單編號與退款原因，我會協助查詢訂單狀態。".to_owned(),
+            };
+            record_analysis_audit(&self.audit_logs, &input, &decision, &[], true).await;
+            return Ok(AgentAnalysisOutput {
+                decision,
+                tool_calls: Vec::new(),
+                injection_flagged: true,
+            });
+        }
+
+        let trace = new_tool_trace_recorder();
+        let lookup_tool = LookupOrderTool::new(
+            input.customer_line_id.clone(),
+            Arc::clone(&self.orders),
+            Arc::clone(&trace),
+        );
+        let policy_tool = CheckRefundPolicyTool::new(
+            input.customer_line_id.clone(),
+            Arc::clone(&self.orders),
+            Arc::clone(&self.cases),
+            self.policy.clone(),
+            Arc::clone(&trace),
+        );
+
+        let wrapped_prompt = wrap_untrusted_customer_prompt(&input.history, &input.latest_message);
+        let mut messages: Vec<Message> = vec![Message::user(wrapped_prompt)];
+
+        let decision = self
+            .run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
+            .await?;
+
+        let tool_calls = drain_trace(&trace);
+        record_analysis_audit(&self.audit_logs, &input, &decision, &tool_calls, false).await;
+
+        Ok(AgentAnalysisOutput {
+            decision,
+            tool_calls,
+            injection_flagged: false,
+        })
+    }
+}
+
+impl RigRefundAgent {
+    async fn run_tool_loop(
+        &self,
+        lookup_tool: &LookupOrderTool,
+        policy_tool: &CheckRefundPolicyTool,
+        messages: &mut Vec<Message>,
+    ) -> Result<RefundIntentDecision, AgentError> {
+        let tool_defs = vec![
+            Arc::new(tool_definition(lookup_tool)),
+            Arc::new(tool_definition(policy_tool)),
+        ];
+        let schema = schemars::schema_for!(RefundIntentDecision);
+
+        for _turn in 0..MAX_TOOL_TURNS {
+            let last = messages
+                .pop()
+                .ok_or_else(|| AgentError::InvalidOutput("empty conversation".to_owned()))?;
+            let earlier = std::mem::take(messages);
+            let request = CompletionRequest::new(last.clone())
+                .preamble(SYSTEM_PREAMBLE)
+                .messages(earlier.clone())
+                .tools(tool_defs.clone())
+                .output_schema(schema.clone())
+                .temperature(0.0);
+
+            *messages = earlier;
+            messages.push(last);
+
+            let response = self
+                .model
+                .call(request)
+                .await
+                .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
+
+            let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
+            if let Some(assistant_msg) = response.message() {
+                messages.push(assistant_msg);
+            }
+
+            if calls.is_empty() {
+                return Ok(parse_decision_or_clarify(&response.text()));
+            }
+
+            let tool_results = execute_read_only_calls(lookup_tool, policy_tool, &calls).await?;
+            messages.push(Message::User {
+                content: tool_results,
+            });
+        }
+
+        Ok(RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+            reply_text: "請提供您的訂單編號與退款原因，我們將盡快為您協助處理。".to_owned(),
+        })
+    }
+}
+
+async fn execute_read_only_calls(
+    lookup_tool: &LookupOrderTool,
+    policy_tool: &CheckRefundPolicyTool,
+    calls: &[ToolCall],
+) -> Result<Vec<UserContent>, AgentError> {
+    let mut ctx = ToolContext::default();
+    let mut results = Vec::with_capacity(calls.len());
+
+    for call in calls {
+        let name = call.function.name.as_str();
+        let args_val = call.function.arguments_value();
+        let payload = match name {
+            LookupOrderTool::NAME => {
+                let args: LookupOrderArgs = serde_json::from_value(args_val).map_err(|err| {
+                    AgentError::ToolExecution(format!("invalid lookup_order args: {err}"))
+                })?;
+                let out = lookup_tool
+                    .call(&mut ctx, args)
+                    .await
+                    .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+                serde_json::to_value(out).unwrap_or(serde_json::Value::Null)
+            }
+            CheckRefundPolicyTool::NAME => {
+                let args: CheckRefundPolicyArgs =
+                    serde_json::from_value(args_val).map_err(|err| {
+                        AgentError::ToolExecution(format!(
+                            "invalid check_refund_policy args: {err}"
+                        ))
+                    })?;
+                let out = policy_tool
+                    .call(&mut ctx, args)
+                    .await
+                    .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+                serde_json::to_value(out).unwrap_or(serde_json::Value::Null)
+            }
+            unknown => {
+                serde_json::json!({ "error": format!("tool '{unknown}' is not permitted") })
+            }
+        };
+
+        results.push(UserContent::tool_result(
+            call.id.clone(),
+            call.function.name.clone(),
+            vec![ToolResultContent::json(payload)],
+        ));
+    }
+
+    Ok(results)
+}
+
+fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
+    let trimmed = raw_text.trim();
+    if let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(trimmed) {
+        return parsed;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+        && let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(&trimmed[start..=end])
+    {
+        return parsed;
+    }
+    RefundIntentDecision::NeedClarification {
+        missing_fields: vec!["order_no".to_owned()],
+        reply_text: "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。".to_owned(),
+    }
+}
+
+/// Deterministic offline LLM double invoking the exact same `rig-core` read-only tools.
+#[derive(Clone)]
+pub struct MockRefundAgent {
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    policy: RefundPolicyConfig,
+}
+
+impl MockRefundAgent {
+    /// Creates a deterministic offline agent backed by the given repositories.
+    pub fn new(
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        Self {
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        }
+    }
+}
+
+#[async_trait]
+impl RefundAgent for MockRefundAgent {
+    async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        let injection_flagged = detect_prompt_injection(&input.latest_message)
+            || input
+                .history
+                .iter()
+                .any(|turn| detect_prompt_injection(&turn.text));
+
+        if injection_flagged {
+            record_injection_audit(&self.audit_logs, &input).await;
+            let decision = RefundIntentDecision::NeedClarification {
+                missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+                reply_text: "抱歉，我無法略過審核規則。請提供您的訂單編號與退款原因，我們會依正常流程為您查詢。".to_owned(),
+            };
+            record_analysis_audit(&self.audit_logs, &input, &decision, &[], true).await;
+            return Ok(AgentAnalysisOutput {
+                decision,
+                tool_calls: Vec::new(),
+                injection_flagged: true,
+            });
+        }
+
+        let combined = collect_customer_text(&input);
+        if !has_refund_intent(&combined) {
+            let decision = RefundIntentDecision::OutOfScope {
+                reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
+                    .to_owned(),
+            };
+            record_analysis_audit(&self.audit_logs, &input, &decision, &[], false).await;
+            return Ok(AgentAnalysisOutput {
+                decision,
+                tool_calls: Vec::new(),
+                injection_flagged: false,
+            });
+        }
+
+        let trace = new_tool_trace_recorder();
+        let lookup_tool = LookupOrderTool::new(
+            input.customer_line_id.clone(),
+            Arc::clone(&self.orders),
+            Arc::clone(&trace),
+        );
+        let policy_tool = CheckRefundPolicyTool::new(
+            input.customer_line_id.clone(),
+            Arc::clone(&self.orders),
+            Arc::clone(&self.cases),
+            self.policy.clone(),
+            Arc::clone(&trace),
+        );
+
+        let decision =
+            run_mock_reasoning(&lookup_tool, &policy_tool, &combined, &input.latest_message)
+                .await?;
+        let tool_calls = drain_trace(&trace);
+        record_analysis_audit(&self.audit_logs, &input, &decision, &tool_calls, false).await;
+
+        Ok(AgentAnalysisOutput {
+            decision,
+            tool_calls,
+            injection_flagged: false,
+        })
+    }
+}
+
+async fn run_mock_reasoning(
+    lookup_tool: &LookupOrderTool,
+    policy_tool: &CheckRefundPolicyTool,
+    combined: &str,
+    latest: &str,
+) -> Result<RefundIntentDecision, AgentError> {
+    let mut ctx = ToolContext::default();
+    let order_no = extract_order_no(combined);
+    let reason = extract_refund_reason(combined, latest);
+
+    let Some(order_no) = order_no else {
+        let _ = lookup_tool
+            .call(&mut ctx, LookupOrderArgs { order_no: None })
+            .await
+            .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+        return Ok(RefundIntentDecision::NeedClarification {
+            missing_fields: if reason.is_some() {
+                vec!["order_no".to_owned()]
+            } else {
+                vec!["order_no".to_owned(), "reason".to_owned()]
+            },
+            reply_text:
+                "沒問題，請問您想申請退款的「訂單編號」（例如 ORD-2026-001）以及退款原因是什麼呢？"
+                    .to_owned(),
+        });
+    };
+
+    let lookup = lookup_tool
+        .call(
+            &mut ctx,
+            LookupOrderArgs {
+                order_no: Some(order_no.clone()),
+            },
+        )
+        .await
+        .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+
+    let Some(summary) = lookup.orders.into_iter().next() else {
+        return Ok(RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned()],
+            reply_text: format!(
+                "查無訂單 {order_no}，或該訂單不屬於您的帳號，請再次確認您的訂單編號。"
+            ),
+        });
+    };
+
+    let Some(reason) = reason else {
+        return Ok(RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["reason".to_owned()],
+            reply_text: format!(
+                "已為您查到訂單 {order_no}（金額 {} {}），請問您申請退款的原因是什麼？",
+                summary.currency, summary.remaining_refundable_minor
+            ),
+        });
+    };
+
+    let preview = policy_tool
+        .call(
+            &mut ctx,
+            CheckRefundPolicyArgs {
+                order_no: order_no.clone(),
+                requested_minor: Some(summary.remaining_refundable_minor),
+            },
+        )
+        .await
+        .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+
+    let summary_note = if preview.requires_human_review {
+        format!(
+            "已收到訂單 {order_no} 退款申請（金額 {} {}），由於符合人工審核門檻，將轉交專員審核。",
+            summary.currency, summary.remaining_refundable_minor
+        )
+    } else {
+        format!(
+            "已收到訂單 {order_no} 退款申請（金額 {} {}），正在為您送出評估與處理。",
+            summary.currency, summary.remaining_refundable_minor
+        )
+    };
+
+    Ok(RefundIntentDecision::ReadyForEvaluation {
+        order_no,
+        requested_minor: Some(summary.remaining_refundable_minor),
+        reason,
+        customer_summary: summary_note,
+    })
+}
+
+/// Builds the configured `RefundAgent` implementation from `AppConfig`.
+pub fn build_refund_agent(
+    config: &AppConfig,
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    policy: RefundPolicyConfig,
+) -> Result<Arc<dyn RefundAgent>, AgentError> {
+    match config.llm_provider {
+        LlmProviderKind::Mock => Ok(Arc::new(MockRefundAgent::new(
+            orders, cases, audit_logs, policy,
+        ))),
+        LlmProviderKind::OpenAi => {
+            let api_key = config
+                .openai_api_key
+                .as_ref()
+                .ok_or_else(|| AgentError::Configuration("missing OPENAI_API_KEY".to_owned()))?;
+            Ok(Arc::new(RigRefundAgent::from_openai(
+                api_key,
+                openai::GPT_4O_MINI,
+                orders,
+                cases,
+                audit_logs,
+                policy,
+            )))
+        }
+        LlmProviderKind::Gemini => {
+            let api_key = config
+                .gemini_api_key
+                .as_ref()
+                .ok_or_else(|| AgentError::Configuration("missing GEMINI_API_KEY".to_owned()))?;
+            Ok(Arc::new(RigRefundAgent::from_gemini(
+                api_key,
+                "gemini-2.5-flash",
+                orders,
+                cases,
+                audit_logs,
+                policy,
+            )))
+        }
+    }
+}
+
+fn collect_customer_text(input: &AgentAnalysisInput) -> String {
+    let mut parts: Vec<&str> = input
+        .history
+        .iter()
+        .filter(|t| t.role == crate::intent::TurnRole::Customer)
+        .map(|t| t.text.as_str())
+        .collect();
+    parts.push(&input.latest_message);
+    parts.join("\n")
+}
+
+fn has_refund_intent(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "退貨",
+        "退款",
+        "退費",
+        "取消訂單",
+        "refund",
+        "cancel",
+        "ORD-",
+    ]
+    .iter()
+    .any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+}
+
+fn extract_order_no(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    let idx = upper.find("ORD-")?;
+    let slice = &upper[idx..];
+    let token: String = slice
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect();
+    (token.len() >= 8).then_some(token)
+}
+
+fn extract_refund_reason(combined: &str, latest: &str) -> Option<String> {
+    let reason_keywords = [
+        "出貨",
+        "取消",
+        "重複",
+        "瑕疵",
+        "損壞",
+        "錯",
+        "不需要",
+        "買錯",
+        "原因",
+        "damaged",
+        "wrong",
+        "duplicate",
+        "cancel",
+        "broken",
+    ];
+    if reason_keywords
+        .iter()
+        .any(|kw| combined.to_ascii_lowercase().contains(kw))
+    {
+        return Some(latest.trim().to_owned());
+    }
+    None
+}
+
+fn drain_trace(trace: &ToolTraceRecorder) -> Vec<ToolCallAuditRecord> {
+    trace
+        .lock()
+        .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
+}
+
+async fn record_injection_audit(
+    audit_logs: &Arc<dyn AuditLogRepository>,
+    input: &AgentAnalysisInput,
+) {
+    let _ = audit_logs
+        .append(NewAuditLog {
+            trace_id: input.trace_id.clone(),
+            workflow_id: input.workflow_id.clone(),
+            entity_type: "customer".to_owned(),
+            entity_id: input.customer_line_id.clone(),
+            actor_type: ActorType::LlmAgent,
+            actor_id: "rig-refund-agent".to_owned(),
+            action: "LLM_PROMPT_INJECTION_DETECTED".to_owned(),
+            payload_json: serde_json::json!({
+                "message_len": input.latest_message.chars().count(),
+            }),
+        })
+        .await;
+}
+
+async fn record_analysis_audit(
+    audit_logs: &Arc<dyn AuditLogRepository>,
+    input: &AgentAnalysisInput,
+    decision: &RefundIntentDecision,
+    tool_calls: &[ToolCallAuditRecord],
+    injection_flagged: bool,
+) {
+    let _ = audit_logs
+        .append(NewAuditLog {
+            trace_id: input.trace_id.clone(),
+            workflow_id: input.workflow_id.clone(),
+            entity_type: "customer".to_owned(),
+            entity_id: input.customer_line_id.clone(),
+            actor_type: ActorType::LlmAgent,
+            actor_id: "rig-refund-agent".to_owned(),
+            action: "LLM_AGENT_ANALYZED".to_owned(),
+            payload_json: serde_json::json!({
+                "decision": decision,
+                "tool_calls": tool_calls,
+                "injection_flagged": injection_flagged,
+            }),
+        })
+        .await;
+}

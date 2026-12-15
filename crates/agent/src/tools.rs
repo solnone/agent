@@ -1,0 +1,346 @@
+//! Strictly read-only `rig-core` tools bound to a single authenticated `customer_line_id` (IDOR-safe).
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{Duration, Utc};
+use domain::{
+    DomainError, EligibilityOutcome, Money, Order, OrderRepository, RefundCaseRepository,
+    RefundPolicyConfig, evaluate_refund_eligibility,
+};
+use rig_core::{
+    completion::ToolAnnotations,
+    tool::{Tool, ToolContext, ToolExecutionError, args_schema},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::intent::ToolCallAuditRecord;
+
+/// Shared per-request recorder capturing executed tool calls for audit trails.
+pub type ToolTraceRecorder = Arc<Mutex<Vec<ToolCallAuditRecord>>>;
+
+/// Creates an empty tool trace recorder.
+pub fn new_tool_trace_recorder() -> ToolTraceRecorder {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+fn record_tool_call(
+    trace: &ToolTraceRecorder,
+    tool_name: &str,
+    args_summary: serde_json::Value,
+    succeeded: bool,
+) {
+    if let Ok(mut guard) = trace.lock() {
+        guard.push(ToolCallAuditRecord {
+            tool_name: tool_name.to_owned(),
+            args_summary,
+            succeeded,
+        });
+    }
+}
+
+/// Arguments accepted by `lookup_order`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct LookupOrderArgs {
+    /// Optional order number (for example `ORD-2026-001`). If omitted, lists recent orders for this customer.
+    pub order_no: Option<String>,
+}
+
+/// Read-only order summary returned to the LLM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OrderSummary {
+    pub order_no: String,
+    pub amount_minor: i64,
+    pub refunded_minor: i64,
+    pub remaining_refundable_minor: i64,
+    pub currency: String,
+    pub status: String,
+}
+
+/// Output returned by `lookup_order`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LookupOrderOutput {
+    pub found: bool,
+    pub orders: Vec<OrderSummary>,
+    pub note: String,
+}
+
+/// Read-only order lookup tool scoped strictly to `customer_line_id` to prevent IDOR.
+pub struct LookupOrderTool {
+    customer_line_id: String,
+    orders: Arc<dyn OrderRepository>,
+    trace: ToolTraceRecorder,
+}
+
+impl LookupOrderTool {
+    /// Constructs a `LookupOrderTool` permanently scoped to `customer_line_id`.
+    pub fn new(
+        customer_line_id: impl Into<String>,
+        orders: Arc<dyn OrderRepository>,
+        trace: ToolTraceRecorder,
+    ) -> Self {
+        Self {
+            customer_line_id: customer_line_id.into(),
+            orders,
+            trace,
+        }
+    }
+}
+
+impl Tool for LookupOrderTool {
+    const NAME: &'static str = "lookup_order";
+    type Args = LookupOrderArgs;
+    type Output = LookupOrderOutput;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Read-only lookup of the current customer's orders by order_no or recent list.".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<LookupOrderArgs>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default()
+            .with_title("Lookup Customer Order")
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_open_world(false)
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let trimmed = args
+            .order_no
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let res = match trimmed {
+            Some(ref no) => self
+                .orders
+                .find_by_order_no_for_customer(no, &self.customer_line_id)
+                .await
+                .map(|opt| opt.into_iter().collect::<Vec<_>>()),
+            None => self
+                .orders
+                .list_by_customer(&self.customer_line_id)
+                .await
+                .map(|mut list| {
+                    list.truncate(5);
+                    list
+                }),
+        };
+
+        match res {
+            Ok(found_orders) => {
+                let summaries: Vec<OrderSummary> =
+                    found_orders.iter().filter_map(to_order_summary).collect();
+                let found = !summaries.is_empty();
+                let note = if found {
+                    format!("found {} matching order(s)", summaries.len())
+                } else {
+                    "no matching order found for this customer".to_owned()
+                };
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({ "order_no": trimmed, "found": found }),
+                    true,
+                );
+                Ok(LookupOrderOutput {
+                    found,
+                    orders: summaries,
+                    note,
+                })
+            }
+            Err(err) => {
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({ "order_no": trimmed }),
+                    false,
+                );
+                Err(domain_to_tool_err(err))
+            }
+        }
+    }
+}
+
+/// Arguments accepted by `check_refund_policy`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+pub struct CheckRefundPolicyArgs {
+    /// Order number owned by the current customer.
+    pub order_no: String,
+    /// Requested refund amount in minor units; defaults to full remaining refundable balance if omitted.
+    pub requested_minor: Option<i64>,
+}
+
+/// Advisory policy check output returned to the LLM.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPreviewOutput {
+    pub found: bool,
+    pub decision: String,
+    pub risk_level: Option<String>,
+    pub requires_human_review: bool,
+    pub reasons: Vec<String>,
+}
+
+/// Read-only advisory refund policy evaluator scoped to `customer_line_id`.
+pub struct CheckRefundPolicyTool {
+    customer_line_id: String,
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    policy: RefundPolicyConfig,
+    trace: ToolTraceRecorder,
+}
+
+impl CheckRefundPolicyTool {
+    /// Constructs a `CheckRefundPolicyTool` permanently scoped to `customer_line_id`.
+    pub fn new(
+        customer_line_id: impl Into<String>,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        policy: RefundPolicyConfig,
+        trace: ToolTraceRecorder,
+    ) -> Self {
+        Self {
+            customer_line_id: customer_line_id.into(),
+            orders,
+            cases,
+            policy,
+            trace,
+        }
+    }
+}
+
+impl Tool for CheckRefundPolicyTool {
+    const NAME: &'static str = "check_refund_policy";
+    type Args = CheckRefundPolicyArgs;
+    type Output = PolicyPreviewOutput;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Read-only preview of deterministic refund eligibility and whether human review is required."
+            .to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<CheckRefundPolicyArgs>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default()
+            .with_title("Check Refund Policy")
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_open_world(false)
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        let order_no = args.order_no.trim().to_owned();
+        let maybe_order = self
+            .orders
+            .find_by_order_no_for_customer(&order_no, &self.customer_line_id)
+            .await
+            .map_err(domain_to_tool_err)?;
+
+        let Some(order) = maybe_order else {
+            record_tool_call(
+                &self.trace,
+                Self::NAME,
+                serde_json::json!({ "order_no": order_no, "found": false }),
+                true,
+            );
+            return Ok(PolicyPreviewOutput {
+                found: false,
+                decision: "NOT_FOUND".to_owned(),
+                risk_level: None,
+                requires_human_review: false,
+                reasons: vec!["order not found for this customer".to_owned()],
+            });
+        };
+
+        let remaining = order.remaining_refundable().map_err(domain_to_tool_err)?;
+        let requested_minor = args.requested_minor.unwrap_or_else(|| remaining.minor());
+        let requested =
+            Money::new(requested_minor, order.currency()).map_err(domain_to_tool_err)?;
+
+        let now = Utc::now();
+        let recent_count = self
+            .cases
+            .count_recent_by_customer(&self.customer_line_id, now - Duration::days(30))
+            .await
+            .map_err(domain_to_tool_err)?;
+
+        let outcome =
+            evaluate_refund_eligibility(&self.policy, &order, requested, now, recent_count)
+                .map_err(domain_to_tool_err)?;
+
+        let preview = match outcome {
+            EligibilityOutcome::EligibleAutoApprove {
+                risk_level,
+                reasons,
+            } => PolicyPreviewOutput {
+                found: true,
+                decision: "AUTO_APPROVE".to_owned(),
+                risk_level: Some(risk_level.as_str().to_owned()),
+                requires_human_review: false,
+                reasons,
+            },
+            EligibilityOutcome::EligibleNeedsHumanReview {
+                risk_level,
+                reasons,
+                ..
+            } => PolicyPreviewOutput {
+                found: true,
+                decision: "NEEDS_HUMAN_REVIEW".to_owned(),
+                risk_level: Some(risk_level.as_str().to_owned()),
+                requires_human_review: true,
+                reasons,
+            },
+            EligibilityOutcome::Ineligible { reason, .. } => PolicyPreviewOutput {
+                found: true,
+                decision: "INELIGIBLE".to_owned(),
+                risk_level: Some("LOW".to_owned()),
+                requires_human_review: false,
+                reasons: vec![reason],
+            },
+        };
+
+        record_tool_call(
+            &self.trace,
+            Self::NAME,
+            serde_json::json!({ "order_no": order_no, "decision": preview.decision }),
+            true,
+        );
+        Ok(preview)
+    }
+}
+
+fn to_order_summary(order: &Order) -> Option<OrderSummary> {
+    let remaining = order.remaining_refundable().ok()?;
+    Some(OrderSummary {
+        order_no: order.order_no.clone(),
+        amount_minor: order.amount.minor(),
+        refunded_minor: order.refunded.minor(),
+        remaining_refundable_minor: remaining.minor(),
+        currency: order.currency().as_str().to_owned(),
+        status: order.status.as_str().to_owned(),
+    })
+}
+
+fn domain_to_tool_err(err: DomainError) -> ToolExecutionError {
+    ToolExecutionError::from_error(err)
+}

@@ -3,18 +3,23 @@
 //! Responsible exclusively for natural-language intent detection, missing-field
 //! clarification, and invoking read-only tools. Never performs financial writes.
 
-use serde::{Deserialize, Serialize};
+pub mod error;
+pub mod guardrails;
+pub mod intent;
+pub mod service;
+pub mod tools;
 
-/// Structured intent result emitted by the LLM agent for the workflow engine.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RefundIntentDecision {
-    /// Required fields are missing; ask the customer for clarification.
-    NeedClarification { reply_text: String },
-    /// Order number and reason collected; hand off to deterministic workflow checks.
-    ReadyForEvaluation { order_no: String, reason: String },
-    /// Message is unrelated to refunds or outside policy scope.
-    OutOfScope { reply_text: String },
-}
+pub use error::AgentError;
+pub use guardrails::{SYSTEM_PREAMBLE, detect_prompt_injection, wrap_untrusted_customer_prompt};
+pub use intent::{
+    AgentAnalysisInput, AgentAnalysisOutput, ConversationTurn, RefundIntentDecision,
+    ToolCallAuditRecord, TurnRole,
+};
+pub use service::{MockRefundAgent, RefundAgent, RigRefundAgent, build_refund_agent};
+pub use tools::{
+    CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderOutput,
+    LookupOrderTool, OrderSummary, PolicyPreviewOutput, ToolTraceRecorder, new_tool_trace_recorder,
+};
 
 #[cfg(test)]
 mod tests {
@@ -23,9 +28,11 @@ mod tests {
     #[test]
     fn intent_decision_round_trips_json() {
         let decision = RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned()],
             reply_text: "請問您的訂單編號是什麼？".to_owned(),
         };
-        let encoded = serde_json::to_string(&decision);
-        assert!(encoded.is_ok());
+        let encoded = serde_json::to_string(&decision).unwrap();
+        let decoded: RefundIntentDecision = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decision, decoded);
     }
 }
