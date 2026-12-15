@@ -115,6 +115,14 @@ impl OrderStatus {
             Self::Cancelled => "CANCELLED",
         }
     }
+
+    /// Returns `true` if the order status allows initiating or applying a refund.
+    pub const fn is_refundable(self) -> bool {
+        !matches!(
+            self,
+            Self::PendingPayment | Self::Cancelled | Self::Refunded
+        )
+    }
 }
 
 impl fmt::Display for OrderStatus {
@@ -166,6 +174,46 @@ impl Order {
     /// Currency of this order.
     pub const fn currency(&self) -> Currency {
         self.amount.currency()
+    }
+
+    /// Validates and computes `(new_refunded, next_status)` when applying `refund_amount`.
+    pub fn apply_refund(&self, refund_amount: Money) -> Result<(Money, OrderStatus), DomainError> {
+        if refund_amount.is_zero() {
+            return Err(DomainError::InvalidMoney(
+                "refund amount must be greater than zero".to_owned(),
+            ));
+        }
+
+        if !self.status.is_refundable() {
+            return Err(DomainError::Conflict(format!(
+                "order status '{}' is not eligible for refund",
+                self.status
+            )));
+        }
+
+        if refund_amount.currency() != self.currency() {
+            return Err(DomainError::InvalidMoney(format!(
+                "currency mismatch: {} vs {}",
+                refund_amount.currency(),
+                self.currency()
+            )));
+        }
+
+        let remaining = self.remaining_refundable()?;
+        if refund_amount.minor() > remaining.minor() {
+            return Err(DomainError::Conflict(format!(
+                "refund amount {refund_amount} exceeds remaining refundable {remaining}"
+            )));
+        }
+
+        let new_refunded = self.refunded.checked_add(refund_amount)?;
+        let next_status = if new_refunded.minor() == self.amount.minor() {
+            OrderStatus::Refunded
+        } else {
+            OrderStatus::PartiallyRefunded
+        };
+
+        Ok((new_refunded, next_status))
     }
 }
 
@@ -309,6 +357,15 @@ impl ApprovalDecisionKind {
             Self::Approve => "APPROVE",
             Self::Reject => "REJECT",
             Self::RequestInfo => "REQUEST_INFO",
+        }
+    }
+
+    /// Maps a decision kind to the resulting `ApprovalStatus`.
+    pub const fn resulting_status(self) -> ApprovalStatus {
+        match self {
+            Self::Approve => ApprovalStatus::Approved,
+            Self::Reject => ApprovalStatus::Rejected,
+            Self::RequestInfo => ApprovalStatus::InfoRequested,
         }
     }
 }

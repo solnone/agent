@@ -92,10 +92,7 @@ pub fn evaluate_refund_eligibility(
         });
     }
 
-    if matches!(
-        order.status,
-        OrderStatus::PendingPayment | OrderStatus::Cancelled | OrderStatus::Refunded
-    ) {
+    if !order.status.is_refundable() {
         return Ok(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::OrderStatusNotRefundable,
             reason: format!("order status '{}' is not eligible for refund", order.status),

@@ -7,7 +7,10 @@ use chrono::{DateTime, Utc};
 use domain::{
     Currency, DomainError, Money, RefundTransaction, RefundTransactionRepository, RefundTxStatus,
 };
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
+    TransactionTrait,
+};
 use uuid::Uuid;
 
 use crate::entities::refund_transactions;
@@ -89,11 +92,21 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
         increment_attempt: bool,
         reconciled_at: Option<DateTime<Utc>>,
     ) -> Result<RefundTransaction, DomainError> {
-        let existing = self
-            .find_by_id(id)
-            .await?
+        let tx =
+            self.db.begin().await.map_err(|err| {
+                DomainError::Infrastructure(format!("refund tx begin failed: {err}"))
+            })?;
+
+        let existing_model = refund_transactions::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund tx lock query failed: {err}"))
+            })?
             .ok_or_else(|| DomainError::NotFound(format!("refund transaction {id} not found")))?;
 
+        let existing = model_to_domain(existing_model)?;
         let validated = existing.status.transition_to(status)?;
         let next_attempts = if increment_attempt {
             existing.attempt_count.saturating_add(1)
@@ -119,8 +132,12 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
             active.last_reconciled_at = Set(Some(ts.fixed_offset()));
         }
 
-        let updated = active.update(&self.db).await.map_err(|err| {
+        let updated = active.update(&tx).await.map_err(|err| {
             DomainError::Infrastructure(format!("refund tx update failed: {err}"))
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund tx commit failed: {err}"))
         })?;
 
         model_to_domain(updated)

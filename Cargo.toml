@@ -51,7 +51,6 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "v7", "serde"] }
 async-trait = "0.1"
-futures = "0.3"
 
 # Observability & configuration
 tracing = "0.1"
@@ -71,7 +70,6 @@ tower-http = { version = "0.6", features = [
     "catch-panic",
     "compression-gzip",
 ] }
-http = "1"
 utoipa = { version = "5", features = ["axum_extras", "chrono", "uuid"] }
 utoipa-swagger-ui = { version = "9", features = ["axum"] }
 metrics = "0.24"
@@ -99,7 +97,6 @@ base64 = "0.22"
 subtle = "2.6"
 argon2 = { version = "0.5", features = ["std"] }
 jsonwebtoken = "9"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # LLM Agent (Rig 0.47)
 rig-core = { version = "0.47.2", default-features = true }
@@ -110,6 +107,3 @@ temporalio-sdk = "1.4.0"
 temporalio-client = { version = "1.4.0", features = ["vendored-protox"] }
 temporalio-common = { version = "1.4.0", features = ["vendored-protox"] }
 temporalio-macros = "1.4.0"
-
-# Benchmarking
-criterion = { version = "0.5", features = ["async_tokio", "html_reports"] }

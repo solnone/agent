@@ -278,4 +278,58 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[test]
+    fn order_apply_refund_enforces_status_amount_and_balance() {
+        let mut order = sample_order(OrderStatus::Paid, 1_000, 1);
+
+        // Zero refund rejected
+        assert!(matches!(
+            order.apply_refund(Money::zero(Currency::Twd)),
+            Err(DomainError::InvalidMoney(_))
+        ));
+
+        // Partial refund -> PartiallyRefunded
+        let (new_refunded, next_status) = order
+            .apply_refund(Money::new(400, Currency::Twd).unwrap())
+            .unwrap();
+        assert_eq!(new_refunded.minor(), 400);
+        assert_eq!(next_status, OrderStatus::PartiallyRefunded);
+
+        // Remaining -> Refunded
+        order.refunded = new_refunded;
+        order.status = next_status;
+        let (full_refunded, final_status) = order
+            .apply_refund(Money::new(600, Currency::Twd).unwrap())
+            .unwrap();
+        assert_eq!(full_refunded.minor(), 1_000);
+        assert_eq!(final_status, OrderStatus::Refunded);
+
+        // Cancelled / Refunded / PendingPayment rejected
+        for status in [
+            OrderStatus::PendingPayment,
+            OrderStatus::Cancelled,
+            OrderStatus::Refunded,
+        ] {
+            let blocked = sample_order(status, 1_000, 1);
+            assert!(matches!(
+                blocked.apply_refund(Money::new(100, Currency::Twd).unwrap()),
+                Err(DomainError::Conflict(_))
+            ));
+        }
+
+        // ApprovalDecisionKind maps cleanly to ApprovalStatus
+        assert_eq!(
+            ApprovalDecisionKind::Approve.resulting_status(),
+            ApprovalStatus::Approved
+        );
+        assert_eq!(
+            ApprovalDecisionKind::Reject.resulting_status(),
+            ApprovalStatus::Rejected
+        );
+        assert_eq!(
+            ApprovalDecisionKind::RequestInfo.resulting_status(),
+            ApprovalStatus::InfoRequested
+        );
+    }
 }

@@ -12,12 +12,14 @@ pub mod repositories;
 pub mod telemetry;
 
 pub use audit::{
-    GENESIS_HASH, PgAuditLogRepository, compute_entry_hash, redact_pii, verify_audit_chain,
+    AuditHashInput, GENESIS_HASH, PgAuditLogRepository, canonicalize_json, compute_entry_hash,
+    redact_pii, verify_audit_chain, verify_audit_chain_from,
 };
 pub use auth::{
-    AuthClaims, JwtService, PasswordService, compute_line_signature, verify_line_signature,
+    AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, PasswordService,
+    compute_line_signature, verify_line_signature,
 };
-pub use config::{AppConfig, ConfigError, LlmProviderKind, LogFormat};
+pub use config::{AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat};
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use payment_gateway::{FaultMode, MockPaymentGateway};
@@ -52,9 +54,16 @@ mod tests {
     }
 
     #[test]
-    fn jwt_issue_verify_and_reject_wrong_secret() {
-        let svc = JwtService::new(SecretString::from("super-secret-signing-key-32bytes"));
-        let other = JwtService::new(SecretString::from("different-signing-key-32bytes-xx"));
+    fn jwt_enforces_secret_length_issuer_audience_and_signature() {
+        // Short secret rejected
+        assert!(matches!(
+            JwtService::new(SecretString::from("too-short")),
+            Err(DomainError::Validation(_))
+        ));
+
+        let svc = JwtService::new(SecretString::from("super-secret-signing-key-32bytes")).unwrap();
+        let other =
+            JwtService::new(SecretString::from("different-signing-key-32bytes-xx")).unwrap();
         let user_id = Uuid::new_v4();
 
         let token = svc
@@ -68,6 +77,8 @@ mod tests {
         let claims = svc.verify_token(&token).unwrap();
         assert_eq!(claims.sub, user_id);
         assert_eq!(claims.role, UserRole::RefundReviewer);
+        assert_eq!(claims.iss, JWT_ISSUER);
+        assert_eq!(claims.aud, JWT_AUDIENCE);
 
         assert!(matches!(
             other.verify_token(&token),
@@ -92,10 +103,24 @@ mod tests {
     }
 
     #[test]
+    fn canonical_json_is_key_order_invariant() {
+        let left: serde_json::Value =
+            serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":[3,{"k":4,"j":5}]}}"#).unwrap();
+        let right: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"x":[3,{"j":5,"k":4}],"y":2},"b":1}"#).unwrap();
+
+        assert_eq!(
+            canonicalize_json(&left).unwrap(),
+            canonicalize_json(&right).unwrap()
+        );
+    }
+
+    #[test]
     fn audit_pii_redaction_and_chain_tamper_detection() {
         let raw = json!({
             "order_no": "ORD-2026-001",
             "customer_phone": "0912345678",
+            "api_key": "sk-secret",
             "nested": {
                 "email": "user@example.com",
                 "reason": "duplicate charge"
@@ -104,36 +129,38 @@ mod tests {
         let redacted = redact_pii(&raw);
         assert_eq!(redacted["order_no"], "ORD-2026-001");
         assert_eq!(redacted["customer_phone"], "[REDACTED]");
+        assert_eq!(redacted["api_key"], "[REDACTED]");
         assert_eq!(redacted["nested"]["email"], "[REDACTED]");
         assert_eq!(redacted["nested"]["reason"], "duplicate charge");
 
         let ts1 = DateTime::from_timestamp_millis(1_765_800_000_000).unwrap();
         let ts2 = DateTime::from_timestamp_millis(1_765_800_001_000).unwrap();
-        let h1 = compute_entry_hash(
-            GENESIS_HASH,
-            "trace-1",
-            Some("wf-1"),
-            "refund_case",
-            "case-1",
-            ActorType::Customer,
-            "U123",
-            "LINE_MESSAGE_RECEIVED",
-            &redacted,
-            ts1,
-        )
+        let h1 = compute_entry_hash(&AuditHashInput {
+            prev_hash: GENESIS_HASH,
+            trace_id: "trace-1",
+            workflow_id: Some("wf-1"),
+            entity_type: "refund_case",
+            entity_id: "case-1",
+            actor_type: ActorType::Customer,
+            actor_id: "U123",
+            action: "LINE_MESSAGE_RECEIVED",
+            payload_json: &redacted,
+            created_at: ts1,
+        })
         .unwrap();
-        let h2 = compute_entry_hash(
-            &h1,
-            "trace-1",
-            Some("wf-1"),
-            "refund_case",
-            "case-1",
-            ActorType::Human,
-            "reviewer-1",
-            "HUMAN_APPROVED",
-            &json!({"decision": "APPROVE"}),
-            ts2,
-        )
+        let payload2 = json!({"decision": "APPROVE"});
+        let h2 = compute_entry_hash(&AuditHashInput {
+            prev_hash: &h1,
+            trace_id: "trace-1",
+            workflow_id: Some("wf-1"),
+            entity_type: "refund_case",
+            entity_id: "case-1",
+            actor_type: ActorType::Human,
+            actor_id: "reviewer-1",
+            action: "HUMAN_APPROVED",
+            payload_json: &payload2,
+            created_at: ts2,
+        })
         .unwrap();
 
         let mut entries = vec![
@@ -148,7 +175,7 @@ mod tests {
                 action: "LINE_MESSAGE_RECEIVED".to_owned(),
                 payload_json: redacted,
                 prev_hash: GENESIS_HASH.to_owned(),
-                entry_hash: h1,
+                entry_hash: h1.clone(),
                 created_at: ts1,
             },
             AuditLogEntry {
@@ -160,15 +187,15 @@ mod tests {
                 actor_type: ActorType::Human,
                 actor_id: "reviewer-1".to_owned(),
                 action: "HUMAN_APPROVED".to_owned(),
-                payload_json: json!({"decision": "APPROVE"}),
-                prev_hash: String::new(),
+                payload_json: payload2,
+                prev_hash: h1,
                 entry_hash: h2,
                 created_at: ts2,
             },
         ];
-        entries[1].prev_hash = entries[0].entry_hash.clone();
 
         assert!(verify_audit_chain(&entries).is_ok());
+        assert!(verify_audit_chain_from(&entries[1..], &entries[0].entry_hash).is_ok());
 
         // Tamper entry 1 payload -> chain verification MUST fail
         entries[0].payload_json = json!({"order_no": "ORD-TAMPERED"});

@@ -112,26 +112,7 @@ impl OrderRepository for PgOrderRepository {
             .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
 
         let domain_order = model_to_domain(row.clone())?;
-        let remaining = domain_order.remaining_refundable()?;
-        if refund_amount.currency() != domain_order.currency() {
-            return Err(DomainError::InvalidMoney(format!(
-                "currency mismatch: {} vs {}",
-                refund_amount.currency(),
-                domain_order.currency()
-            )));
-        }
-        if refund_amount.minor() > remaining.minor() {
-            return Err(DomainError::Conflict(format!(
-                "refund amount {refund_amount} exceeds remaining refundable {remaining}"
-            )));
-        }
-
-        let new_refunded = domain_order.refunded.checked_add(refund_amount)?;
-        let next_status = if new_refunded.minor() == domain_order.amount.minor() {
-            OrderStatus::Refunded
-        } else {
-            OrderStatus::PartiallyRefunded
-        };
+        let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
 
         let active = orders::ActiveModel {
             id: Set(row.id),

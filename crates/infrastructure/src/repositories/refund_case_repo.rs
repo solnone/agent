@@ -10,7 +10,7 @@ use domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
-    Set,
+    QuerySelect, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -93,10 +93,26 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         next_status: RefundCaseStatus,
         risk_level: Option<RiskLevel>,
     ) -> Result<RefundCase, DomainError> {
-        let existing = self
-            .find_by_id(id)
-            .await?
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case tx begin failed: {err}"))
+        })?;
+
+        let existing_model = refund_cases::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case lock query failed: {err}"))
+            })?
             .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+
+        let existing = model_to_domain(existing_model)?;
+        if existing.version != expected_version {
+            return Err(DomainError::Conflict(format!(
+                "optimistic lock failure updating refund case {id}: expected version {expected_version}, actual {}",
+                existing.version
+            )));
+        }
 
         let validated_status = existing.status.transition_to(next_status)?;
         let next_version = expected_version
@@ -114,25 +130,15 @@ impl RefundCaseRepository for PgRefundCaseRepository {
             active.risk_level = Set(risk.as_str().to_owned());
         }
 
-        let res = refund_cases::Entity::update_many()
-            .set(active)
-            .filter(refund_cases::Column::Id.eq(id))
-            .filter(refund_cases::Column::Version.eq(expected_version))
-            .exec(&self.db)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("refund case update failed: {err}"))
-            })?;
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case update failed: {err}"))
+        })?;
 
-        if res.rows_affected == 0 {
-            return Err(DomainError::Conflict(format!(
-                "optimistic lock failure updating refund case {id} at version {expected_version}"
-            )));
-        }
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case commit failed: {err}"))
+        })?;
 
-        self.find_by_id(id)
-            .await?
-            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} missing after update")))
+        model_to_domain(updated)
     }
 
     async fn count_recent_by_customer(

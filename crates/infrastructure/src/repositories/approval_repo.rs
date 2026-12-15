@@ -9,7 +9,8 @@ use domain::{
     UserRole,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -90,8 +91,32 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         decided_by: Uuid,
         decision: ApprovalDecisionKind,
         note: Option<String>,
-        next_status: ApprovalStatus,
     ) -> Result<ApprovalTask, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval tx begin failed: {err}"))
+        })?;
+
+        let existing_model = approval_tasks::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval task lock query failed: {err}"))
+            })?
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
+
+        let existing = model_to_domain(existing_model)?;
+        if !matches!(
+            existing.status,
+            ApprovalStatus::Pending | ApprovalStatus::Escalated
+        ) {
+            return Err(DomainError::Conflict(format!(
+                "approval task {id} is already finalized with status {}",
+                existing.status
+            )));
+        }
+
+        let next_status = decision.resulting_status();
         let active = approval_tasks::ActiveModel {
             id: Set(id),
             status: Set(next_status.as_str().to_owned()),
@@ -102,28 +127,15 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             ..Default::default()
         };
 
-        let res = approval_tasks::Entity::update_many()
-            .set(active)
-            .filter(approval_tasks::Column::Id.eq(id))
-            .filter(approval_tasks::Column::Status.is_in([
-                ApprovalStatus::Pending.as_str(),
-                ApprovalStatus::Escalated.as_str(),
-            ]))
-            .exec(&self.db)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("approval decision update failed: {err}"))
-            })?;
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval decision update failed: {err}"))
+        })?;
 
-        if res.rows_affected == 0 {
-            return Err(DomainError::Conflict(format!(
-                "approval task {id} is not pending or does not exist"
-            )));
-        }
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval tx commit failed: {err}"))
+        })?;
 
-        self.find_by_id(id)
-            .await?
-            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))
+        model_to_domain(updated)
     }
 }
 

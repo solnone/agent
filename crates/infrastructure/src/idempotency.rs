@@ -11,7 +11,10 @@ use chrono::{Duration, Utc};
 use domain::{
     DomainError, IdempotencyBeginResult, IdempotencyRecord, IdempotencyStatus, IdempotencyStore,
 };
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QuerySelect,
+    Set, Statement, TransactionTrait,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -46,70 +49,97 @@ impl IdempotencyStore for PgIdempotencyStore {
         request_hash: &str,
         ttl_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError> {
-        let now = Utc::now();
-        let expires_at = now + Duration::seconds(ttl_secs);
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("idempotency tx begin failed: {err}"))
-        })?;
-
-        let existing = idempotency_keys::Entity::find_by_id((scope.to_owned(), key.to_owned()))
-            .one(&tx)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("idempotency lookup failed: {err}"))
+        for _attempt in 0..2 {
+            let now = Utc::now();
+            let expires_at = now + Duration::seconds(ttl_secs);
+            let tx = self.db.begin().await.map_err(|err| {
+                DomainError::Infrastructure(format!("idempotency tx begin failed: {err}"))
             })?;
 
-        if let Some(row) = existing {
-            let row_expires = row.expires_at.with_timezone(&Utc);
-            if row_expires <= now {
-                idempotency_keys::Entity::delete_by_id((scope.to_owned(), key.to_owned()))
-                    .exec(&tx)
-                    .await
-                    .map_err(|err| {
-                        DomainError::Infrastructure(format!("idempotency cleanup failed: {err}"))
-                    })?;
-            } else if row.request_hash != request_hash {
+            let inserted = tx
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO idempotency_keys \
+                     (scope, idempotency_key, request_hash, status, response_status, response_body, expires_at) \
+                     VALUES ($1, $2, $3, $4, NULL, NULL, $5) \
+                     ON CONFLICT (scope, idempotency_key) DO NOTHING \
+                     RETURNING scope",
+                    [
+                        scope.into(),
+                        key.into(),
+                        request_hash.into(),
+                        IdempotencyStatus::InProgress.as_str().into(),
+                        expires_at.fixed_offset().into(),
+                    ],
+                ))
+                .await
+                .map_err(|err| {
+                    DomainError::Infrastructure(format!("idempotency insert failed: {err}"))
+                })?;
+
+            if inserted.is_some() {
+                tx.commit().await.map_err(|err| {
+                    DomainError::Infrastructure(format!("idempotency commit failed: {err}"))
+                })?;
+                return Ok(IdempotencyBeginResult::Acquired);
+            }
+
+            let existing = idempotency_keys::Entity::find_by_id((scope.to_owned(), key.to_owned()))
+                .lock_exclusive()
+                .one(&tx)
+                .await
+                .map_err(|err| {
+                    DomainError::Infrastructure(format!("idempotency lock lookup failed: {err}"))
+                })?;
+
+            let Some(row) = existing else {
+                // Concurrently released between INSERT DO NOTHING and SELECT FOR UPDATE; retry once.
+                let _ = tx.rollback().await;
+                continue;
+            };
+
+            if row.expires_at.with_timezone(&Utc) <= now {
+                let active = idempotency_keys::ActiveModel {
+                    scope: Set(scope.to_owned()),
+                    idempotency_key: Set(key.to_owned()),
+                    request_hash: Set(request_hash.to_owned()),
+                    status: Set(IdempotencyStatus::InProgress.as_str().to_owned()),
+                    response_status: Set(None),
+                    response_body: Set(None),
+                    expires_at: Set(expires_at.fixed_offset()),
+                };
+                active.update(&tx).await.map_err(|err| {
+                    DomainError::Infrastructure(format!("idempotency expired reset failed: {err}"))
+                })?;
+                tx.commit().await.map_err(|err| {
+                    DomainError::Infrastructure(format!("idempotency commit failed: {err}"))
+                })?;
+                return Ok(IdempotencyBeginResult::Acquired);
+            }
+
+            if row.request_hash != request_hash {
                 return Err(DomainError::IdempotencyPayloadMismatch {
                     scope: scope.to_owned(),
                     key: key.to_owned(),
                 });
-            } else {
-                let status = IdempotencyStatus::from_str(&row.status)?;
-                return match status {
-                    IdempotencyStatus::InProgress => Err(DomainError::IdempotencyInProgress {
-                        scope: scope.to_owned(),
-                        key: key.to_owned(),
-                    }),
-                    IdempotencyStatus::Completed => Ok(IdempotencyBeginResult::Replay {
-                        response_status: row.response_status.unwrap_or(200),
-                        response_body: row.response_body.unwrap_or(Value::Null),
-                    }),
-                };
             }
+
+            return match IdempotencyStatus::from_str(&row.status)? {
+                IdempotencyStatus::InProgress => Err(DomainError::IdempotencyInProgress {
+                    scope: scope.to_owned(),
+                    key: key.to_owned(),
+                }),
+                IdempotencyStatus::Completed => Ok(IdempotencyBeginResult::Replay {
+                    response_status: row.response_status.unwrap_or(200),
+                    response_body: row.response_body.unwrap_or(Value::Null),
+                }),
+            };
         }
 
-        let active = idempotency_keys::ActiveModel {
-            scope: Set(scope.to_owned()),
-            idempotency_key: Set(key.to_owned()),
-            request_hash: Set(request_hash.to_owned()),
-            status: Set(IdempotencyStatus::InProgress.as_str().to_owned()),
-            response_status: Set(None),
-            response_body: Set(None),
-            expires_at: Set(expires_at.fixed_offset()),
-        };
-
-        if let Err(err) = active.insert(&tx).await {
-            return Err(DomainError::IdempotencyInProgress {
-                scope: scope.to_owned(),
-                key: format!("{key} ({err})"),
-            });
-        }
-
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("idempotency commit failed: {err}"))
-        })?;
-
-        Ok(IdempotencyBeginResult::Acquired)
+        Err(DomainError::IdempotencyInProgress {
+            scope: scope.to_owned(),
+            key: key.to_owned(),
+        })
     }
 
     async fn complete(

@@ -9,9 +9,8 @@ use uuid::Uuid;
 use crate::{
     error::DomainError,
     model::{
-        ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, NewAuditLog, Order,
-        OrderStatus, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel,
-        User, UserRole,
+        ApprovalDecisionKind, ApprovalTask, AuditLogEntry, NewAuditLog, Order, OrderStatus,
+        RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
     },
     money::Money,
 };
@@ -167,7 +166,6 @@ pub trait ApprovalTaskRepository: Send + Sync {
         decided_by: Uuid,
         decision: ApprovalDecisionKind,
         note: Option<String>,
-        next_status: ApprovalStatus,
     ) -> Result<ApprovalTask, DomainError>;
 }
 

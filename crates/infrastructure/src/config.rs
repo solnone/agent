@@ -2,8 +2,22 @@
 
 use std::env;
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
+
+use crate::auth::MIN_JWT_SECRET_LEN;
+
+const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
+const DEV_LINE_SECRET_DEFAULT: &str = "dev-line-secret";
+
+/// Deployment environment controlling strictness of runtime security validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppEnvironment {
+    /// Local development / demo environment.
+    Development,
+    /// Production environment enforcing non-default secrets and disabling simulator routes.
+    Production,
+}
 
 /// Output format for structured application logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,11 +49,16 @@ pub enum ConfigError {
     /// Invalid value supplied for an environment variable.
     #[error("invalid value for {key}: {reason}")]
     InvalidValue { key: &'static str, reason: String },
+
+    /// Production security policy violation.
+    #[error("insecure configuration for {key}: {reason}")]
+    InsecureConfig { key: &'static str, reason: String },
 }
 
 /// Centralized configuration shared across API and Temporal Worker binaries.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
+    pub app_env: AppEnvironment,
     pub database_url: SecretString,
     pub api_bind_addr: String,
     pub temporal_target_url: String,
@@ -60,6 +79,22 @@ impl AppConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
 
+        let app_env = match env_or_default("APP_ENV", "development")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "development" | "dev" => AppEnvironment::Development,
+            "production" | "prod" => AppEnvironment::Production,
+            other => {
+                return Err(ConfigError::InvalidValue {
+                    key: "APP_ENV",
+                    reason: format!(
+                        "unsupported environment '{other}', expected development|production"
+                    ),
+                });
+            }
+        };
+
         let database_url = SecretString::from(env_or_default(
             "DATABASE_URL",
             "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
@@ -69,12 +104,11 @@ impl AppConfig {
         let temporal_namespace = env_or_default("TEMPORAL_NAMESPACE", "default");
         let temporal_task_queue = env_or_default("TEMPORAL_TASK_QUEUE", "refund-workflow-queue");
 
-        let jwt_secret = SecretString::from(env_or_default(
-            "JWT_SECRET",
-            "dev-only-change-in-production-32bytes-min",
+        let jwt_secret = SecretString::from(env_or_default("JWT_SECRET", DEV_JWT_DEFAULT));
+        let line_channel_secret = SecretString::from(env_or_default(
+            "LINE_CHANNEL_SECRET",
+            DEV_LINE_SECRET_DEFAULT,
         ));
-        let line_channel_secret =
-            SecretString::from(env_or_default("LINE_CHANNEL_SECRET", "dev-line-secret"));
         let line_channel_access_token =
             SecretString::from(env_or_default("LINE_CHANNEL_ACCESS_TOKEN", ""));
 
@@ -112,7 +146,8 @@ impl AppConfig {
             }
         };
 
-        Ok(Self {
+        let config = Self {
+            app_env,
             database_url,
             api_bind_addr,
             temporal_target_url,
@@ -126,7 +161,52 @@ impl AppConfig {
             gemini_api_key,
             enable_line_simulator,
             log_format,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Enforces baseline secret length and strict production security invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
+            return Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
+            });
+        }
+
+        if self.app_env == AppEnvironment::Production {
+            if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
+                return Err(ConfigError::InsecureConfig {
+                    key: "JWT_SECRET",
+                    reason: "default development JWT secret is forbidden in production".to_owned(),
+                });
+            }
+            let line_secret = self.line_channel_secret.expose_secret();
+            if line_secret.trim().is_empty() || line_secret == DEV_LINE_SECRET_DEFAULT {
+                return Err(ConfigError::InsecureConfig {
+                    key: "LINE_CHANNEL_SECRET",
+                    reason: "non-default LINE_CHANNEL_SECRET is required in production".to_owned(),
+                });
+            }
+            if self.enable_line_simulator {
+                return Err(ConfigError::InsecureConfig {
+                    key: "ENABLE_LINE_SIMULATOR",
+                    reason: "LINE simulator endpoint must be disabled in production".to_owned(),
+                });
+            }
+            match self.llm_provider {
+                LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
+                    return Err(ConfigError::MissingEnv("OPENAI_API_KEY"));
+                }
+                LlmProviderKind::Gemini if self.gemini_api_key.is_none() => {
+                    return Err(ConfigError::MissingEnv("GEMINI_API_KEY"));
+                }
+                _ => {}
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -158,7 +238,46 @@ mod tests {
 
     #[test]
     fn default_config_loads_without_missing_env() {
-        let cfg = AppConfig::from_env();
-        assert!(cfg.is_ok());
+        let cfg = AppConfig::from_env().unwrap();
+        assert_eq!(cfg.app_env, AppEnvironment::Development);
+    }
+
+    #[test]
+    fn production_config_rejects_default_secrets_and_simulator() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        cfg.app_env = AppEnvironment::Production;
+
+        // Default JWT secret rejected
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                ..
+            })
+        ));
+
+        // Strong JWT secret, but default LINE secret rejected
+        cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "LINE_CHANNEL_SECRET",
+                ..
+            })
+        ));
+
+        // Strong LINE secret, but simulator enabled rejected
+        cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "ENABLE_LINE_SIMULATOR",
+                ..
+            })
+        ));
+
+        // Simulator disabled -> valid
+        cfg.enable_line_simulator = false;
+        assert!(cfg.validate().is_ok());
     }
 }

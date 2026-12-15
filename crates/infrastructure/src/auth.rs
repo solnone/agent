@@ -20,6 +20,15 @@ use uuid::Uuid;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Minimum required length (in bytes) for HS256 JWT signing secrets.
+pub const MIN_JWT_SECRET_LEN: usize = 32;
+
+/// Expected `iss` claim on all JWT tokens issued by this service.
+pub const JWT_ISSUER: &str = "refund-agent-api";
+
+/// Expected `aud` claim on all JWT tokens issued by this service.
+pub const JWT_AUDIENCE: &str = "refund-agent";
+
 /// Password hashing and verification backed by `Argon2id`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PasswordService;
@@ -48,6 +57,8 @@ impl PasswordService {
 /// JWT claims embedded in bearer tokens for operators and service accounts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthClaims {
+    pub iss: String,
+    pub aud: String,
     pub sub: Uuid,
     pub email: String,
     pub role: UserRole,
@@ -55,16 +66,21 @@ pub struct AuthClaims {
     pub exp: u64,
 }
 
-/// HS256 JWT token issuer and verifier.
+/// HS256 JWT token issuer and verifier with strict issuer, audience, and secret-length validation.
 #[derive(Clone)]
 pub struct JwtService {
     secret: SecretString,
 }
 
 impl JwtService {
-    /// Creates a new `JwtService` from the configured HMAC secret.
-    pub const fn new(secret: SecretString) -> Self {
-        Self { secret }
+    /// Creates a new `JwtService`, rejecting signing secrets shorter than `MIN_JWT_SECRET_LEN`.
+    pub fn new(secret: SecretString) -> Result<Self, DomainError> {
+        if secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
+            return Err(DomainError::Validation(format!(
+                "jwt secret must be at least {MIN_JWT_SECRET_LEN} bytes"
+            )));
+        }
+        Ok(Self { secret })
     }
 
     /// Issues a signed HS256 JWT token valid for `ttl_secs`.
@@ -82,6 +98,8 @@ impl JwtService {
             .ok_or_else(|| DomainError::Validation("token TTL overflow".to_owned()))?;
 
         let claims = AuthClaims {
+            iss: JWT_ISSUER.to_owned(),
+            aud: JWT_AUDIENCE.to_owned(),
             sub: user_id,
             email: email.to_owned(),
             role,
@@ -97,11 +115,13 @@ impl JwtService {
         .map_err(|err| DomainError::Infrastructure(format!("jwt encoding failed: {err}")))
     }
 
-    /// Validates signature and expiration of a bearer JWT token.
+    /// Validates signature, issuer, audience, and expiration of a bearer JWT token.
     pub fn verify_token(&self, token: &str) -> Result<AuthClaims, DomainError> {
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
         validation.leeway = 5;
+        validation.set_issuer(&[JWT_ISSUER]);
+        validation.set_audience(&[JWT_AUDIENCE]);
 
         decode::<AuthClaims>(
             token,
