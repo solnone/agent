@@ -2,6 +2,11 @@
 
 以 **Rust** 實作「AI Agent 如何真正上線：從一則 LINE 退款訊息說起」的完整可上線系統，嚴格落實 **LLM、Workflow Engine、Business API、Human Reviewer** 四大角色權責分明，並內建認證授權（AuthN/AuthZ）、不可竄改稽核軌跡（Hash-Chained Audit Log）、多層冪等性防護（Idempotency）與逾時對帳機制（Reconcile-Before-Retry）。
 
+- 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
+- 端對端演示腳本：
+  - 跨平台（Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)（macOS / Linux 亦可直接執行 [scripts/demo_e2e.sh](scripts/demo_e2e.sh)）
+  - Windows PowerShell：[scripts/demo_e2e.ps1](scripts/demo_e2e.ps1)
+
 ## 四大角色與 Workspace 結構
 
 | 角色 | Workspace Crate | 核心技術 | 職責邊界 |
@@ -18,12 +23,19 @@
 Copy-Item .env.example .env
 
 # 2. 啟動 PostgreSQL 16 與 Temporal Server (Web UI: http://localhost:8080)
-docker compose up -d
+docker compose up -d --wait
 
-# 3. 程式碼格式、靜態分析與單元測試
+# 3. 程式碼格式、靜態分析與工作區測試（含混沌壓測）
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+
+# 4. 即時 Docker 驗證（Temporal E2E 與 PostgreSQL 整合測試）
+cargo test -p workflows -- --ignored --nocapture
+cargo test -p infrastructure --test postgres_integration -- --ignored --nocapture
+
+# 5. Criterion 熱路徑微基準測試
+cargo bench -p infrastructure --bench critical_paths -- --quick
 ```
 
 ## 分階段實作進度
@@ -33,4 +45,4 @@ cargo test --workspace
 - [x] **Phase 2**: Axum Business API、LINE HMAC 驗簽、JWT/RBAC、Approval API 與 OpenAPI
 - [x] **Phase 3**: `rig-core` Agent、唯讀工具與 Prompt Injection 防護
 - [x] **Phase 4**: Temporal `RefundWorkflow` (Signal/Update/Query/Timer) 與 Worker 串接
-- [ ] **Phase 5**: 逾時對帳故障注入測試、Criterion 效能基準與端對端課程演示
+- [x] **Phase 5**: 逾時對帳與 50-way 併發混沌測試、Criterion 效能基準與端對端課程演示

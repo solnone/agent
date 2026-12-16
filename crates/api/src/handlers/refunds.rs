@@ -315,6 +315,22 @@ async fn on_gateway_error(
     gw_err: GatewayError,
     trace_id: &str,
 ) -> Result<RefundExecutionResponse, ApiError> {
+    if matches!(gw_err, GatewayError::TransientUnavailable(_)) {
+        record_refund_audit(
+            state,
+            trace_id,
+            case,
+            "REFUND_EXECUTION_TRANSIENT_FAILED",
+            json!({
+                "tx_id": pending_tx.id,
+                "provider_idempotency_key": pending_tx.provider_idempotency_key,
+                "error": gw_err.to_string(),
+            }),
+        )
+        .await;
+        return Err(ApiError::from(gw_err).with_trace_id(trace_id));
+    }
+
     let _ = state
         .refund_txs
         .update_status(
@@ -326,6 +342,7 @@ async fn on_gateway_error(
             None,
         )
         .await;
+    transition_case_if_allowed(state, case, RefundCaseStatus::FailedManualReview).await;
     record_refund_audit(
         state,
         trace_id,

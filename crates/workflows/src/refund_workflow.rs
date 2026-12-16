@@ -433,15 +433,11 @@ async fn wait_and_apply_human_decision(
     };
 
     if !decided_before_sla {
-        let escalate_input = ctx.state_mut(|s| {
-            s.sla_escalated = true;
-            s.phase = RefundCaseStatus::EscalatedApproval;
-            EscalateApprovalInput {
-                workflow_id: s.workflow_id.clone(),
-                trace_id: s.trace_id.clone(),
-                case_id: eval.case_id,
-                approval_task_id: task_id,
-            }
+        let escalate_input = ctx.state(|s| EscalateApprovalInput {
+            workflow_id: s.workflow_id.clone(),
+            trace_id: s.trace_id.clone(),
+            case_id: eval.case_id,
+            approval_task_id: task_id,
         });
         ctx.execute_activity(
             RefundActivities::escalate_approval_task,
@@ -449,6 +445,10 @@ async fn wait_and_apply_human_decision(
             standard_activity_options(30),
         )
         .await?;
+        ctx.state_mut(|s| {
+            s.sla_escalated = true;
+            s.phase = RefundCaseStatus::EscalatedApproval;
+        });
         ctx.wait_condition(|s| s.pending_decision.is_some()).await?;
     }
 

@@ -33,4 +33,9 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 migration.workspace = true
+
+[[bench]]
+name = "critical_paths"
+harness = false
