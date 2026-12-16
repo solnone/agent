@@ -4,16 +4,17 @@
 use std::sync::Arc;
 
 use agent::{
-    AgentAnalysisInput, CheckRefundPolicyTool, ConversationTurn, LookupOrderTool, MockRefundAgent,
-    RefundAgent, RefundIntentDecision, TurnRole, new_tool_trace_recorder,
-    wrap_untrusted_customer_prompt,
+    AgentAnalysisInput, AgentError, CheckRefundPolicyTool, ConversationTurn, LookupOrderTool,
+    MockRefundAgent, RefundAgent, RefundIntentDecision, TurnRole, build_refund_agent,
+    new_tool_trace_recorder, wrap_untrusted_customer_prompt,
 };
 use domain::{AuditLogRepository, RefundPolicyConfig};
 use infrastructure::{
-    InMemoryAuditLogRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
-    InMemoryUserRepository, seed_demo_data, verify_audit_chain,
+    AppConfig, InMemoryAuditLogRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+    InMemoryUserRepository, LlmProviderKind, seed_demo_data, verify_audit_chain,
 };
 use rig_core::tool::tool_definition;
+use secrecy::SecretString;
 
 struct TestHarness {
     agent: MockRefundAgent,
@@ -242,4 +243,59 @@ async fn rig_tool_definitions_have_read_only_annotations_and_valid_json_schema()
     assert!(policy_def.annotations.read_only());
     assert!(!policy_def.annotations.destructive());
     assert!(!policy_def.annotations.open_world());
+}
+
+#[tokio::test]
+async fn build_refund_agent_supports_configured_providers_and_models() {
+    let harness = setup_harness().await.unwrap();
+    let mut config = AppConfig::from_env().unwrap();
+    config.llm_provider = LlmProviderKind::Sidrune;
+    config.sidrune_api_key = None;
+
+    let missing = build_refund_agent(
+        &config,
+        harness.orders.clone(),
+        harness.cases.clone(),
+        harness.audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    );
+    assert!(matches!(missing, Err(AgentError::Configuration(_))));
+
+    config.sidrune_api_key = Some(SecretString::from("sk-sidrune-test"));
+    let built = build_refund_agent(
+        &config,
+        harness.orders.clone(),
+        harness.cases.clone(),
+        harness.audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    );
+    assert!(built.is_ok());
+
+    config.llm_provider = LlmProviderKind::OpenAi;
+    config.openai_api_key = Some(SecretString::from("sk-openai-test"));
+    config.openai_model = "gpt-4o".to_owned();
+    assert!(
+        build_refund_agent(
+            &config,
+            harness.orders.clone(),
+            harness.cases.clone(),
+            harness.audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .is_ok()
+    );
+
+    config.llm_provider = LlmProviderKind::Gemini;
+    config.gemini_api_key = Some(SecretString::from("gemini-test-key"));
+    config.gemini_model = "gemini-2.5-pro".to_owned();
+    assert!(
+        build_refund_agent(
+            &config,
+            harness.orders,
+            harness.cases,
+            harness.audit_logs,
+            RefundPolicyConfig::default(),
+        )
+        .is_ok()
+    );
 }

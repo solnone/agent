@@ -37,6 +37,8 @@ pub enum LlmProviderKind {
     OpenAi,
     /// Google Gemini API endpoint.
     Gemini,
+    /// Sidrune AI (OpenAI-compatible multi-model gateway).
+    Sidrune,
 }
 
 /// Errors encountered while loading or validating runtime configuration.
@@ -70,7 +72,12 @@ pub struct AppConfig {
     pub line_channel_access_token: SecretString,
     pub llm_provider: LlmProviderKind,
     pub openai_api_key: Option<SecretString>,
+    pub openai_model: String,
     pub gemini_api_key: Option<SecretString>,
+    pub gemini_model: String,
+    pub sidrune_api_key: Option<SecretString>,
+    pub sidrune_base_url: String,
+    pub sidrune_model: String,
     pub enable_line_simulator: bool,
     pub cors_allowed_origins: Vec<String>,
     pub log_format: LogFormat,
@@ -116,23 +123,15 @@ impl AppConfig {
         let line_channel_access_token =
             SecretString::from(env_or_default("LINE_CHANNEL_ACCESS_TOKEN", ""));
 
-        let llm_provider = match env_or_default("LLM_PROVIDER", "mock")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "mock" => LlmProviderKind::Mock,
-            "openai" => LlmProviderKind::OpenAi,
-            "gemini" => LlmProviderKind::Gemini,
-            other => {
-                return Err(ConfigError::InvalidValue {
-                    key: "LLM_PROVIDER",
-                    reason: format!("unsupported provider '{other}', expected mock|openai|gemini"),
-                });
-            }
-        };
+        let llm_provider = parse_llm_provider()?;
 
         let openai_api_key = env_non_empty("OPENAI_API_KEY").map(SecretString::from);
+        let openai_model = env_or_default("OPENAI_MODEL", "gpt-4o-mini");
         let gemini_api_key = env_non_empty("GEMINI_API_KEY").map(SecretString::from);
+        let gemini_model = env_or_default("GEMINI_MODEL", "gemini-2.5-flash");
+        let sidrune_api_key = env_non_empty("SIDRUNE_API_KEY").map(SecretString::from);
+        let sidrune_base_url = env_or_default("SIDRUNE_BASE_URL", "https://global.sidrune.ai/v1");
+        let sidrune_model = env_or_default("SIDRUNE_MODEL", "gpt-4o-mini");
 
         let enable_line_simulator = parse_bool_env("ENABLE_LINE_SIMULATOR", true)?;
         let cors_allowed_origins: Vec<String> =
@@ -170,7 +169,12 @@ impl AppConfig {
             line_channel_access_token,
             llm_provider,
             openai_api_key,
+            openai_model,
             gemini_api_key,
+            gemini_model,
+            sidrune_api_key,
+            sidrune_base_url,
+            sidrune_model,
             enable_line_simulator,
             cors_allowed_origins,
             log_format,
@@ -215,11 +219,30 @@ impl AppConfig {
                 LlmProviderKind::Gemini if self.gemini_api_key.is_none() => {
                     return Err(ConfigError::MissingEnv("GEMINI_API_KEY"));
                 }
+                LlmProviderKind::Sidrune if self.sidrune_api_key.is_none() => {
+                    return Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"));
+                }
                 _ => {}
             }
         }
 
         Ok(())
+    }
+}
+
+fn parse_llm_provider() -> Result<LlmProviderKind, ConfigError> {
+    match env_or_default("LLM_PROVIDER", "mock")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mock" => Ok(LlmProviderKind::Mock),
+        "openai" => Ok(LlmProviderKind::OpenAi),
+        "gemini" => Ok(LlmProviderKind::Gemini),
+        "sidrune" | "sidrune-ai" | "sidrune_ai" => Ok(LlmProviderKind::Sidrune),
+        other => Err(ConfigError::InvalidValue {
+            key: "LLM_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected mock|openai|gemini|sidrune"),
+        }),
     }
 }
 
@@ -291,6 +314,25 @@ mod tests {
 
         // Simulator disabled -> valid
         cfg.enable_line_simulator = false;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn production_config_requires_sidrune_api_key_when_selected() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        cfg.app_env = AppEnvironment::Production;
+        cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+        cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+        cfg.enable_line_simulator = false;
+        cfg.llm_provider = LlmProviderKind::Sidrune;
+        cfg.sidrune_api_key = None;
+
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"))
+        ));
+
+        cfg.sidrune_api_key = Some(SecretString::from("sk-sidrune-test"));
         assert!(cfg.validate().is_ok());
     }
 }

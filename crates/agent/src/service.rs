@@ -1,4 +1,4 @@
-//! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini)
+//! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini / Sidrune AI)
 //! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
 
 use std::sync::Arc;
@@ -39,7 +39,7 @@ pub trait RefundAgent: Send + Sync {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError>;
 }
 
-/// Production `rig-core` agent backed by `OpenAI` or Gemini completion models.
+/// Production `rig-core` agent backed by `OpenAI`, Gemini, or Sidrune AI completion models.
 pub struct RigRefundAgent {
     model: DynModel<Completion>,
     orders: Arc<dyn OrderRepository>,
@@ -49,6 +49,22 @@ pub struct RigRefundAgent {
 }
 
 impl RigRefundAgent {
+    fn with_model(
+        model: DynModel<Completion>,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        Self {
+            model,
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        }
+    }
+
     /// Constructs a `RigRefundAgent` using an `OpenAI` (or OpenAI-compatible) completion model.
     pub fn from_openai(
         api_key: &SecretString,
@@ -61,13 +77,7 @@ impl RigRefundAgent {
         let model = openai::OpenAI::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self {
-            model,
-            orders,
-            cases,
-            audit_logs,
-            policy,
-        }
+        Self::with_model(model, orders, cases, audit_logs, policy)
     }
 
     /// Constructs a `RigRefundAgent` using a Google Gemini completion model.
@@ -82,13 +92,25 @@ impl RigRefundAgent {
         let model = gemini::Gemini::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self {
-            model,
-            orders,
-            cases,
-            audit_logs,
-            policy,
-        }
+        Self::with_model(model, orders, cases, audit_logs, policy)
+    }
+
+    /// Constructs a `RigRefundAgent` using Sidrune AI's OpenAI-compatible Chat Completions endpoint.
+    pub fn from_sidrune(
+        api_key: &SecretString,
+        base_url: &str,
+        model_name: &str,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        let model = openai::OpenAIConfig::new(api_key.expose_secret())
+            .with_base_url(base_url)
+            .client()
+            .chat(model_name)
+            .erase();
+        Self::with_model(model, orders, cases, audit_logs, policy)
     }
 }
 
@@ -461,13 +483,10 @@ pub fn build_refund_agent(
             orders, cases, audit_logs, policy,
         ))),
         LlmProviderKind::OpenAi => {
-            let api_key = config
-                .openai_api_key
-                .as_ref()
-                .ok_or_else(|| AgentError::Configuration("missing OPENAI_API_KEY".to_owned()))?;
+            let api_key = require_api_key(config.openai_api_key.as_ref(), "OPENAI_API_KEY")?;
             Ok(Arc::new(RigRefundAgent::from_openai(
                 api_key,
-                openai::GPT_4O_MINI,
+                &config.openai_model,
                 orders,
                 cases,
                 audit_logs,
@@ -475,13 +494,22 @@ pub fn build_refund_agent(
             )))
         }
         LlmProviderKind::Gemini => {
-            let api_key = config
-                .gemini_api_key
-                .as_ref()
-                .ok_or_else(|| AgentError::Configuration("missing GEMINI_API_KEY".to_owned()))?;
+            let api_key = require_api_key(config.gemini_api_key.as_ref(), "GEMINI_API_KEY")?;
             Ok(Arc::new(RigRefundAgent::from_gemini(
                 api_key,
-                "gemini-2.5-flash",
+                &config.gemini_model,
+                orders,
+                cases,
+                audit_logs,
+                policy,
+            )))
+        }
+        LlmProviderKind::Sidrune => {
+            let api_key = require_api_key(config.sidrune_api_key.as_ref(), "SIDRUNE_API_KEY")?;
+            Ok(Arc::new(RigRefundAgent::from_sidrune(
+                api_key,
+                &config.sidrune_base_url,
+                &config.sidrune_model,
                 orders,
                 cases,
                 audit_logs,
@@ -489,6 +517,13 @@ pub fn build_refund_agent(
             )))
         }
     }
+}
+
+fn require_api_key<'a>(
+    key: Option<&'a SecretString>,
+    env_name: &str,
+) -> Result<&'a SecretString, AgentError> {
+    key.ok_or_else(|| AgentError::Configuration(format!("missing {env_name}")))
 }
 
 fn collect_customer_text(input: &AgentAnalysisInput) -> String {
