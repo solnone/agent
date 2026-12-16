@@ -18,9 +18,9 @@
 
 ## 本地快速檢查與啟動
 
-```powershell
-# 1. 複製環境變數範本
-Copy-Item .env.example .env
+```bash
+# 1. 複製環境變數範本（Windows PowerShell 亦可用 Copy-Item .env.example .env）
+cp .env.example .env
 
 # 2. 啟動 PostgreSQL 16 與 Temporal Server (Web UI: http://localhost:8080)
 docker compose up -d --wait

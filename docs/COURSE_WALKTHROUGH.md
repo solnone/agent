@@ -108,26 +108,33 @@ sequenceDiagram
 
 ---
 
-## 本地啟動與驗證指令（PowerShell）
+## 本地啟動與驗證指令（macOS / Linux / Windows）
 
-```powershell
-# 1. 啟動 PostgreSQL 16 與 Temporal Server
+```bash
+# 1. 複製環境變數範本（若尚未建立 .env；Windows PowerShell 亦可用 Copy-Item .env.example .env）
+cp .env.example .env
+
+# 2. 啟動 PostgreSQL 16 與 Temporal Server
 docker compose up -d --wait
 
-# 2. 靜態檢查與單元 / 混沌 / 合約測試
+# 3. 靜態檢查與單元 / 混沌 / 合約測試
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 3. 執行即時 Docker 容器 E2E 測試 (Temporal 5 情境 + PostgreSQL 整合)
+# 4. 執行即時 Docker 容器 E2E 測試 (Temporal 5 情境 + PostgreSQL 整合)
 cargo test -p workflows -- --ignored --nocapture
 cargo test -p infrastructure --test postgres_integration -- --ignored --nocapture
 
-# 4. 啟動服務進行現場展示 (需兩個終端)
-$env:TEMPORAL_ENABLED="true"; cargo run -p api
+# 5. 啟動服務進行現場展示 (需兩個終端)
+# macOS / Linux (bash/zsh):
+TEMPORAL_ENABLED=true cargo run -p api
+# Windows PowerShell:
+# $env:TEMPORAL_ENABLED="true"; cargo run -p api
+# 第二個終端啟動 Worker:
 cargo run -p worker
 
-# 5. 執行端對端 API 演示腳本 (瀏覽 http://localhost:3000/ops 與 http://localhost:8080)
+# 6. 執行端對端 API 演示腳本 (瀏覽 http://localhost:3000/ops 與 http://localhost:8080)
 # 跨平台 (Windows / macOS / Linux):
 python3 scripts/demo_e2e.py --approve-pending-task
 # macOS / Linux:
