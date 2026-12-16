@@ -8,6 +8,7 @@ use sea_orm_migration::{
 
 mod m20261215_000001_create_core_tables;
 mod m20261215_000002_relax_refund_case_workflow_id_unique;
+mod m20261216_000001_add_table_column_comments;
 
 const MIGRATION_LOCK_KEY: i64 = 918_273_645;
 
@@ -34,6 +35,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20261215_000001_create_core_tables::Migration),
             Box::new(m20261215_000002_relax_refund_case_workflow_id_unique::Migration),
+            Box::new(m20261216_000001_add_table_column_comments::Migration),
         ]
     }
 }
@@ -44,6 +46,6 @@ mod tests {
 
     #[test]
     fn migrator_registers_core_migration() {
-        assert_eq!(Migrator::migrations().len(), 2);
+        assert_eq!(Migrator::migrations().len(), 3);
     }
 }

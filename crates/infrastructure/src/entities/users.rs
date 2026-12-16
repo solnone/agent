@@ -3,16 +3,28 @@
 use sea_orm::entity::prelude::*;
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-#[sea_orm(table_name = "users")]
+#[sea_orm(
+    table_name = "users",
+    comment = "Internal operators, approvers, and administrators"
+)]
 pub struct Model {
-    #[sea_orm(primary_key, auto_increment = false)]
+    #[sea_orm(
+        primary_key,
+        auto_increment = false,
+        comment = "Primary UUID identifier"
+    )]
     pub id: Uuid,
-    #[sea_orm(unique)]
+    #[sea_orm(unique, comment = "Unique login email address")]
     pub email: String,
+    #[sea_orm(comment = "Argon2id password hash")]
     pub password_hash: String,
+    #[sea_orm(comment = "Authorization role (e.g. operator, approver, admin)")]
     pub role: String,
+    #[sea_orm(comment = "Whether the account is enabled for login")]
     pub is_active: bool,
+    #[sea_orm(comment = "Record creation timestamp (UTC)")]
     pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(comment = "Last update timestamp (UTC)")]
     pub updated_at: DateTimeWithTimeZone,
 }
 
