@@ -1,17 +1,12 @@
 //! Activity-level unit tests verifying two-phase refund execution and timeout reconciliation.
 
-use std::sync::Arc;
+mod common;
 
-use agent::MockRefundAgent;
 use domain::{
     ApprovalStatus, ApprovalTaskRepository, OrderRepository, OrderStatus, RefundCaseRepository,
-    RefundCaseStatus, RefundPolicyConfig, RefundTransactionRepository, RefundTxStatus,
+    RefundCaseStatus, RefundTransactionRepository, RefundTxStatus,
 };
-use infrastructure::{
-    FaultMode, InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, InMemoryUserRepository,
-    MockLineNotifier, MockPaymentGateway, seed_demo_data,
-};
+use infrastructure::FaultMode;
 use temporalio_sdk::testing::ActivityEnvironment;
 use workflows::{
     RefundActivities,
@@ -21,61 +16,9 @@ use workflows::{
     },
 };
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-struct ActivityTestHarness {
-    activities: RefundActivities,
-    orders: Arc<InMemoryOrderRepository>,
-    cases: Arc<InMemoryRefundCaseRepository>,
-    approvals: Arc<InMemoryApprovalTaskRepository>,
-    refund_txs: Arc<InMemoryRefundTransactionRepository>,
-    gateway: Arc<MockPaymentGateway>,
-}
-
-async fn setup_harness() -> TestResult<ActivityTestHarness> {
-    let users = Arc::new(InMemoryUserRepository::new());
-    let orders = Arc::new(InMemoryOrderRepository::new());
-    seed_demo_data(users.as_ref(), orders.as_ref()).await?;
-
-    let cases = Arc::new(InMemoryRefundCaseRepository::new());
-    let approvals = Arc::new(InMemoryApprovalTaskRepository::new());
-    let refund_txs = Arc::new(InMemoryRefundTransactionRepository::new());
-    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
-    let gateway = Arc::new(MockPaymentGateway::new());
-    let line_notifier = Arc::new(MockLineNotifier::new());
-    let policy = RefundPolicyConfig::default();
-    let agent = Arc::new(MockRefundAgent::new(
-        orders.clone(),
-        cases.clone(),
-        audit_logs.clone(),
-        policy.clone(),
-    ));
-
-    let activities = RefundActivities {
-        agent,
-        orders: orders.clone(),
-        cases: cases.clone(),
-        approvals: approvals.clone(),
-        refund_txs: refund_txs.clone(),
-        audit_logs,
-        payment_gateway: gateway.clone(),
-        line_notifier,
-        policy,
-    };
-
-    Ok(ActivityTestHarness {
-        activities,
-        orders,
-        cases,
-        approvals,
-        refund_txs,
-        gateway,
-    })
-}
-
 #[tokio::test]
 async fn execute_after_commit_timeout_reconciles_without_double_refund() {
-    let harness = setup_harness().await.unwrap();
+    let harness = common::setup_harness().await.unwrap();
     harness.gateway.enqueue_fault(FaultMode::TimeoutAfterCommit);
 
     let env = ActivityEnvironment::builder()
@@ -156,7 +99,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
 
 #[tokio::test]
 async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
-    let harness = setup_harness().await.unwrap();
+    let harness = common::setup_harness().await.unwrap();
     harness
         .gateway
         .enqueue_fault(FaultMode::TimeoutBeforeCommit);
@@ -231,7 +174,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
 
 #[tokio::test]
 async fn evaluate_case_retry_is_idempotent_and_avoids_duplicate_approval_tasks() {
-    let harness = setup_harness().await.unwrap();
+    let harness = common::setup_harness().await.unwrap();
     let env = ActivityEnvironment::builder()
         .register_activities(harness.activities.clone())
         .build();
@@ -271,7 +214,7 @@ async fn evaluate_case_retry_is_idempotent_and_avoids_duplicate_approval_tasks()
 
 #[tokio::test]
 async fn escalate_approval_task_marks_both_task_and_case_escalated() {
-    let harness = setup_harness().await.unwrap();
+    let harness = common::setup_harness().await.unwrap();
     let env = ActivityEnvironment::builder()
         .register_activities(harness.activities.clone())
         .build();

@@ -198,10 +198,23 @@ pub async fn get_workflow_status(
 )]
 pub async fn get_case(
     State(state): State<AppState>,
-    AuthenticatedUser(_user): AuthenticatedUser,
+    AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
     Path(case_id): Path<Uuid>,
 ) -> Result<Json<RefundCaseDto>, ApiError> {
+    require_role(
+        &user,
+        &[
+            UserRole::CustomerSupport,
+            UserRole::RefundReviewer,
+            UserRole::FinanceApprover,
+            UserRole::Auditor,
+            UserRole::Admin,
+            UserRole::ServiceAccount,
+        ],
+        &trace_id,
+    )?;
+
     let case = state
         .cases
         .find_by_id(case_id)

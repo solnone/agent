@@ -34,8 +34,8 @@ const OPS_HTML_TEMPLATE: &str = r#"<!doctype html>
       <h1>LINE AI Refund Agent — Ops &amp; HITL 審核控制台</h1>
       <p class="muted">Role 4 Human Reviewer &amp; Auditor Portal · <a href="/swagger-ui" style="color:var(--accent)">OpenAPI / Swagger UI</a></p>
       <div class="row">
-        <input id="email" value="reviewer@example.com" placeholder="Email" />
-        <input id="password" type="password" value="Reviewer123!" placeholder="Password" />
+        <input id="email" value="__DEFAULT_EMAIL__" placeholder="Email" />
+        <input id="password" type="password" value="__DEFAULT_PASSWORD__" placeholder="Password" />
         <button onclick="login()">登入取得 JWT</button>
         <span id="authStatus" class="muted">尚未登入</span>
       </div>
@@ -97,12 +97,13 @@ const OPS_HTML_TEMPLATE: &str = r#"<!doctype html>
       }
       tbody.innerHTML = data.map(t => {
         const id = escapeHtml(t.id);
+        const statusColor = t.status === "ESCALATED" ? "var(--danger)" : "var(--accent)";
         return `
         <tr>
           <td><code>${id}</code></td>
           <td><code>${escapeHtml(t.case_id)}</code></td>
           <td>${escapeHtml(t.required_role)}</td>
-          <td>${escapeHtml(t.status)}</td>
+          <td style="font-weight:700;color:${statusColor}">${escapeHtml(t.status)}</td>
           <td>${escapeHtml(t.sla_due_at)}</td>
           <td class="row">
             <button class="approve" onclick="decide('${id}','APPROVE')">核准</button>
@@ -158,10 +159,14 @@ const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
 
 /// Serves the self-contained HTML Operations & HITL Approval Dashboard.
 pub async fn ops_dashboard(State(state): State<AppState>) -> Html<String> {
-    let sim_section = if state.enable_line_simulator {
-        SIMULATOR_CARD_HTML
+    let (sim_section, default_email, default_password) = if state.enable_line_simulator {
+        (SIMULATOR_CARD_HTML, "reviewer@example.com", "Reviewer123!")
     } else {
-        ""
+        ("", "", "")
     };
-    Html(OPS_HTML_TEMPLATE.replace("__SIMULATOR_SECTION__", sim_section))
+    let html = OPS_HTML_TEMPLATE
+        .replace("__SIMULATOR_SECTION__", sim_section)
+        .replace("__DEFAULT_EMAIL__", default_email)
+        .replace("__DEFAULT_PASSWORD__", default_password);
+    Html(html)
 }

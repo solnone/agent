@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -98,10 +99,7 @@ def main() -> int:
     print_section("[00-05] Health & Readiness Probes")
     health = invoke_api_json(base_url, "GET", "/healthz")
     ready = invoke_api_json(base_url, "GET", "/readyz")
-    print(
-        f"Health: {health['status']} ({health['service']}) | "
-        f"Ready: {ready['status']} (DB: {ready['database']})"
-    )
+    print(f"Health: {health['status']} ({health['service']}) | Ready: {ready['status']}")
 
     print_section("[05-15] Role 1 Ingress: LINE Simulator + Event Deduplication")
     sim_event_id = f"demo-evt-{uuid.uuid4().hex[:8]}"
@@ -134,32 +132,47 @@ def main() -> int:
 
     for order_no in ("ORD-2026-001", "ORD-2026-002", "ORD-2026-003"):
         order = invoke_api_json(base_url, "GET", f"/api/v1/orders/{order_no}", headers=reviewer_headers)
+        req_minor = (
+            order["remaining_refundable_minor"]
+            if order["remaining_refundable_minor"] > 0
+            else order["amount_minor"]
+        )
         elig = invoke_api_json(
             base_url,
             "POST",
             f"/api/v1/orders/{order_no}/eligibility",
             headers=reviewer_headers,
-            body={},
+            body={"requested_minor": req_minor, "currency": order["currency"]},
         )
+        role_label = elig.get("required_role") or "-"
         print(
             f"Order {order['order_no']} | Status={order['status']} | "
             f"Amount={order['amount_minor']} {order['currency']} | "
-            f"Decision={elig['outcome']} | Risk={elig['risk_level']}"
+            f"Decision={elig['decision']} | Risk={elig['risk_level']} | Role={role_label}"
         )
 
     print_section("[15-27 & 37-45] Role 2 & Role 4: Workflow Status & Approval Queue")
-    try:
-        wf_status = invoke_api_json(
-            base_url,
-            "GET",
-            f"/api/v1/workflows/{follow_up['workflow_id']}/status",
-            headers=reviewer_headers,
-        )
+    wf_status: dict[str, Any] | None = None
+    for _ in range(15):
+        try:
+            wf_status = invoke_api_json(
+                base_url,
+                "GET",
+                f"/api/v1/workflows/{follow_up['workflow_id']}/status",
+                headers=reviewer_headers,
+            )
+            if wf_status and wf_status.get("phase") != "ANALYZING":
+                break
+            time.sleep(0.2)
+        except Exception:
+            break
+
+    if wf_status is not None:
         print(
             f"Temporal Workflow Status -> Phase: {wf_status.get('phase')} | "
             f"Order: {wf_status.get('order_no')} | TaskId: {wf_status.get('approval_task_id')}"
         )
-    except Exception:
+    else:
         print(
             _color(
                 "Temporal status unavailable (TEMPORAL_ENABLED=false or workflow not yet started).",
@@ -174,18 +187,34 @@ def main() -> int:
 
     if args.approve_pending_task and approvals:
         first_task = approvals[0]
+        approver_tok = (
+            get_bearer_token(base_url, "finance@example.com", "Finance123!")
+            if first_task.get("required_role") == "FINANCE_APPROVER"
+            else reviewer_tok
+        )
         idem_headers = {
-            "Authorization": f"Bearer {reviewer_tok}",
+            "Authorization": f"Bearer {approver_tok}",
             "Idempotency-Key": f"demo-approve-{first_task['id']}",
         }
+        decision_body = {"decision": "APPROVE", "note": "Approved via demo_e2e.py"}
         decided = invoke_api_json(
             base_url,
             "POST",
             f"/api/v1/approvals/{first_task['id']}/decision",
             headers=idem_headers,
-            body={"decision": "APPROVE", "note": "Approved via demo_e2e.py"},
+            body=decision_body,
         )
-        print(f"Approved Task {decided['id']} -> Status: {decided['status']}")
+        replayed = invoke_api_json(
+            base_url,
+            "POST",
+            f"/api/v1/approvals/{first_task['id']}/decision",
+            headers=idem_headers,
+            body=decision_body,
+        )
+        print(
+            f"Approved Task {decided['id']} -> Status: {decided['status']} "
+            f"(Idempotent Replay: {replayed['status']})"
+        )
 
     print_section("[45-55] Audit Hash-Chain Cryptographic Verification")
     verify = invoke_api_json(base_url, "GET", "/api/v1/audit-logs/verify", headers=auditor_headers)

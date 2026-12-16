@@ -528,6 +528,30 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     assert_eq!(verify_body["valid"], true);
     assert!(verify_body["checked_entries"].as_u64().unwrap() >= 2);
 
+    let (ord_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders/ORD-2026-001",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ord_st, StatusCode::OK);
+
+    let (aud_elig_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-001/eligibility",
+        Some(&auditor_tok),
+        &[],
+        Some(json!({ "requested_minor": 3500, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(aud_elig_st, StatusCode::FORBIDDEN);
+
     let ops_resp = router
         .clone()
         .oneshot(Request::builder().uri("/ops").body(Body::empty()).unwrap())
@@ -536,6 +560,22 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     assert_eq!(ops_resp.status(), StatusCode::OK);
 
     let (_prod_ctx, prod_router) = setup_app(false).unwrap();
+    let prod_ops_resp = prod_router
+        .clone()
+        .oneshot(Request::builder().uri("/ops").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(prod_ops_resp.status(), StatusCode::OK);
+    let prod_ops_html = String::from_utf8(
+        axum::body::to_bytes(prod_ops_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!prod_ops_html.contains("Reviewer123!"));
+    assert!(!prod_ops_html.contains("Local LINE Simulator"));
+
     let (prod_sim_status, _, headers) = send_json(
         &prod_router,
         Method::POST,

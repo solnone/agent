@@ -11,7 +11,7 @@ use infrastructure::{
     PgRefundTransactionRepository, PgUserRepository, connect_database, init_tracing,
     seed_demo_data,
 };
-use migration::{Migrator, MigratorTrait};
+use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tracing::{error, info};
@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to connect worker to PostgreSQL")?;
 
-    Migrator::up(&db, None)
+    run_locked_migrations(&db)
         .await
         .context("failed to run SeaORM database migrations")?;
 

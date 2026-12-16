@@ -7,14 +7,14 @@ use axum::{
     extract::{Path, State},
 };
 use chrono::{DateTime, Duration, Utc};
-use domain::{Currency, EligibilityOutcome, Money, evaluate_refund_eligibility};
+use domain::{Currency, EligibilityOutcome, Money, UserRole, evaluate_refund_eligibility};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    middleware::{AuthenticatedUser, TraceId},
+    middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
 
@@ -63,10 +63,23 @@ pub struct EligibilityResponseDto {
 )]
 pub async fn get_order(
     State(state): State<AppState>,
-    AuthenticatedUser(_user): AuthenticatedUser,
+    AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
     Path(order_no): Path<String>,
 ) -> Result<Json<OrderDto>, ApiError> {
+    require_role(
+        &user,
+        &[
+            UserRole::CustomerSupport,
+            UserRole::RefundReviewer,
+            UserRole::FinanceApprover,
+            UserRole::Auditor,
+            UserRole::Admin,
+            UserRole::ServiceAccount,
+        ],
+        &trace_id,
+    )?;
+
     let order = state
         .orders
         .find_by_order_no(&order_no)
@@ -110,11 +123,23 @@ pub async fn get_order(
 )]
 pub async fn check_eligibility(
     State(state): State<AppState>,
-    AuthenticatedUser(_user): AuthenticatedUser,
+    AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
     Path(order_no): Path<String>,
     Json(req): Json<EligibilityRequest>,
 ) -> Result<Json<EligibilityResponseDto>, ApiError> {
+    require_role(
+        &user,
+        &[
+            UserRole::CustomerSupport,
+            UserRole::RefundReviewer,
+            UserRole::FinanceApprover,
+            UserRole::Admin,
+            UserRole::ServiceAccount,
+        ],
+        &trace_id,
+    )?;
+
     let order = state
         .orders
         .find_by_order_no(&order_no)

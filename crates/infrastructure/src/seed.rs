@@ -36,7 +36,10 @@ pub async fn seed_demo_data(
     for (email, password, role) in demo_users {
         if users.find_by_email(email).await?.is_none() {
             let hash = PasswordService::hash_password(&SecretString::from(password.to_owned()))?;
-            users.create(email, &hash, role).await?;
+            match users.create(email, &hash, role).await {
+                Ok(_) | Err(DomainError::Conflict(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -67,7 +70,7 @@ pub async fn seed_demo_data(
 
     for (order_no, customer_line_id, minor, status, shipped_at) in demo_orders {
         if orders.find_by_order_no(order_no).await?.is_none() {
-            orders
+            match orders
                 .create(
                     order_no,
                     customer_line_id,
@@ -75,7 +78,11 @@ pub async fn seed_demo_data(
                     status,
                     shipped_at,
                 )
-                .await?;
+                .await
+            {
+                Ok(_) | Err(DomainError::Conflict(_)) => {}
+                Err(err) => return Err(err),
+            }
         }
     }
 

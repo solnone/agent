@@ -1,143 +1,21 @@
 //! Live `Temporal` worker + client E2E tests (run against `docker compose up -d temporal`).
 
-use std::{future::Future, sync::Arc, time::Duration};
+mod common;
 
-use agent::MockRefundAgent;
 use domain::{
     ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, OrderRepository, OrderStatus,
-    RefundCaseStatus, RefundPolicyConfig,
+    RefundCaseStatus,
 };
-use infrastructure::{
-    FaultMode, InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, InMemoryUserRepository,
-    MockLineNotifier, MockPaymentGateway, seed_demo_data,
-};
-use temporalio_client::{
-    Client, WorkflowExecuteUpdateOptions, WorkflowGetResultOptions, WorkflowIdReusePolicy,
-    WorkflowQueryOptions, WorkflowStartOptions,
-};
-use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
-use tokio::task::LocalSet;
+use infrastructure::FaultMode;
+use temporalio_client::{WorkflowExecuteUpdateOptions, WorkflowGetResultOptions};
 use uuid::Uuid;
-use workflows::{
-    CustomerMessageSignal, HumanDecisionUpdate, RefundActivities, RefundWorkflow,
-    RefundWorkflowInput, RefundWorkflowTimings, WorkflowStatusSnapshot, connect_temporal_client,
-};
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-struct LiveTemporalContext {
-    client: Client,
-    task_queue: String,
-    orders: Arc<InMemoryOrderRepository>,
-    approvals: Arc<InMemoryApprovalTaskRepository>,
-    gateway: Arc<MockPaymentGateway>,
-    line_notifier: Arc<MockLineNotifier>,
-}
-
-async fn run_with_live_worker<F, Fut>(test_fn: F) -> TestResult
-where
-    F: FnOnce(LiveTemporalContext) -> Fut,
-    Fut: Future<Output = TestResult>,
-{
-    let target_url =
-        std::env::var("TEMPORAL_TARGET_URL").unwrap_or_else(|_| "http://localhost:7233".to_owned());
-    let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_owned());
-    let task_queue = format!("refund-e2e-{}", Uuid::new_v4());
-
-    let users = Arc::new(InMemoryUserRepository::new());
-    let orders = Arc::new(InMemoryOrderRepository::new());
-    seed_demo_data(users.as_ref(), orders.as_ref()).await?;
-
-    let cases = Arc::new(InMemoryRefundCaseRepository::new());
-    let approvals = Arc::new(InMemoryApprovalTaskRepository::new());
-    let refund_txs = Arc::new(InMemoryRefundTransactionRepository::new());
-    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
-    let gateway = Arc::new(MockPaymentGateway::new());
-    let line_notifier = Arc::new(MockLineNotifier::new());
-    let policy = RefundPolicyConfig::default();
-    let agent = Arc::new(MockRefundAgent::new(
-        orders.clone(),
-        cases.clone(),
-        audit_logs.clone(),
-        policy.clone(),
-    ));
-
-    let activities = RefundActivities {
-        agent,
-        orders: orders.clone(),
-        cases,
-        approvals: approvals.clone(),
-        refund_txs,
-        audit_logs,
-        payment_gateway: gateway.clone(),
-        line_notifier: line_notifier.clone(),
-        policy,
-    };
-
-    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
-    let client = connect_temporal_client(&target_url, &namespace).await?;
-
-    let worker_options = WorkerOptions::new(&task_queue)
-        .register_workflow::<RefundWorkflow>()?
-        .register_activities(activities)
-        .build();
-    let mut worker = Worker::new(&runtime, client.clone(), worker_options)?;
-    let shutdown = worker.shutdown_handle();
-
-    let ctx = LiveTemporalContext {
-        client,
-        task_queue,
-        orders,
-        approvals,
-        gateway,
-        line_notifier,
-    };
-
-    let local = LocalSet::new();
-    local
-        .run_until(async move {
-            let worker_task = tokio::task::spawn_local(async move { worker.run().await });
-            let test_res = test_fn(ctx).await;
-            shutdown();
-            let _ = worker_task.await;
-            test_res
-        })
-        .await
-}
-
-async fn poll_until_phase(
-    client: &Client,
-    workflow_id: &str,
-    target: &[RefundCaseStatus],
-) -> TestResult<WorkflowStatusSnapshot> {
-    let handle = client.get_workflow_handle::<RefundWorkflow>(workflow_id);
-    for _ in 0..80 {
-        if let Ok(snapshot) = handle
-            .query(
-                RefundWorkflow::get_status,
-                (),
-                WorkflowQueryOptions::default(),
-            )
-            .await
-            && target.contains(&snapshot.phase)
-        {
-            return Ok(snapshot);
-        }
-        tokio::time::sleep(Duration::from_millis(150)).await;
-    }
-    Err(format!("timed out waiting for workflow {workflow_id} to reach {target:?}").into())
-}
+use workflows::{HumanDecisionUpdate, RefundWorkflow, RefundWorkflowInput, RefundWorkflowTimings};
 
 #[tokio::test]
 #[ignore = "requires running Temporal server (docker compose up -d temporal)"]
 async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
-    run_with_live_worker(|ctx| async move {
+    common::run_with_live_worker("refund-e2e", |ctx| async move {
         let workflow_id = format!("refund-e2e-hitl-{}", Uuid::new_v4());
-        let start_opts = WorkflowStartOptions::new(&ctx.task_queue, &workflow_id)
-            .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-            .build();
-
         let wf_input = RefundWorkflowInput {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-e2e-hitl".to_owned(),
@@ -145,21 +23,18 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
         };
 
         // 1. Ambiguous initial LINE message triggers LLM clarification.
-        ctx.client
-            .signal_with_start_workflow(
-                RefundWorkflow::run,
-                wf_input.clone(),
-                RefundWorkflow::customer_message,
-                CustomerMessageSignal {
-                    event_id: "evt-1".to_owned(),
-                    text: "不好意思，這筆訂單還能退款嗎？".to_owned(),
-                    reply_token: Some("reply-1".to_owned()),
-                },
-                start_opts.clone(),
-            )
-            .await?;
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-1",
+            "不好意思，這筆訂單還能退款嗎？",
+            Some("reply-1"),
+        )
+        .await?;
 
-        let waiting = poll_until_phase(
+        let waiting = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::WaitingCustomerInfo],
@@ -171,21 +46,18 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
         let handle = ctx
             .client
             .get_workflow_handle::<RefundWorkflow>(&workflow_id);
-        ctx.client
-            .signal_with_start_workflow(
-                RefundWorkflow::run,
-                wf_input,
-                RefundWorkflow::customer_message,
-                CustomerMessageSignal {
-                    event_id: "evt-2".to_owned(),
-                    text: "訂單編號 ORD-2026-001，已經出貨但想要退款".to_owned(),
-                    reply_token: Some("reply-2".to_owned()),
-                },
-                start_opts,
-            )
-            .await?;
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-2",
+            "訂單編號 ORD-2026-001，已經出貨但想要退款",
+            Some("reply-2"),
+        )
+        .await?;
 
-        let pending = poll_until_phase(
+        let pending = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::PendingHumanApproval],
@@ -219,12 +91,13 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
         assert!(output.provider_tx_id.is_some());
 
         let order = ctx
+            .harness
             .orders
             .find_by_order_no("ORD-2026-001")
             .await?
             .ok_or("ORD-2026-001 missing")?;
         assert_eq!(order.status, OrderStatus::Refunded);
-        assert!(ctx.line_notifier.messages().len() >= 3);
+        assert!(ctx.harness.line_notifier.messages().len() >= 3);
 
         Ok(())
     })
@@ -235,35 +108,29 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
 #[tokio::test]
 #[ignore = "requires running Temporal server (docker compose up -d temporal)"]
 async fn live_temporal_sla_escalation_and_update_validator() {
-    run_with_live_worker(|ctx| async move {
+    common::run_with_live_worker("refund-e2e", |ctx| async move {
         let workflow_id = format!("refund-e2e-sla-{}", Uuid::new_v4());
-        let start_opts = WorkflowStartOptions::new(&ctx.task_queue, &workflow_id)
-            .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-            .build();
-
         let mut timings = RefundWorkflowTimings::fast_for_test();
         timings.approval_sla_secs = 1;
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-e2e-sla".to_owned(),
+            timings,
+        };
 
-        ctx.client
-            .signal_with_start_workflow(
-                RefundWorkflow::run,
-                RefundWorkflowInput {
-                    customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
-                    trace_id: "trace-e2e-sla".to_owned(),
-                    timings,
-                },
-                RefundWorkflow::customer_message,
-                CustomerMessageSignal {
-                    event_id: "evt-sla-1".to_owned(),
-                    text: "我要退款訂單 ORD-2026-001，因為已經出貨想取消".to_owned(),
-                    reply_token: None,
-                },
-                start_opts,
-            )
-            .await?;
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-sla-1",
+            "我要退款訂單 ORD-2026-001，因為已經出貨想取消",
+            None,
+        )
+        .await?;
 
         // Durable SLA timer fires -> EscalatedApproval.
-        let escalated = poll_until_phase(
+        let escalated = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::EscalatedApproval],
@@ -274,6 +141,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
             .approval_task_id
             .ok_or("missing approval_task_id")?;
         let task = ctx
+            .harness
             .approvals
             .find_by_id(task_id)
             .await?
@@ -325,31 +193,28 @@ async fn live_temporal_sla_escalation_and_update_validator() {
 #[tokio::test]
 #[ignore = "requires running Temporal server (docker compose up -d temporal)"]
 async fn live_temporal_timeout_after_commit_reconciles_with_zero_double_refund() {
-    run_with_live_worker(|ctx| async move {
-        ctx.gateway.enqueue_fault(FaultMode::TimeoutAfterCommit);
+    common::run_with_live_worker("refund-e2e", |ctx| async move {
+        ctx.harness
+            .gateway
+            .enqueue_fault(FaultMode::TimeoutAfterCommit);
 
         let workflow_id = format!("refund-e2e-recon-{}", Uuid::new_v4());
-        let start_opts = WorkflowStartOptions::new(&ctx.task_queue, &workflow_id)
-            .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-            .build();
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-e2e-recon".to_owned(),
+            timings: RefundWorkflowTimings::fast_for_test(),
+        };
 
-        ctx.client
-            .signal_with_start_workflow(
-                RefundWorkflow::run,
-                RefundWorkflowInput {
-                    customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
-                    trace_id: "trace-e2e-recon".to_owned(),
-                    timings: RefundWorkflowTimings::fast_for_test(),
-                },
-                RefundWorkflow::customer_message,
-                CustomerMessageSignal {
-                    event_id: "evt-recon-1".to_owned(),
-                    text: "我要退款訂單 ORD-2026-002，買錯規格了".to_owned(),
-                    reply_token: None,
-                },
-                start_opts,
-            )
-            .await?;
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-recon-1",
+            "我要退款訂單 ORD-2026-002，買錯規格了",
+            None,
+        )
+        .await?;
 
         let handle = ctx
             .client
@@ -360,45 +225,18 @@ async fn live_temporal_timeout_after_commit_reconciles_with_zero_double_refund()
 
         assert_eq!(output.final_status, RefundCaseStatus::Refunded);
         assert!(output.provider_tx_id.is_some());
-        assert_eq!(ctx.gateway.committed_refund_count(), 1);
-        assert_eq!(ctx.gateway.total_execute_calls(), 1);
+        assert_eq!(ctx.harness.gateway.committed_refund_count(), 1);
+        assert_eq!(ctx.harness.gateway.total_execute_calls(), 1);
         Ok(())
     })
     .await
     .unwrap();
 }
 
-async fn send_customer_signal(
-    client: &Client,
-    task_queue: &str,
-    workflow_id: &str,
-    wf_input: &RefundWorkflowInput,
-    event_id: &str,
-    text: &str,
-) -> TestResult {
-    let start_opts = WorkflowStartOptions::new(task_queue, workflow_id)
-        .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
-        .build();
-    client
-        .signal_with_start_workflow(
-            RefundWorkflow::run,
-            wf_input.clone(),
-            RefundWorkflow::customer_message,
-            CustomerMessageSignal {
-                event_id: event_id.to_owned(),
-                text: text.to_owned(),
-                reply_token: None,
-            },
-            start_opts,
-        )
-        .await?;
-    Ok(())
-}
-
 #[tokio::test]
 #[ignore = "requires running Temporal server (docker compose up -d temporal)"]
 async fn live_temporal_request_info_loop_and_signal_dedup() {
-    run_with_live_worker(|ctx| async move {
+    common::run_with_live_worker("refund-e2e", |ctx| async move {
         let workflow_id = format!("refund-e2e-reqinfo-{}", Uuid::new_v4());
         let wf_input = RefundWorkflowInput {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
@@ -408,18 +246,19 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
 
         // Send exact same event_id twice; workflow deduplicates and processes 1 turn.
         for _ in 0..2 {
-            send_customer_signal(
+            common::send_customer_signal(
                 &ctx.client,
                 &ctx.task_queue,
                 &workflow_id,
                 &wf_input,
                 "evt-req-dup-1",
                 "我要退款訂單 ORD-2026-001，已經出貨想退",
+                None,
             )
             .await?;
         }
 
-        let first_pending = poll_until_phase(
+        let first_pending = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::PendingHumanApproval],
@@ -446,7 +285,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
             )
             .await?;
 
-        let waiting = poll_until_phase(
+        let waiting = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::WaitingCustomerInfo],
@@ -455,17 +294,18 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
         assert_eq!(waiting.approval_task_id, None);
         assert!(!waiting.sla_escalated);
 
-        send_customer_signal(
+        common::send_customer_signal(
             &ctx.client,
             &ctx.task_queue,
             &workflow_id,
             &wf_input,
             "evt-req-follow-2",
             "已拒收商品，訂單 ORD-2026-001 麻煩取消出貨並退款",
+            None,
         )
         .await?;
 
-        let second_pending = poll_until_phase(
+        let second_pending = common::poll_until_phase(
             &ctx.client,
             &workflow_id,
             &[RefundCaseStatus::PendingHumanApproval],

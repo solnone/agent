@@ -15,7 +15,7 @@ use infrastructure::{
     init_tracing, seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
-use migration::{Migrator, MigratorTrait};
+use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tracing::info;
@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to connect to PostgreSQL")?;
 
-    Migrator::up(&db, None)
+    run_locked_migrations(&db)
         .await
         .context("failed to run SeaORM database migrations")?;
 
