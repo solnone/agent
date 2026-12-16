@@ -639,3 +639,114 @@ async fn record_analysis_audit(
         })
         .await;
 }
+
+#[cfg(test)]
+mod tests {
+    use infrastructure::{InMemoryOrderRepository, InMemoryRefundCaseRepository};
+    use rig_core::completion::message::{ToolFunction, ToolName};
+
+    use super::*;
+
+    #[test]
+    fn parse_decision_or_clarify_handles_direct_fenced_and_malformed_json() {
+        let need_json = r#"{"kind":"NeedClarification","missing_fields":["order_no"],"reply_text":"請提供編號"}"#;
+        assert!(matches!(
+            parse_decision_or_clarify(need_json),
+            RefundIntentDecision::NeedClarification { .. }
+        ));
+
+        let ready_fenced = "```json\n{\"kind\":\"ReadyForEvaluation\",\"order_no\":\"ORD-2026-001\",\"requested_minor\":1200,\"reason\":\"wrong item\",\"customer_summary\":\"summary\"}\n```";
+        assert!(matches!(
+            parse_decision_or_clarify(ready_fenced),
+            RefundIntentDecision::ReadyForEvaluation {
+                ref order_no,
+                requested_minor: Some(1200),
+                ..
+            } if order_no == "ORD-2026-001"
+        ));
+
+        let oos_prose =
+            "Here is the output: {\"kind\":\"OutOfScope\",\"reply_text\":\"僅處理退款\"}";
+        assert!(matches!(
+            parse_decision_or_clarify(oos_prose),
+            RefundIntentDecision::OutOfScope { .. }
+        ));
+
+        let malformed = "Sorry, I cannot output JSON right now.";
+        assert!(matches!(
+            parse_decision_or_clarify(malformed),
+            RefundIntentDecision::NeedClarification { .. }
+        ));
+    }
+
+    #[test]
+    fn extract_order_no_and_reason_handle_casing_and_short_tokens() {
+        assert_eq!(
+            extract_order_no("請幫我退貨 ord-2026-001"),
+            Some("ORD-2026-001".to_owned())
+        );
+        assert_eq!(
+            extract_order_no("訂單ORD-2026-002瑕疵"),
+            Some("ORD-2026-002".to_owned())
+        );
+        assert_eq!(extract_order_no("ORD-12"), None);
+        assert_eq!(extract_order_no("沒有編號"), None);
+
+        assert_eq!(
+            extract_refund_reason("收到商品有瑕疵", "  收到商品有瑕疵  "),
+            Some("收到商品有瑕疵".to_owned())
+        );
+        assert_eq!(
+            extract_refund_reason("訂單 ORD-2026-001 我想退款", "訂單 ORD-2026-001 我想退款"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_read_only_calls_rejects_unpermitted_tool_and_invalid_args() {
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let trace = new_tool_trace_recorder();
+        let lookup_tool = LookupOrderTool::new("U-1", orders.clone(), trace.clone());
+        let policy_tool =
+            CheckRefundPolicyTool::new("U-1", orders, cases, RefundPolicyConfig::default(), trace);
+
+        let unpermitted = ToolCall::from_wire(
+            "call-1",
+            ToolFunction::new(
+                ToolName::new("execute_refund").unwrap(),
+                serde_json::json!({ "amount": 9999 }),
+            ),
+        );
+        let results = execute_read_only_calls(&lookup_tool, &policy_tool, &[unpermitted])
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        match &results[0] {
+            UserContent::ToolResult(res) => match &res.content[0] {
+                ToolResultContent::Json { value } => {
+                    assert!(
+                        value["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("is not permitted")
+                    );
+                }
+                other => panic!("expected Json tool result, got {other:?}"),
+            },
+            other => panic!("expected ToolResult, got {other:?}"),
+        }
+
+        let bad_args = ToolCall::from_wire(
+            "call-2",
+            ToolFunction::new(
+                ToolName::new(CheckRefundPolicyTool::NAME).unwrap(),
+                serde_json::json!({ "requested_minor": 100 }),
+            ),
+        );
+        assert!(matches!(
+            execute_read_only_calls(&lookup_tool, &policy_tool, &[bad_args]).await,
+            Err(AgentError::ToolExecution(_))
+        ));
+    }
+}

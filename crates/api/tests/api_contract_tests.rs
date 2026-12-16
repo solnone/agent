@@ -1,7 +1,10 @@
 //! Router-level contract tests verifying AuthN/RBAC, Maker-Checker, LINE HMAC + dedup,
 //! multi-layer idempotency, timeout reconciliation, `OpenAPI`, and `/ops` dashboard.
 
+use std::sync::Arc;
+
 use api::{InMemoryTestContext, build_router, state::AppState};
+use async_trait::async_trait;
 use axum::{
     Router,
     body::Body,
@@ -9,9 +12,10 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use domain::{
-    ApprovalTask, ApprovalTaskRepository, CreateRefundCase, Currency, Money, OrderRepository,
-    OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RiskLevel, UserRepository,
-    UserRole,
+    ApprovalTask, ApprovalTaskRepository, CreateRefundCase, Currency, DomainError,
+    GatewayRefundRequest, Money, OrderRepository, OrderStatus, PaymentGateway, RefundCase,
+    RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository, RefundTxStatus, RiskLevel,
+    User, UserRepository, UserRole,
 };
 use infrastructure::{FaultMode, PasswordService, compute_line_signature, seed_demo_data};
 use secrecy::SecretString;
@@ -140,6 +144,33 @@ async fn create_test_refund_case(
         })
         .await?;
     Ok(case)
+}
+
+async fn send_signed_line_webhook(
+    router: &Router,
+    raw_body: &[u8],
+) -> TestResult<(StatusCode, Value)> {
+    let sig = compute_line_signature(&SecretString::from(TEST_LINE_SECRET.to_owned()), raw_body)?;
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/line")
+                .header("content-type", "application/json")
+                .header("x-line-signature", sig)
+                .body(Body::from(raw_body.to_vec()))?,
+        )
+        .await?;
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    Ok((status, body))
 }
 
 #[tokio::test]
@@ -731,4 +762,418 @@ async fn workflow_status_endpoint_enforces_auth_rbac_and_returns_404_when_tempor
     .await
     .unwrap();
     assert_eq!(not_found_st, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn auth_login_rejects_unknown_email_and_disabled_user() {
+    struct DisabledUserRepo {
+        user: User,
+    }
+
+    #[async_trait]
+    impl UserRepository for DisabledUserRepo {
+        async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError> {
+            Ok((self.user.email == email).then(|| self.user.clone()))
+        }
+
+        async fn find_by_id(&self, id: uuid::Uuid) -> Result<Option<User>, DomainError> {
+            Ok((self.user.id == id).then(|| self.user.clone()))
+        }
+
+        async fn create(
+            &self,
+            _email: &str,
+            _password_hash: &str,
+            _role: UserRole,
+        ) -> Result<User, DomainError> {
+            Err(DomainError::Conflict("read-only test repo".to_owned()))
+        }
+    }
+
+    let (mut ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    // Nonexistent email -> 401
+    let (unknown_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": "nobody@example.com", "password": "Password123!" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unknown_st, StatusCode::UNAUTHORIZED);
+
+    // Disabled user with valid password -> 403
+    let pw_hash =
+        PasswordService::hash_password(&SecretString::from("Disabled123!".to_owned())).unwrap();
+    let now = Utc::now();
+    ctx.state.users = Arc::new(DisabledUserRepo {
+        user: User {
+            id: uuid::Uuid::new_v4(),
+            email: "disabled@example.com".to_owned(),
+            password_hash: pw_hash,
+            role: UserRole::RefundReviewer,
+            is_active: false,
+            created_at: now,
+            updated_at: now,
+        },
+    });
+    let disabled_router = build_router(ctx.state);
+
+    let (disabled_st, disabled_body, _) = send_json(
+        &disabled_router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": "disabled@example.com", "password": "Disabled123!" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(disabled_st, StatusCode::FORBIDDEN);
+    assert_eq!(disabled_body["error"]["code"], "FORBIDDEN");
+}
+
+#[tokio::test]
+async fn orders_eligibility_endpoint_evaluates_and_validates_inputs() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let (st_auto, body_auto, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-002/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": 1200, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_auto, StatusCode::OK);
+    assert_eq!(body_auto["decision"], "AUTO_APPROVE");
+
+    let (st_zero, body_zero, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-002/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": 0, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_zero, StatusCode::OK);
+    assert_eq!(body_zero["decision"], "INELIGIBLE");
+
+    let (st_neg, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-002/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": -10, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_neg, StatusCode::BAD_REQUEST);
+
+    let (st_cur, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-002/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": 100, "currency": "EUR" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_cur, StatusCode::BAD_REQUEST);
+
+    let (st_rev, body_rev, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-2026-001/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": 3500, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_rev, StatusCode::OK);
+    assert_eq!(body_rev["decision"], "NEEDS_HUMAN_REVIEW");
+    assert_eq!(body_rev["required_role"], "REFUND_REVIEWER");
+
+    let (st_ord_404, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders/ORD-UNKNOWN/eligibility",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "requested_minor": 100, "currency": "TWD" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_ord_404, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn cases_and_audit_filter_endpoints_return_expected_results() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let auditor_tok = login_as(&router, "auditor@example.com", "Auditor123!")
+        .await
+        .unwrap();
+
+    let case = create_test_refund_case(&ctx, "CASE-GET-1", "wf-get-1", None, 1_200)
+        .await
+        .unwrap();
+    let (st_case, body_case, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/cases/{}", case.id),
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_case, StatusCode::OK);
+    assert_eq!(body_case["case_no"], "CASE-GET-1");
+
+    let (st_case_404, _, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/cases/{}", uuid::Uuid::new_v4()),
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_case_404, StatusCode::NOT_FOUND);
+
+    let (st_sim, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-DEMO-CUSTOMER",
+            "text": "想詢問退款",
+            "event_id": "evt-audit-filter-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_sim, StatusCode::OK);
+
+    let (st_audit, body_audit, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs?entity_type=line_event&entity_id=evt-audit-filter-1",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_audit, StatusCode::OK);
+    let entries = body_audit.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["entity_type"], "line_event");
+    assert_eq!(entries[0]["entity_id"], "evt-audit-filter-1");
+}
+
+#[tokio::test]
+async fn refund_execute_hard_decline_blocks_retry_and_reconcile_rejects_already_failed() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+
+    let order = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    let case = create_test_refund_case(&ctx, "CASE-DECL-1", "wf-decl-1", Some(order.id), 1_200)
+        .await
+        .unwrap();
+
+    let exec_body = json!({
+        "case_id": case.id,
+        "order_no": "ORD-2026-002",
+        "amount_minor": 1200,
+        "currency": "TWD",
+        "reason": "hard decline test"
+    });
+
+    ctx.payment_gateway
+        .enqueue_fault(FaultMode::HardDecline("card expired".to_owned()));
+    let (decl_st, decl_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&service_tok),
+        &[("idempotency-key", "decl-key-1")],
+        Some(exec_body.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(decl_st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(decl_body["error"]["code"], "GATEWAY_DECLINED");
+
+    let (retry_st, retry_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&service_tok),
+        &[("idempotency-key", "decl-key-2")],
+        Some(exec_body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_st, StatusCode::CONFLICT);
+    assert_eq!(retry_body["error"]["code"], "CONFLICT");
+
+    let tx = ctx
+        .refund_txs
+        .find_by_idempotency_key(&format!("refund-case-{}", case.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let (recon_st, recon_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{}/reconcile", tx.id),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recon_st, StatusCode::CONFLICT);
+    assert_eq!(recon_body["error"]["code"], "INVALID_STATE_TRANSITION");
+}
+
+#[tokio::test]
+async fn refund_reconcile_confirms_failed_from_unknown_timeout() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+
+    let order = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    let case = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: "CASE-RECON-FAIL-1".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-recon-fail-1".to_owned(),
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            requested_amount: Some(Money::new(1_200, Currency::Twd).unwrap()),
+            reason: Some("reconcile failed test".to_owned()),
+            status: RefundCaseStatus::Reconciling,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    let prov_key = "refund-case-recon-fail";
+    ctx.payment_gateway
+        .enqueue_fault(FaultMode::HardDecline("acquirer rejected".to_owned()));
+    let _ = ctx
+        .payment_gateway
+        .execute_refund(GatewayRefundRequest {
+            provider_idempotency_key: prov_key.to_owned(),
+            order_no: "ORD-2026-002".to_owned(),
+            amount: Money::new(1_200, Currency::Twd).unwrap(),
+            reason: "seed failure".to_owned(),
+        })
+        .await;
+
+    let tx = ctx
+        .refund_txs
+        .create_pending(case.id, prov_key, Money::new(1_200, Currency::Twd).unwrap())
+        .await
+        .unwrap();
+    ctx.refund_txs
+        .update_status(
+            tx.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let (recon_st, recon_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{}/reconcile", tx.id),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recon_st, StatusCode::OK);
+    assert_eq!(recon_body["status"], "FAILED");
+    assert_eq!(recon_body["reconciliation_outcome"], "CONFIRMED_FAILED");
+}
+
+#[tokio::test]
+async fn line_webhook_skips_non_text_events_and_rejects_malformed_json() {
+    let (_ctx, router) = setup_app(true).unwrap();
+
+    let non_text_payload = json!({
+        "events": [
+            {
+                "type": "follow",
+                "webhookEventId": "evt-follow-1",
+                "source": { "userId": "U1" }
+            },
+            {
+                "type": "message",
+                "webhookEventId": "evt-image-1",
+                "source": { "userId": "U1" },
+                "message": { "type": "image" }
+            }
+        ]
+    });
+    let non_text_bytes = serde_json::to_vec(&non_text_payload).unwrap();
+    let (non_text_st, non_text_json) = send_signed_line_webhook(&router, &non_text_bytes)
+        .await
+        .unwrap();
+    assert_eq!(non_text_st, StatusCode::OK);
+    assert_eq!(non_text_json["processed"], 0);
+    assert_eq!(non_text_json["deduplicated"], 0);
+
+    let (bad_json_st, _) = send_signed_line_webhook(&router, b"{not valid json")
+        .await
+        .unwrap();
+    assert_eq!(bad_json_st, StatusCode::BAD_REQUEST);
 }

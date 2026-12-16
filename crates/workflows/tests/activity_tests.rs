@@ -2,19 +2,84 @@
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
 use domain::{
-    ApprovalStatus, ApprovalTaskRepository, OrderRepository, OrderStatus, RefundCaseRepository,
-    RefundCaseStatus, RefundTransactionRepository, RefundTxStatus,
+    ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, DomainError, EligibilityOutcome,
+    GatewayRefundRequest, LineNotifier, OrderRepository, OrderStatus, PaymentGateway,
+    RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository, RefundTxStatus,
 };
 use infrastructure::FaultMode;
 use temporalio_sdk::testing::ActivityEnvironment;
+use uuid::Uuid;
 use workflows::{
     RefundActivities,
     types::{
-        EscalateApprovalInput, EvaluateCaseInput, ExecuteRefundActivityInput,
-        ExecuteRefundActivityOutput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+        ApplyHumanDecisionInput, EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput,
+        ExecuteRefundActivityInput, ExecuteRefundActivityOutput, NotifyCustomerInput,
+        ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
     },
 };
+
+fn eval_input(tag: &str, order_no: &str, requested_minor: i64) -> EvaluateCaseInput {
+    EvaluateCaseInput {
+        workflow_id: format!("wf-{tag}"),
+        run_id: format!("run-{tag}"),
+        trace_id: format!("trace-{tag}"),
+        customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+        existing_case_id: None,
+        order_no: order_no.to_owned(),
+        requested_minor: Some(requested_minor),
+        reason: format!("{tag} reason"),
+        customer_summary: format!("{tag} summary"),
+        approval_sla_secs: 60,
+    }
+}
+
+fn exec_input(tag: &str, eval: &EvaluateCaseOutput) -> ExecuteRefundActivityInput {
+    ExecuteRefundActivityInput {
+        workflow_id: format!("wf-{tag}"),
+        trace_id: format!("trace-{tag}"),
+        case_id: eval.case_id,
+        order_no: eval.order_no.clone(),
+        amount: eval.requested_amount,
+        reason: format!("{tag} reason"),
+        provider_idempotency_key: format!("wf-refund-{}", eval.case_id),
+    }
+}
+
+fn reconcile_input(
+    tag: &str,
+    eval: &EvaluateCaseOutput,
+    tx_id: Uuid,
+) -> ReconcileRefundActivityInput {
+    ReconcileRefundActivityInput {
+        workflow_id: format!("wf-{tag}"),
+        trace_id: format!("trace-{tag}"),
+        case_id: eval.case_id,
+        order_no: eval.order_no.clone(),
+        tx_id,
+    }
+}
+
+fn decision_input(
+    tag: &str,
+    case_id: Uuid,
+    task_id: Uuid,
+    decision: ApprovalDecisionKind,
+    note: Option<&str>,
+) -> ApplyHumanDecisionInput {
+    ApplyHumanDecisionInput {
+        workflow_id: format!("wf-{tag}"),
+        trace_id: format!("trace-{tag}"),
+        case_id,
+        approval_task_id: task_id,
+        actor_id: Uuid::new_v4(),
+        decision,
+        note: note.map(str::to_owned),
+    }
+}
 
 #[tokio::test]
 async fn execute_after_commit_timeout_reconciles_without_double_refund() {
@@ -265,4 +330,498 @@ async fn escalate_approval_task_marks_both_task_and_case_escalated() {
         .unwrap()
         .unwrap();
     assert_eq!(case.status, RefundCaseStatus::EscalatedApproval);
+}
+
+#[tokio::test]
+async fn evaluate_case_handles_ineligible_and_idor() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let inelig = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("inelig", "ORD-2026-002", 9_999),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        inelig.eligibility,
+        EligibilityOutcome::Ineligible { .. }
+    ));
+    assert!(inelig.approval_task_id.is_none());
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(inelig.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::AutoRejected
+    );
+
+    let mut idor_input = eval_input("idor", "ORD-2026-002", 1_200);
+    idor_input.customer_line_id = "U-ATTACKER".to_owned();
+    let idor_res = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            idor_input,
+        )
+        .await;
+    assert!(idor_res.is_err());
+}
+
+#[tokio::test]
+async fn evaluate_case_handles_request_info_reevaluation() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval1 = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("reqinfo", "ORD-2026-001", 3_500),
+        )
+        .await
+        .unwrap();
+    let task1 = eval1.approval_task_id.unwrap();
+
+    env.run(
+        RefundActivities::apply_human_decision,
+        decision_input(
+            "reqinfo",
+            eval1.case_id,
+            task1,
+            ApprovalDecisionKind::RequestInfo,
+            Some("請補充照片"),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval1.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::WaitingCustomerInfo
+    );
+
+    let mut reeval_input = eval_input("reqinfo", "ORD-2026-001", 3_500);
+    reeval_input.trace_id = "trace-reqinfo-2".to_owned();
+    reeval_input.existing_case_id = Some(eval1.case_id);
+    reeval_input.reason = "已補齊照片".to_owned();
+    let eval2 = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            reeval_input,
+        )
+        .await
+        .unwrap();
+    assert_eq!(eval2.case_id, eval1.case_id);
+    assert!(eval2.approval_task_id.is_some());
+    assert_ne!(eval2.approval_task_id, Some(task1));
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval1.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::PendingHumanApproval
+    );
+}
+
+#[tokio::test]
+async fn apply_human_decision_handles_approve_and_idempotent_replay() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_approve = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("app", "ORD-2026-001", 3_500),
+        )
+        .await
+        .unwrap();
+    let task_id = eval_approve.approval_task_id.unwrap();
+
+    let approve_input = decision_input(
+        "app",
+        eval_approve.case_id,
+        task_id,
+        ApprovalDecisionKind::Approve,
+        Some("ok"),
+    );
+    env.run(
+        RefundActivities::apply_human_decision,
+        approve_input.clone(),
+    )
+    .await
+    .unwrap();
+    env.run(RefundActivities::apply_human_decision, approve_input)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        harness
+            .approvals
+            .find_by_id(task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Approved
+    );
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_approve.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::RefundExecuting
+    );
+}
+
+#[tokio::test]
+async fn apply_human_decision_handles_reject() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_reject = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("rej", "ORD-2026-003", 25_000),
+        )
+        .await
+        .unwrap();
+    let task_id = eval_reject.approval_task_id.unwrap();
+
+    env.run(
+        RefundActivities::apply_human_decision,
+        decision_input(
+            "rej",
+            eval_reject.case_id,
+            task_id,
+            ApprovalDecisionKind::Reject,
+            Some("policy rejected"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        harness
+            .approvals
+            .find_by_id(task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Rejected
+    );
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_reject.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::HumanRejected
+    );
+}
+
+#[tokio::test]
+async fn execute_hard_decline_and_replay_skip_gateway() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_decl = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("decl", "ORD-2026-002", 600),
+        )
+        .await
+        .unwrap();
+
+    harness
+        .gateway
+        .enqueue_fault(FaultMode::HardDecline("card expired".to_owned()));
+    let decl_input = exec_input("decl", &eval_decl);
+    let out_decl = env
+        .run(RefundActivities::execute_refund_payment, decl_input.clone())
+        .await
+        .unwrap();
+    let ExecuteRefundActivityOutput::HardDeclined { tx_id, reason } = out_decl else {
+        panic!("expected HardDeclined, got {out_decl:?}");
+    };
+    assert_eq!(reason, "card expired");
+    assert_eq!(
+        harness
+            .refund_txs
+            .find_by_id(tx_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundTxStatus::Failed
+    );
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_decl.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::FailedManualReview
+    );
+    let calls_before = harness.gateway.total_execute_calls();
+    assert!(matches!(
+        env.run(RefundActivities::execute_refund_payment, decl_input)
+            .await
+            .unwrap(),
+        ExecuteRefundActivityOutput::HardDeclined { .. }
+    ));
+    assert_eq!(harness.gateway.total_execute_calls(), calls_before);
+}
+
+#[tokio::test]
+async fn execute_success_replay_and_reconcile_already_succeeded() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_ok = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("ok", "ORD-2026-002", 600),
+        )
+        .await
+        .unwrap();
+    let ok_input = exec_input("ok", &eval_ok);
+    let ExecuteRefundActivityOutput::Succeeded {
+        tx_id: ok_tx_id,
+        provider_tx_id,
+        ..
+    } = env
+        .run(RefundActivities::execute_refund_payment, ok_input.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("expected Succeeded");
+    };
+    let calls_after_ok = harness.gateway.total_execute_calls();
+    assert!(matches!(
+        env.run(RefundActivities::execute_refund_payment, ok_input)
+            .await
+            .unwrap(),
+        ExecuteRefundActivityOutput::Succeeded {
+            provider_tx_id: ref p,
+            ..
+        } if p == &provider_tx_id
+    ));
+    assert_eq!(harness.gateway.total_execute_calls(), calls_after_ok);
+    assert_eq!(
+        env.run(
+            RefundActivities::reconcile_refund_payment,
+            reconcile_input("ok", &eval_ok, ok_tx_id),
+        )
+        .await
+        .unwrap(),
+        ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id }
+    );
+}
+
+#[tokio::test]
+async fn timeout_unknown_replay_skips_gateway() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_to = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("to", "ORD-2026-002", 600),
+        )
+        .await
+        .unwrap();
+    harness
+        .gateway
+        .enqueue_fault(FaultMode::TimeoutBeforeCommit);
+    let to_input = exec_input("to", &eval_to);
+    assert!(matches!(
+        env.run(RefundActivities::execute_refund_payment, to_input.clone())
+            .await
+            .unwrap(),
+        ExecuteRefundActivityOutput::TimeoutUnknown { .. }
+    ));
+    let calls_after_to = harness.gateway.total_execute_calls();
+    assert!(matches!(
+        env.run(RefundActivities::execute_refund_payment, to_input)
+            .await
+            .unwrap(),
+        ExecuteRefundActivityOutput::TimeoutUnknown { .. }
+    ));
+    assert_eq!(harness.gateway.total_execute_calls(), calls_after_to);
+}
+
+#[tokio::test]
+async fn reconcile_found_failed_marks_manual_review() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_to = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("fail-rec", "ORD-2026-002", 600),
+        )
+        .await
+        .unwrap();
+
+    let gw_failed_key = "wf-refund-found-failed";
+    harness
+        .gateway
+        .enqueue_fault(FaultMode::HardDecline("acquirer rejected".to_owned()));
+    let _ = harness
+        .gateway
+        .execute_refund(GatewayRefundRequest {
+            provider_idempotency_key: gw_failed_key.to_owned(),
+            order_no: "ORD-2026-002".to_owned(),
+            amount: eval_to.requested_amount,
+            reason: "seed fail".to_owned(),
+        })
+        .await;
+    let tx_unknown = harness
+        .refund_txs
+        .create_pending(eval_to.case_id, gw_failed_key, eval_to.requested_amount)
+        .await
+        .unwrap();
+    harness
+        .refund_txs
+        .update_status(
+            tx_unknown.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let recon_fail = env
+        .run(
+            RefundActivities::reconcile_refund_payment,
+            reconcile_input("fail-rec", &eval_to, tx_unknown.id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recon_fail,
+        ReconcileRefundActivityOutput::ConfirmedFailed {
+            reason: "acquirer rejected".to_owned()
+        }
+    );
+    assert_eq!(
+        harness
+            .refund_txs
+            .find_by_id(tx_unknown.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundTxStatus::Failed
+    );
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_to.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::FailedManualReview
+    );
+}
+
+#[tokio::test]
+async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
+    struct FailingReplyNotifier {
+        pushes: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    #[async_trait]
+    impl LineNotifier for FailingReplyNotifier {
+        async fn reply_text(&self, _reply_token: &str, _text: &str) -> Result<(), DomainError> {
+            Err(DomainError::Infrastructure("expired token".to_owned()))
+        }
+
+        async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError> {
+            self.pushes
+                .lock()
+                .unwrap()
+                .push((customer_line_id.to_owned(), text.to_owned()));
+            Ok(())
+        }
+    }
+
+    let mut harness = common::setup_harness().await.unwrap();
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    harness.activities.line_notifier = Arc::new(FailingReplyNotifier {
+        pushes: pushes.clone(),
+    });
+
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities)
+        .build();
+
+    env.run(
+        RefundActivities::notify_line_customer,
+        NotifyCustomerInput {
+            customer_line_id: "U-1".to_owned(),
+            reply_token: Some("expired".to_owned()),
+            message: "fallback message".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    env.run(
+        RefundActivities::notify_line_customer,
+        NotifyCustomerInput {
+            customer_line_id: "U-1".to_owned(),
+            reply_token: None,
+            message: "direct push".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let recorded = pushes.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        vec![
+            ("U-1".to_owned(), "fallback message".to_owned()),
+            ("U-1".to_owned(), "direct push".to_owned()),
+        ]
+    );
 }

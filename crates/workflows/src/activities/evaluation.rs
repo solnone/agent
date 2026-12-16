@@ -382,3 +382,19 @@ fn resolve_requested_amount(
         None => order.remaining_refundable().map_err(map_domain_error),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deterministic_case_no_sanitizes_truncates_and_handles_empty() {
+        assert_eq!(
+            deterministic_case_no("01949cf8-0000-7000-8000-000000000001"),
+            "RC-01949CF800007000"
+        );
+        assert_eq!(deterministic_case_no("abc_123!@#"), "RC-ABC123");
+        assert_eq!(deterministic_case_no(""), "RC-UNKNOWN");
+        assert_eq!(deterministic_case_no("---!!!---"), "RC-UNKNOWN");
+    }
+}

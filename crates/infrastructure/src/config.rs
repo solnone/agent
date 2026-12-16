@@ -335,4 +335,51 @@ mod tests {
         cfg.sidrune_api_key = Some(SecretString::from("sk-sidrune-test"));
         assert!(cfg.validate().is_ok());
     }
+
+    #[test]
+    fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() {
+        let mut cfg = AppConfig::from_env().unwrap();
+        cfg.app_env = AppEnvironment::Development;
+        cfg.jwt_secret = SecretString::from("short-key");
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                ..
+            })
+        ));
+
+        cfg.app_env = AppEnvironment::Production;
+        cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+        cfg.enable_line_simulator = false;
+        cfg.line_channel_secret = SecretString::from("   ");
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "LINE_CHANNEL_SECRET",
+                ..
+            })
+        ));
+
+        cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+        cfg.llm_provider = LlmProviderKind::OpenAi;
+        cfg.openai_api_key = None;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingEnv("OPENAI_API_KEY"))
+        ));
+
+        cfg.openai_api_key = Some(SecretString::from("sk-openai"));
+        assert!(cfg.validate().is_ok());
+
+        cfg.llm_provider = LlmProviderKind::Gemini;
+        cfg.gemini_api_key = None;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingEnv("GEMINI_API_KEY"))
+        ));
+
+        cfg.gemini_api_key = Some(SecretString::from("gemini-key"));
+        assert!(cfg.validate().is_ok());
+    }
 }
