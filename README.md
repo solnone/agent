@@ -3,6 +3,7 @@
 以 **Rust** 實作「AI Agent 如何真正上線：從一則 LINE 退款訊息說起」的完整可上線系統，嚴格落實 **LLM、Workflow Engine、Business API、Human Reviewer** 四大角色權責分明，並內建認證授權（AuthN/AuthZ）、不可竄改稽核軌跡（Hash-Chained Audit Log）、多層冪等性防護（Idempotency）與逾時對帳機制（Reconcile-Before-Retry）。
 
 - 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
+- LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
 - 端對端演示腳本：
   - 跨平台（Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)（macOS / Linux 亦可直接執行 [scripts/demo_e2e.sh](scripts/demo_e2e.sh)）
   - Windows PowerShell：[scripts/demo_e2e.ps1](scripts/demo_e2e.ps1)
