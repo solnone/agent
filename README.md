@@ -4,9 +4,7 @@
 
 - 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
 - LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
-- 端對端演示腳本：
-  - 跨平台（Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)（macOS / Linux 亦可直接執行 [scripts/demo_e2e.sh](scripts/demo_e2e.sh)）
-  - Windows PowerShell：[scripts/demo_e2e.ps1](scripts/demo_e2e.ps1)
+- 端對端演示腳本（跨平台 Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)
 
 ## 四大角色與 Workspace 結構
 

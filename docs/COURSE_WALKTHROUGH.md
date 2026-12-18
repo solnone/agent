@@ -135,10 +135,6 @@ TEMPORAL_ENABLED=true cargo run -p api
 cargo run -p worker
 
 # 6. 執行端對端 API 演示腳本 (瀏覽 http://localhost:3000/ops 與 http://localhost:8080)
-# 跨平台 (Windows / macOS / Linux):
+# 跨平台 (Windows / macOS / Linux；Windows 亦可用 python 或 py):
 python3 scripts/demo_e2e.py --approve-pending-task
-# macOS / Linux:
-./scripts/demo_e2e.sh --approve-pending-task
-# Windows PowerShell:
-.\scripts\demo_e2e.ps1 -ApprovePendingTask
 ```
