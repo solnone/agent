@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use agent::RefundAgent;
 use domain::{
-    ActorType, ApprovalTaskRepository, AuditLogRepository, LineNotifier, NewAuditLog, Order,
-    OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus,
-    RefundPolicyConfig, RefundTransactionRepository,
+    ActorType, ApprovalTaskRepository, AuditLogRepository, LineNotifier, NewAuditLog,
+    OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundPolicyConfig,
+    RefundSettlementRepository, RefundTransactionRepository,
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -34,6 +34,7 @@ pub struct RefundActivities {
     pub cases: Arc<dyn RefundCaseRepository>,
     pub approvals: Arc<dyn ApprovalTaskRepository>,
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
+    pub settlement: Arc<dyn RefundSettlementRepository>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub line_notifier: Arc<dyn LineNotifier>,
@@ -169,17 +170,6 @@ impl RefundActivities {
     }
 }
 
-pub(super) async fn load_order_by_no(
-    orders: &Arc<dyn OrderRepository>,
-    order_no: &str,
-) -> Result<Order, ActivityError> {
-    orders
-        .find_by_order_no(order_no)
-        .await
-        .map_err(map_domain_error)?
-        .ok_or_else(|| non_retryable(format!("order '{order_no}' not found")))
-}
-
 pub(super) async fn load_case(
     cases: &Arc<dyn RefundCaseRepository>,
     case_id: Uuid,
@@ -189,30 +179,6 @@ pub(super) async fn load_case(
         .await
         .map_err(map_domain_error)?
         .ok_or_else(|| non_retryable(format!("refund case {case_id} not found")))
-}
-
-pub(super) async fn transition_case_if_allowed(
-    cases: &Arc<dyn RefundCaseRepository>,
-    case: &RefundCase,
-    next: RefundCaseStatus,
-) -> Result<(), ActivityError> {
-    if case.status == next {
-        return Ok(());
-    }
-    if case.status.can_transition_to(next) {
-        cases
-            .update_status_optimistic(case.id, case.version, next, None)
-            .await
-            .map_err(map_domain_error)?;
-    } else {
-        warn!(
-            case_id = %case.id,
-            from = %case.status,
-            to = %next,
-            "skipping disallowed refund case state transition"
-        );
-    }
-    Ok(())
 }
 
 pub(super) async fn append_case_audit(

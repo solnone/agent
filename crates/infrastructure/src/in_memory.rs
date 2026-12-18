@@ -10,8 +10,9 @@ use chrono::{DateTime, Utc};
 use domain::{
     ApprovalDecisionKind, ApprovalStatus, ApprovalTask, ApprovalTaskRepository, AuditLogEntry,
     AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
-    OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundTransaction,
-    RefundTransactionRepository, RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
+    OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
+    RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundOutcome,
+    User, UserRepository, UserRole,
 };
 use uuid::Uuid;
 
@@ -31,6 +32,17 @@ impl InMemoryUserRepository {
     /// Creates an empty repository.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Updates `is_active` for an existing user (used in tests for immediate JWT revocation checks).
+    pub fn set_active(&self, id: Uuid, is_active: bool) -> Result<(), DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let user = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        user.is_active = is_active;
+        user.updated_at = Utc::now();
+        Ok(())
     }
 }
 
@@ -253,6 +265,24 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
             .version
             .checked_add(1)
             .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+        case.updated_at = Utc::now();
+        Ok(case.clone())
+    }
+
+    async fn update_request_details(
+        &self,
+        id: Uuid,
+        order_id: Option<Uuid>,
+        requested_amount: Option<Money>,
+        reason: Option<String>,
+    ) -> Result<RefundCase, DomainError> {
+        let mut guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let case = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+        case.order_id = order_id;
+        case.requested_amount = requested_amount;
+        case.reason = reason;
         case.updated_at = Utc::now();
         Ok(case.clone())
     }
@@ -538,5 +568,138 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
         let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
         let max_len = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(guard.iter().take(max_len).cloned().collect())
+    }
+
+    async fn list_after_id(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let max_len = usize::try_from(limit).unwrap_or(usize::MAX);
+        Ok(guard
+            .iter()
+            .filter(|e| e.id > after_id)
+            .take(max_len)
+            .cloned()
+            .collect())
+    }
+}
+
+/// Atomic in-memory refund settlement repository matching `PgRefundSettlementRepository` semantics.
+#[derive(Debug, Clone)]
+pub struct InMemoryRefundSettlementRepository {
+    orders: InMemoryOrderRepository,
+    cases: InMemoryRefundCaseRepository,
+    refund_txs: InMemoryRefundTransactionRepository,
+    settlement_lock: Arc<Mutex<()>>,
+}
+
+impl InMemoryRefundSettlementRepository {
+    /// Creates a new in-memory settlement repository coordinating the given stores.
+    pub fn new(
+        orders: InMemoryOrderRepository,
+        cases: InMemoryRefundCaseRepository,
+        refund_txs: InMemoryRefundTransactionRepository,
+    ) -> Self {
+        Self {
+            orders,
+            cases,
+            refund_txs,
+            settlement_lock: Arc::new(Mutex::new(())),
+        }
+    }
+}
+
+#[async_trait]
+impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
+    async fn settle_succeeded_refund(
+        &self,
+        tx_id: Uuid,
+        case_id: Uuid,
+        provider_tx_id: String,
+        reconciled_at: Option<DateTime<Utc>>,
+    ) -> Result<SettleRefundOutcome, DomainError> {
+        let _guard = self.settlement_lock.lock().map_err(|e| lock_err(&e))?;
+        let mut txs_guard = self.refund_txs.txs.lock().map_err(|e| lock_err(&e))?;
+        let mut cases_guard = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
+        let mut orders_guard = self.orders.orders.lock().map_err(|e| lock_err(&e))?;
+
+        let tx = txs_guard.get_mut(&tx_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund transaction {tx_id} not found"))
+        })?;
+        if tx.case_id != case_id {
+            return Err(DomainError::Conflict(format!(
+                "refund transaction {tx_id} belongs to case {}, expected {case_id}",
+                tx.case_id
+            )));
+        }
+
+        let case = cases_guard
+            .get_mut(&case_id)
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
+
+        if tx.status == RefundTxStatus::Succeeded {
+            if case.status != RefundCaseStatus::Refunded
+                && case.status.can_transition_to(RefundCaseStatus::Refunded)
+            {
+                case.status = case.status.transition_to(RefundCaseStatus::Refunded)?;
+                case.version = case.version.checked_add(1).ok_or_else(|| {
+                    DomainError::Conflict("refund case version overflow".to_owned())
+                })?;
+                case.updated_at = Utc::now();
+            }
+            let order = case
+                .order_id
+                .and_then(|oid| orders_guard.get(&oid).cloned());
+            return Ok(SettleRefundOutcome {
+                tx: tx.clone(),
+                order,
+                case: case.clone(),
+                already_settled: true,
+            });
+        }
+
+        let next_tx_status = tx.status.transition_to(RefundTxStatus::Succeeded)?;
+        let updated_order = match case.order_id {
+            Some(oid) => {
+                let order = orders_guard
+                    .get_mut(&oid)
+                    .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))?;
+                let (new_refunded, next_status) = order.apply_refund(tx.amount)?;
+                order.refunded = new_refunded;
+                order.status = next_status;
+                order.updated_at = Utc::now();
+                Some(order.clone())
+            }
+            None => None,
+        };
+
+        let now = Utc::now();
+        tx.status = next_tx_status;
+        tx.provider_tx_id = Some(provider_tx_id);
+        tx.failure_reason = None;
+        if let Some(ts) = reconciled_at {
+            tx.last_reconciled_at = Some(ts);
+        }
+        tx.updated_at = now;
+
+        if case.status != RefundCaseStatus::Refunded
+            && case.status.can_transition_to(RefundCaseStatus::Refunded)
+        {
+            case.status = case.status.transition_to(RefundCaseStatus::Refunded)?;
+            case.version = case
+                .version
+                .checked_add(1)
+                .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+            case.updated_at = now;
+        }
+
+        Ok(SettleRefundOutcome {
+            tx: tx.clone(),
+            order: updated_order,
+            case: case.clone(),
+            already_settled: false,
+        })
     }
 }

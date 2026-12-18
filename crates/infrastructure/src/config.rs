@@ -41,6 +41,15 @@ pub enum LlmProviderKind {
     Sidrune,
 }
 
+/// Supported payment gateway backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentGatewayKind {
+    /// Fault-injectable in-memory payment gateway for tests and local demos.
+    Mock,
+    /// Real HTTP payment gateway client using bearer auth and idempotency keys.
+    Http,
+}
+
 /// Errors encountered while loading or validating runtime configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -78,6 +87,9 @@ pub struct AppConfig {
     pub sidrune_api_key: Option<SecretString>,
     pub sidrune_base_url: String,
     pub sidrune_model: String,
+    pub payment_gateway_provider: PaymentGatewayKind,
+    pub payment_gateway_base_url: Option<String>,
+    pub payment_gateway_api_key: Option<SecretString>,
     pub enable_line_simulator: bool,
     pub cors_allowed_origins: Vec<String>,
     pub log_format: LogFormat,
@@ -95,23 +107,7 @@ impl AppConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let app_env = match env_or_default(&get, "APP_ENV", "development")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "development" | "dev" => AppEnvironment::Development,
-            "production" | "prod" => AppEnvironment::Production,
-            other => {
-                return Err(ConfigError::InvalidValue {
-                    key: "APP_ENV",
-                    reason: format!(
-                        "unsupported environment '{other}', expected development|production"
-                    ),
-                });
-            }
-        };
-
+        let app_env = parse_app_env(&get)?;
         let database_url = SecretString::from(env_or_default(
             &get,
             "DATABASE_URL",
@@ -139,7 +135,6 @@ impl AppConfig {
             SecretString::from(env_or_default(&get, "LINE_CHANNEL_ACCESS_TOKEN", ""));
 
         let llm_provider = parse_llm_provider(&get)?;
-
         let openai_api_key = env_non_empty(&get, "OPENAI_API_KEY").map(SecretString::from);
         let openai_model = env_or_default(&get, "OPENAI_MODEL", "gpt-4o-mini");
         let gemini_api_key = env_non_empty(&get, "GEMINI_API_KEY").map(SecretString::from);
@@ -148,6 +143,10 @@ impl AppConfig {
         let sidrune_base_url =
             env_or_default(&get, "SIDRUNE_BASE_URL", "https://global.sidrune.ai/v1");
         let sidrune_model = env_or_default(&get, "SIDRUNE_MODEL", "gpt-4o-mini");
+        let payment_gateway_provider = parse_payment_gateway_provider(&get)?;
+        let payment_gateway_base_url = env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL");
+        let payment_gateway_api_key =
+            env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY").map(SecretString::from);
 
         let enable_line_simulator = parse_bool_env(
             &get,
@@ -161,21 +160,7 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-
-        let log_format = match env_or_default(&get, "LOG_FORMAT", "pretty")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "pretty" => LogFormat::Pretty,
-            "json" => LogFormat::Json,
-            other => {
-                return Err(ConfigError::InvalidValue {
-                    key: "LOG_FORMAT",
-                    reason: format!("unsupported format '{other}', expected pretty|json"),
-                });
-            }
-        };
+        let log_format = parse_log_format(&get)?;
 
         let config = Self {
             app_env,
@@ -196,6 +181,9 @@ impl AppConfig {
             sidrune_api_key,
             sidrune_base_url,
             sidrune_model,
+            payment_gateway_provider,
+            payment_gateway_base_url,
+            payment_gateway_api_key,
             enable_line_simulator,
             cors_allowed_origins,
             log_format,
@@ -211,6 +199,22 @@ impl AppConfig {
                 key: "JWT_SECRET",
                 reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
             });
+        }
+
+        if self.payment_gateway_provider == PaymentGatewayKind::Http {
+            match self.payment_gateway_base_url.as_deref() {
+                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
+                Some(_) => {
+                    return Err(ConfigError::InvalidValue {
+                        key: "PAYMENT_GATEWAY_BASE_URL",
+                        reason: "must start with http:// or https://".to_owned(),
+                    });
+                }
+                None => return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL")),
+            }
+            if self.payment_gateway_api_key.is_none() {
+                return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
+            }
         }
 
         if self.app_env == AppEnvironment::Production {
@@ -251,6 +255,42 @@ impl AppConfig {
     }
 }
 
+fn parse_app_env<F>(get: &F) -> Result<AppEnvironment, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "APP_ENV", "development")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "development" | "dev" => Ok(AppEnvironment::Development),
+        "production" | "prod" => Ok(AppEnvironment::Production),
+        other => Err(ConfigError::InvalidValue {
+            key: "APP_ENV",
+            reason: format!("unsupported environment '{other}', expected development|production"),
+        }),
+    }
+}
+
+fn parse_log_format<F>(get: &F) -> Result<LogFormat, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LOG_FORMAT", "pretty")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pretty" => Ok(LogFormat::Pretty),
+        "json" => Ok(LogFormat::Json),
+        other => Err(ConfigError::InvalidValue {
+            key: "LOG_FORMAT",
+            reason: format!("unsupported format '{other}', expected pretty|json"),
+        }),
+    }
+}
+
 fn parse_llm_provider<F>(get: &F) -> Result<LlmProviderKind, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -267,6 +307,24 @@ where
         other => Err(ConfigError::InvalidValue {
             key: "LLM_PROVIDER",
             reason: format!("unsupported provider '{other}', expected mock|openai|gemini|sidrune"),
+        }),
+    }
+}
+
+fn parse_payment_gateway_provider<F>(get: &F) -> Result<PaymentGatewayKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "PAYMENT_GATEWAY_PROVIDER", "mock")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mock" => Ok(PaymentGatewayKind::Mock),
+        "http" => Ok(PaymentGatewayKind::Http),
+        other => Err(ConfigError::InvalidValue {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected mock|http"),
         }),
     }
 }

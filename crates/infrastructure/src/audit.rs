@@ -195,6 +195,35 @@ pub fn verify_audit_chain_from(
     Ok(())
 }
 
+/// Verifies cryptographic continuity of an entire audit log repository in cursor-paginated batches.
+pub async fn verify_audit_log_stream(
+    repo: &dyn AuditLogRepository,
+    batch_size: u64,
+) -> Result<usize, DomainError> {
+    let page_size = batch_size.max(1);
+    let mut after_id = 0_i64;
+    let mut expected_prev = GENESIS_HASH.to_owned();
+    let mut total_checked = 0usize;
+
+    loop {
+        let batch = repo.list_after_id(after_id, page_size).await?;
+        if batch.is_empty() {
+            break;
+        }
+        verify_audit_chain_from(&batch, &expected_prev)?;
+        total_checked += batch.len();
+        if let Some(last) = batch.last() {
+            after_id = last.id;
+            expected_prev.clone_from(&last.entry_hash);
+        }
+        if (batch.len() as u64) < page_size {
+            break;
+        }
+    }
+
+    Ok(total_checked)
+}
+
 /// `PostgreSQL`-backed append-only audit log repository using advisory locks to prevent chain forks.
 #[derive(Clone)]
 pub struct PgAuditLogRepository {
@@ -283,6 +312,24 @@ impl AuditLogRepository for PgAuditLogRepository {
             .all(&self.db)
             .await
             .map_err(|err| DomainError::Infrastructure(format!("audit list failed: {err}")))?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn list_after_id(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::Id.gt(after_id))
+            .order_by_asc(audit_logs::Column::Id)
+            .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit cursor list failed: {err}"))
+            })?;
 
         rows.into_iter().map(model_to_domain).collect()
     }

@@ -16,6 +16,8 @@ use axum::{
     routing::{get, post},
 };
 use tower_http::{
+    catch_panic::CatchPanicLayer,
+    compression::CompressionLayer,
     cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
@@ -24,7 +26,7 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, webhooks},
-    middleware::{record_http_metrics, trace_and_security_headers},
+    middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
 };
 
@@ -95,9 +97,12 @@ pub fn build_router(state: AppState) -> Router {
     router
         .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi))
         .route_layer(from_fn(record_http_metrics))
+        .layer(from_fn(request_timeout))
         .layer(from_fn(trace_and_security_headers))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(CompressionLayer::new())
         .layer(cors)
+        .layer(CatchPanicLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

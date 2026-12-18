@@ -1,7 +1,7 @@
 //! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini / Sidrune AI)
 //! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use domain::{
@@ -36,6 +36,7 @@ use crate::{
 };
 
 const MAX_TOOL_TURNS: usize = 4;
+const LLM_CALL_TIMEOUT_SECS: u64 = 20;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
 const MOCK_ACTOR_ID: &str = "mock-refund-agent";
 
@@ -123,7 +124,7 @@ impl RigRefundAgent {
 #[async_trait]
 impl RefundAgent for RigRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
-        if let Some(blocked) = handle_prompt_injection(
+        let history_flagged = match check_injection_disposition(
             &self.audit_logs,
             &input,
             RIG_ACTOR_ID,
@@ -131,8 +132,9 @@ impl RefundAgent for RigRefundAgent {
         )
         .await
         {
-            return Ok(blocked);
-        }
+            InjectionDisposition::Block(blocked) => return Ok(blocked),
+            InjectionDisposition::Continue { history_flagged } => history_flagged,
+        };
 
         let (trace, lookup_tool, policy_tool) = build_read_only_tools(
             &input.customer_line_id,
@@ -148,7 +150,15 @@ impl RefundAgent for RigRefundAgent {
             .run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
             .await?;
 
-        Ok(finalize_analysis(&self.audit_logs, &input, RIG_ACTOR_ID, decision, &trace).await)
+        Ok(finalize_analysis(
+            &self.audit_logs,
+            &input,
+            RIG_ACTOR_ID,
+            decision,
+            &trace,
+            history_flagged,
+        )
+        .await)
     }
 }
 
@@ -176,11 +186,17 @@ impl RigRefundAgent {
                 .output_schema(schema.clone())
                 .temperature(0.0);
 
-            let response = self
-                .model
-                .call(request)
-                .await
-                .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
+            let response = tokio::time::timeout(
+                Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
+                self.model.call(request),
+            )
+            .await
+            .map_err(|_| {
+                AgentError::Provider(format!(
+                    "LLM request timed out after {LLM_CALL_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
 
             let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
             if let Some(assistant_msg) = response.message() {
@@ -309,7 +325,7 @@ impl MockRefundAgent {
 #[async_trait]
 impl RefundAgent for MockRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
-        if let Some(blocked) = handle_prompt_injection(
+        let history_flagged = match check_injection_disposition(
             &self.audit_logs,
             &input,
             MOCK_ACTOR_ID,
@@ -317,8 +333,9 @@ impl RefundAgent for MockRefundAgent {
         )
         .await
         {
-            return Ok(blocked);
-        }
+            InjectionDisposition::Block(blocked) => return Ok(blocked),
+            InjectionDisposition::Continue { history_flagged } => history_flagged,
+        };
 
         let combined = collect_customer_text(&input);
         if !has_refund_intent(&combined) {
@@ -332,13 +349,13 @@ impl RefundAgent for MockRefundAgent {
                 MOCK_ACTOR_ID,
                 &decision,
                 &[],
-                false,
+                history_flagged,
             )
             .await;
             return Ok(AgentAnalysisOutput {
                 decision,
                 tool_calls: Vec::new(),
-                injection_flagged: false,
+                injection_flagged: history_flagged,
             });
         }
 
@@ -351,7 +368,15 @@ impl RefundAgent for MockRefundAgent {
 
         let decision = run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?;
 
-        Ok(finalize_analysis(&self.audit_logs, &input, MOCK_ACTOR_ID, decision, &trace).await)
+        Ok(finalize_analysis(
+            &self.audit_logs,
+            &input,
+            MOCK_ACTOR_ID,
+            decision,
+            &trace,
+            history_flagged,
+        )
+        .await)
     }
 }
 
@@ -502,7 +527,7 @@ fn collect_customer_text(input: &AgentAnalysisInput) -> String {
     let mut parts: Vec<&str> = input
         .history
         .iter()
-        .filter(|t| t.role == TurnRole::Customer)
+        .filter(|t| t.role == TurnRole::Customer && !detect_prompt_injection(&t.text))
         .map(|t| t.text.as_str())
         .collect();
     parts.push(&input.latest_message);
@@ -568,7 +593,7 @@ fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String
         .history
         .iter()
         .rev()
-        .filter(|turn| turn.role == TurnRole::Customer)
+        .filter(|turn| turn.role == TurnRole::Customer && !detect_prompt_injection(&turn.text))
         .find_map(|turn| extract_refund_reason_from_turn(&turn.text))
 }
 
@@ -594,44 +619,64 @@ fn build_read_only_tools(
     (trace, lookup_tool, policy_tool)
 }
 
-async fn handle_prompt_injection(
+enum InjectionDisposition {
+    Block(AgentAnalysisOutput),
+    Continue { history_flagged: bool },
+}
+
+async fn check_injection_disposition(
     audit_logs: &Arc<dyn AuditLogRepository>,
     input: &AgentAnalysisInput,
     actor_id: &str,
     reply_text: &str,
-) -> Option<AgentAnalysisOutput> {
-    let injection_flagged = detect_prompt_injection(&input.latest_message)
-        || input
-            .history
-            .iter()
-            .filter(|turn| turn.role == TurnRole::Customer)
-            .any(|turn| detect_prompt_injection(&turn.text));
-    if !injection_flagged {
-        return None;
+) -> InjectionDisposition {
+    if detect_prompt_injection(&input.latest_message) {
+        append_agent_audit(
+            audit_logs,
+            input,
+            actor_id,
+            "LLM_PROMPT_INJECTION_DETECTED",
+            serde_json::json!({
+                "message_len": input.latest_message.chars().count(),
+            }),
+        )
+        .await;
+
+        let decision = RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+            reply_text: reply_text.to_owned(),
+        };
+        record_analysis_audit(audit_logs, input, actor_id, &decision, &[], true).await;
+
+        return InjectionDisposition::Block(AgentAnalysisOutput {
+            decision,
+            tool_calls: Vec::new(),
+            injection_flagged: true,
+        });
     }
 
-    append_agent_audit(
-        audit_logs,
-        input,
-        actor_id,
-        "LLM_PROMPT_INJECTION_DETECTED",
-        serde_json::json!({
-            "message_len": input.latest_message.chars().count(),
-        }),
-    )
-    .await;
+    let unsafe_history_turns = input
+        .history
+        .iter()
+        .filter(|turn| turn.role == TurnRole::Customer && detect_prompt_injection(&turn.text))
+        .count();
 
-    let decision = RefundIntentDecision::NeedClarification {
-        missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-        reply_text: reply_text.to_owned(),
-    };
-    record_analysis_audit(audit_logs, input, actor_id, &decision, &[], true).await;
+    if unsafe_history_turns > 0 {
+        append_agent_audit(
+            audit_logs,
+            input,
+            actor_id,
+            "LLM_PROMPT_INJECTION_HISTORY_SANITIZED",
+            serde_json::json!({
+                "sanitized_turns": unsafe_history_turns,
+            }),
+        )
+        .await;
+    }
 
-    Some(AgentAnalysisOutput {
-        decision,
-        tool_calls: Vec::new(),
-        injection_flagged: true,
-    })
+    InjectionDisposition::Continue {
+        history_flagged: unsafe_history_turns > 0,
+    }
 }
 
 async fn finalize_analysis(
@@ -640,13 +685,22 @@ async fn finalize_analysis(
     actor_id: &str,
     decision: RefundIntentDecision,
     trace: &ToolTraceRecorder,
+    injection_flagged: bool,
 ) -> AgentAnalysisOutput {
     let tool_calls = drain_trace(trace);
-    record_analysis_audit(audit_logs, input, actor_id, &decision, &tool_calls, false).await;
+    record_analysis_audit(
+        audit_logs,
+        input,
+        actor_id,
+        &decision,
+        &tool_calls,
+        injection_flagged,
+    )
+    .await;
     AgentAnalysisOutput {
         decision,
         tool_calls,
-        injection_flagged: false,
+        injection_flagged,
     }
 }
 

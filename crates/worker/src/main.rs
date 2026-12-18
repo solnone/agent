@@ -6,10 +6,10 @@ use agent::build_refund_agent;
 use anyhow::Context;
 use domain::{LineNotifier, RefundPolicyConfig};
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, MockPaymentGateway,
+    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
     PgApprovalTaskRepository, PgAuditLogRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundTransactionRepository, PgUserRepository, connect_database, init_tracing,
-    seed_demo_data,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
@@ -42,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
     let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
     let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
+    let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
     let audit_logs = Arc::new(PgAuditLogRepository::new(db));
     let policy = RefundPolicyConfig::default();
 
@@ -54,28 +55,15 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("failed to initialize LLM RefundAgent")?;
 
-    let line_notifier: Arc<dyn LineNotifier> = if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
-    {
-        if config.app_env == AppEnvironment::Production {
-            warn!(
-                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
-            );
-        }
-        Arc::new(MockLineNotifier::new())
-    } else {
-        Arc::new(
-            HttpLineNotifier::new(config.line_channel_access_token.clone())
-                .context("failed to initialize LINE HTTP notifier")?,
-        )
-    };
+    let line_notifier = build_line_notifier(&config)?;
 
-    if config.app_env == AppEnvironment::Production {
+    if config.app_env == AppEnvironment::Production
+        && config.payment_gateway_provider == PaymentGatewayKind::Mock
+    {
         warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
     }
+    let payment_gateway =
+        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
 
     let activities = RefundActivities {
         agent,
@@ -83,8 +71,9 @@ async fn main() -> anyhow::Result<()> {
         cases,
         approvals,
         refund_txs,
+        settlement,
         audit_logs,
-        payment_gateway: Arc::new(MockPaymentGateway::new()),
+        payment_gateway,
         line_notifier,
         policy,
     };
@@ -129,6 +118,26 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifier>> {
+    if config
+        .line_channel_access_token
+        .expose_secret()
+        .trim()
+        .is_empty()
+    {
+        if config.app_env == AppEnvironment::Production {
+            warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
+            );
+        }
+        return Ok(Arc::new(MockLineNotifier::new()));
+    }
+    Ok(Arc::new(
+        HttpLineNotifier::new(config.line_channel_access_token.clone())
+            .context("failed to initialize LINE HTTP notifier")?,
+    ))
 }
 
 async fn wait_for_shutdown_signal() -> std::io::Result<()> {

@@ -1,0 +1,670 @@
+//! Shared two-phase payment refund execution and reconcile-before-retry service.
+//!
+//! Used by both Role 3 HTTP handlers (`api`) and Role 2 Temporal activities (`workflows`)
+//! so idempotency keys, ledger settlement, amount checks, and audit trails are identical.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use domain::{
+    ActorType, AuditLogRepository, DomainError, GatewayError, GatewayQueryResult,
+    GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog, Order, OrderRepository,
+    PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
+    RefundTransaction, RefundTransactionRepository, RefundTxStatus,
+    canonical_provider_idempotency_key,
+};
+use serde_json::json;
+use thiserror::Error;
+use tracing::warn;
+use uuid::Uuid;
+
+/// Command to execute a refund against the payment gateway.
+#[derive(Debug, Clone)]
+pub struct ExecuteRefundCommand {
+    pub trace_id: String,
+    pub case_id: Uuid,
+    pub order_no: String,
+    pub amount: Money,
+    pub reason: String,
+    pub provider_idempotency_key: Option<String>,
+    pub actor_type: ActorType,
+    pub actor_id: String,
+}
+
+/// Outcome of executing a refund against the payment gateway.
+#[derive(Debug, Clone)]
+pub enum ExecuteRefundOutcome {
+    Succeeded {
+        tx: RefundTransaction,
+        case_id: Uuid,
+        order_status: String,
+        already_succeeded: bool,
+        settled_at: DateTime<Utc>,
+    },
+    TimeoutUnknown {
+        tx: RefundTransaction,
+        message: String,
+    },
+    HardDeclined {
+        tx: RefundTransaction,
+        reason: String,
+        already_failed: bool,
+    },
+}
+
+/// Command to reconcile an uncertain/timed-out refund transaction with the gateway.
+#[derive(Debug, Clone)]
+pub struct ReconcileRefundCommand {
+    pub trace_id: String,
+    pub tx_id: Uuid,
+    pub expected_case_id: Option<Uuid>,
+    pub actor_type: ActorType,
+    pub actor_id: String,
+}
+
+/// Outcome of reconciling an uncertain refund transaction.
+#[derive(Debug, Clone)]
+pub enum ReconcileRefundOutcome {
+    AlreadySucceeded {
+        tx: RefundTransaction,
+        case_id: Uuid,
+        order_status: String,
+    },
+    ConfirmedSucceeded {
+        tx: RefundTransaction,
+        case_id: Uuid,
+        order_status: String,
+        provider_tx_id: String,
+    },
+    NotFoundSafeToRetry {
+        tx: RefundTransaction,
+        case_id: Uuid,
+    },
+    ConfirmedFailed {
+        tx: RefundTransaction,
+        case_id: Uuid,
+        reason: String,
+    },
+}
+
+/// Error emitted by [`RefundExecutionService`], separating domain/infra errors from gateway errors.
+#[derive(Debug, Error)]
+pub enum RefundExecutionError {
+    #[error(transparent)]
+    Domain(#[from] DomainError),
+
+    #[error(transparent)]
+    Gateway(#[from] GatewayError),
+}
+
+enum TxSlot {
+    Ready(RefundTransaction),
+    AlreadyResolved(ExecuteRefundOutcome),
+}
+
+/// Shared service orchestrating two-phase refund execution and timeout reconciliation.
+#[derive(Clone)]
+pub struct RefundExecutionService {
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    refund_txs: Arc<dyn RefundTransactionRepository>,
+    settlement: Arc<dyn RefundSettlementRepository>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    payment_gateway: Arc<dyn PaymentGateway>,
+}
+
+impl RefundExecutionService {
+    /// Creates a new [`RefundExecutionService`].
+    pub fn new(
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        refund_txs: Arc<dyn RefundTransactionRepository>,
+        settlement: Arc<dyn RefundSettlementRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        payment_gateway: Arc<dyn PaymentGateway>,
+    ) -> Self {
+        Self {
+            orders,
+            cases,
+            refund_txs,
+            settlement,
+            audit_logs,
+            payment_gateway,
+        }
+    }
+
+    /// Executes a two-phase refund using the canonical case idempotency key.
+    pub async fn execute_refund(
+        &self,
+        cmd: ExecuteRefundCommand,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let case = load_case(&self.cases, cmd.case_id).await?;
+        let order = load_order_by_no(&self.orders, &cmd.order_no).await?;
+
+        if let Some(expected_order_id) = case.order_id
+            && expected_order_id != order.id
+        {
+            return Err(DomainError::Validation(format!(
+                "refund case {} is linked to a different order than '{}'",
+                case.id, order.order_no
+            ))
+            .into());
+        }
+
+        let provider_key = cmd
+            .provider_idempotency_key
+            .clone()
+            .unwrap_or_else(|| canonical_provider_idempotency_key(cmd.case_id));
+
+        let pending_tx = match self
+            .acquire_or_replay_tx(&cmd, &case, &order, &provider_key)
+            .await?
+        {
+            TxSlot::Ready(tx) => tx,
+            TxSlot::AlreadyResolved(outcome) => return Ok(outcome),
+        };
+
+        let gw_req = GatewayRefundRequest {
+            provider_idempotency_key: pending_tx.provider_idempotency_key.clone(),
+            order_no: cmd.order_no.clone(),
+            amount: pending_tx.amount,
+            reason: cmd.reason.clone(),
+        };
+
+        match self.payment_gateway.execute_refund(gw_req).await {
+            Ok(resp) => {
+                self.on_gateway_success(&cmd, &case, &pending_tx, resp)
+                    .await
+            }
+            Err(GatewayError::TimeoutUnknownOutcome(msg)) => {
+                self.on_gateway_timeout(&cmd, &case, &pending_tx, msg).await
+            }
+            Err(GatewayError::TransientUnavailable(msg)) => {
+                self.append_audit(
+                    &cmd.trace_id,
+                    &case,
+                    cmd.actor_type,
+                    &cmd.actor_id,
+                    "REFUND_EXECUTION_TRANSIENT_FAILED",
+                    json!({
+                        "tx_id": pending_tx.id,
+                        "provider_idempotency_key": pending_tx.provider_idempotency_key,
+                        "error": msg,
+                    }),
+                )
+                .await;
+                Err(GatewayError::TransientUnavailable(msg).into())
+            }
+            Err(GatewayError::PermanentDecline(reason)) => {
+                self.on_gateway_decline(&cmd, &case, &pending_tx, reason)
+                    .await
+            }
+        }
+    }
+
+    /// Reconciles an `UnknownTimeout` transaction by querying the gateway using its idempotency key.
+    pub async fn reconcile_refund(
+        &self,
+        cmd: ReconcileRefundCommand,
+    ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let tx = self
+            .refund_txs
+            .find_by_id(cmd.tx_id)
+            .await?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("refund transaction {} not found", cmd.tx_id))
+            })?;
+
+        if let Some(expected_case_id) = cmd.expected_case_id
+            && tx.case_id != expected_case_id
+        {
+            return Err(DomainError::Conflict(format!(
+                "refund transaction {} belongs to case {}, expected {expected_case_id}",
+                tx.id, tx.case_id
+            ))
+            .into());
+        }
+
+        let case = load_case(&self.cases, tx.case_id).await?;
+        if tx.status == RefundTxStatus::Succeeded {
+            let settled = self
+                .settlement
+                .settle_succeeded_refund(
+                    tx.id,
+                    case.id,
+                    tx.provider_tx_id.clone().unwrap_or_default(),
+                    None,
+                )
+                .await?;
+            return Ok(ReconcileRefundOutcome::AlreadySucceeded {
+                tx: settled.tx,
+                case_id: case.id,
+                order_status: order_status_label(settled.order.as_ref()),
+            });
+        }
+
+        if tx.status != RefundTxStatus::UnknownTimeout {
+            return Err(DomainError::InvalidStateTransition {
+                from: tx.status.as_str().to_owned(),
+                to: RefundTxStatus::UnknownTimeout.as_str().to_owned(),
+            }
+            .into());
+        }
+
+        let query_res = self
+            .payment_gateway
+            .query_refund_by_idempotency_key(&tx.provider_idempotency_key)
+            .await?;
+
+        match query_res {
+            GatewayQueryResult::FoundSucceeded {
+                provider_tx_id,
+                amount_minor,
+            } => {
+                if amount_minor != tx.amount.minor() {
+                    return Err(DomainError::Conflict(format!(
+                        "gateway settled amount {amount_minor} does not match expected {}",
+                        tx.amount.minor()
+                    ))
+                    .into());
+                }
+                self.on_reconcile_succeeded(&cmd, &case, &tx, provider_tx_id)
+                    .await
+            }
+            GatewayQueryResult::NotFound => self.on_reconcile_not_found(&cmd, &case, &tx).await,
+            GatewayQueryResult::FoundFailed { reason } => {
+                self.on_reconcile_failed(&cmd, &case, &tx, reason).await
+            }
+        }
+    }
+
+    async fn acquire_or_replay_tx(
+        &self,
+        cmd: &ExecuteRefundCommand,
+        case: &RefundCase,
+        order: &Order,
+        provider_key: &str,
+    ) -> Result<TxSlot, RefundExecutionError> {
+        if let Some(existing) = self
+            .refund_txs
+            .find_by_idempotency_key(provider_key)
+            .await?
+        {
+            return match existing.status {
+                RefundTxStatus::Succeeded => {
+                    let settled = self
+                        .settlement
+                        .settle_succeeded_refund(
+                            existing.id,
+                            case.id,
+                            existing.provider_tx_id.clone().unwrap_or_default(),
+                            None,
+                        )
+                        .await?;
+                    let settled_at = settled.tx.updated_at;
+                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::Succeeded {
+                        tx: settled.tx,
+                        case_id: case.id,
+                        order_status: order_status_label(settled.order.as_ref()),
+                        already_succeeded: true,
+                        settled_at,
+                    }))
+                }
+                RefundTxStatus::UnknownTimeout => {
+                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::TimeoutUnknown {
+                        tx: existing,
+                        message: "previous refund attempt timed out with unknown outcome; call reconcile endpoint first".to_owned(),
+                    }))
+                }
+                RefundTxStatus::Failed => {
+                    let reason = existing
+                        .failure_reason
+                        .clone()
+                        .unwrap_or_else(|| "refund previously declined".to_owned());
+                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::HardDeclined {
+                        tx: existing,
+                        reason,
+                        already_failed: true,
+                    }))
+                }
+                RefundTxStatus::Pending => {
+                    if existing.amount != cmd.amount {
+                        return Err(DomainError::Conflict(format!(
+                            "pending refund transaction {} amount ({}) does not match requested ({})",
+                            existing.id, existing.amount, cmd.amount
+                        ))
+                        .into());
+                    }
+                    order.apply_refund(existing.amount)?;
+                    transition_case_if_allowed(&self.cases, case, RefundCaseStatus::RefundExecuting)
+                        .await?;
+                    Ok(TxSlot::Ready(existing))
+                }
+            };
+        }
+
+        order.apply_refund(cmd.amount)?;
+        transition_case_if_allowed(&self.cases, case, RefundCaseStatus::RefundExecuting).await?;
+        let tx = self
+            .refund_txs
+            .create_pending(case.id, provider_key, cmd.amount)
+            .await?;
+        Ok(TxSlot::Ready(tx))
+    }
+
+    async fn on_gateway_success(
+        &self,
+        cmd: &ExecuteRefundCommand,
+        case: &RefundCase,
+        pending_tx: &RefundTransaction,
+        resp: GatewayRefundResponse,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let settled = self
+            .settlement
+            .settle_succeeded_refund(pending_tx.id, case.id, resp.provider_tx_id.clone(), None)
+            .await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &settled.case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_EXECUTED_SUCCEEDED",
+            json!({
+                "tx_id": settled.tx.id,
+                "provider_tx_id": resp.provider_tx_id,
+                "amount_minor": pending_tx.amount.minor(),
+                "currency": pending_tx.amount.currency().as_str(),
+            }),
+        )
+        .await;
+
+        Ok(ExecuteRefundOutcome::Succeeded {
+            tx: settled.tx,
+            case_id: case.id,
+            order_status: order_status_label(settled.order.as_ref()),
+            already_succeeded: false,
+            settled_at: resp.settled_at,
+        })
+    }
+
+    async fn on_gateway_timeout(
+        &self,
+        cmd: &ExecuteRefundCommand,
+        case: &RefundCase,
+        pending_tx: &RefundTransaction,
+        msg: String,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let updated_tx = self
+            .refund_txs
+            .update_status(
+                pending_tx.id,
+                RefundTxStatus::UnknownTimeout,
+                None,
+                Some(msg.clone()),
+                false,
+                None,
+            )
+            .await?;
+        let fresh_case = load_case(&self.cases, case.id).await?;
+        transition_case_if_allowed(&self.cases, &fresh_case, RefundCaseStatus::Reconciling).await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &fresh_case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_EXECUTION_TIMEOUT_RECONCILE_REQUIRED",
+            json!({
+                "tx_id": updated_tx.id,
+                "provider_idempotency_key": updated_tx.provider_idempotency_key,
+                "reason": msg,
+            }),
+        )
+        .await;
+
+        Ok(ExecuteRefundOutcome::TimeoutUnknown {
+            tx: updated_tx,
+            message: msg,
+        })
+    }
+
+    async fn on_gateway_decline(
+        &self,
+        cmd: &ExecuteRefundCommand,
+        case: &RefundCase,
+        pending_tx: &RefundTransaction,
+        reason: String,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let updated_tx = self
+            .refund_txs
+            .update_status(
+                pending_tx.id,
+                RefundTxStatus::Failed,
+                None,
+                Some(reason.clone()),
+                false,
+                None,
+            )
+            .await?;
+        let fresh_case = load_case(&self.cases, case.id).await?;
+        transition_case_if_allowed(
+            &self.cases,
+            &fresh_case,
+            RefundCaseStatus::FailedManualReview,
+        )
+        .await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &fresh_case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_EXECUTION_HARD_DECLINED",
+            json!({
+                "tx_id": updated_tx.id,
+                "reason": reason,
+            }),
+        )
+        .await;
+
+        Ok(ExecuteRefundOutcome::HardDeclined {
+            tx: updated_tx,
+            reason,
+            already_failed: false,
+        })
+    }
+
+    async fn on_reconcile_succeeded(
+        &self,
+        cmd: &ReconcileRefundCommand,
+        case: &RefundCase,
+        tx: &RefundTransaction,
+        provider_tx_id: String,
+    ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let settled = self
+            .settlement
+            .settle_succeeded_refund(tx.id, case.id, provider_tx_id.clone(), Some(Utc::now()))
+            .await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &settled.case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_RECONCILED_CONFIRMED_SUCCEEDED",
+            json!({
+                "tx_id": settled.tx.id,
+                "provider_tx_id": provider_tx_id,
+            }),
+        )
+        .await;
+
+        Ok(ReconcileRefundOutcome::ConfirmedSucceeded {
+            tx: settled.tx,
+            case_id: case.id,
+            order_status: order_status_label(settled.order.as_ref()),
+            provider_tx_id,
+        })
+    }
+
+    async fn on_reconcile_not_found(
+        &self,
+        cmd: &ReconcileRefundCommand,
+        case: &RefundCase,
+        tx: &RefundTransaction,
+    ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let updated_tx = self
+            .refund_txs
+            .update_status(
+                tx.id,
+                RefundTxStatus::Pending,
+                None,
+                None,
+                true,
+                Some(Utc::now()),
+            )
+            .await?;
+        let fresh_case = load_case(&self.cases, case.id).await?;
+        transition_case_if_allowed(&self.cases, &fresh_case, RefundCaseStatus::RefundExecuting)
+            .await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &fresh_case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_RECONCILED_NOT_FOUND_SAFE_TO_RETRY",
+            json!({
+                "tx_id": updated_tx.id,
+                "provider_idempotency_key": updated_tx.provider_idempotency_key,
+            }),
+        )
+        .await;
+
+        Ok(ReconcileRefundOutcome::NotFoundSafeToRetry {
+            tx: updated_tx,
+            case_id: case.id,
+        })
+    }
+
+    async fn on_reconcile_failed(
+        &self,
+        cmd: &ReconcileRefundCommand,
+        case: &RefundCase,
+        tx: &RefundTransaction,
+        reason: String,
+    ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let updated_tx = self
+            .refund_txs
+            .update_status(
+                tx.id,
+                RefundTxStatus::Failed,
+                None,
+                Some(reason.clone()),
+                false,
+                Some(Utc::now()),
+            )
+            .await?;
+        let fresh_case = load_case(&self.cases, case.id).await?;
+        transition_case_if_allowed(
+            &self.cases,
+            &fresh_case,
+            RefundCaseStatus::FailedManualReview,
+        )
+        .await?;
+
+        self.append_audit(
+            &cmd.trace_id,
+            &fresh_case,
+            cmd.actor_type,
+            &cmd.actor_id,
+            "REFUND_RECONCILED_CONFIRMED_FAILED",
+            json!({
+                "tx_id": updated_tx.id,
+                "reason": reason,
+            }),
+        )
+        .await;
+
+        Ok(ReconcileRefundOutcome::ConfirmedFailed {
+            tx: updated_tx,
+            case_id: case.id,
+            reason,
+        })
+    }
+
+    async fn append_audit(
+        &self,
+        trace_id: &str,
+        case: &RefundCase,
+        actor_type: ActorType,
+        actor_id: &str,
+        action: &str,
+        payload_json: serde_json::Value,
+    ) {
+        if let Err(err) = self
+            .audit_logs
+            .append(NewAuditLog {
+                trace_id: trace_id.to_owned(),
+                workflow_id: Some(case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: case.id.to_string(),
+                actor_type,
+                actor_id: actor_id.to_owned(),
+                action: action.to_owned(),
+                payload_json,
+            })
+            .await
+        {
+            warn!(case_id = %case.id, action, error = %err, "failed to append refund audit log");
+        }
+    }
+}
+
+fn order_status_label(order: Option<&Order>) -> String {
+    order.map_or_else(|| "UNKNOWN".to_owned(), |o| o.status.as_str().to_owned())
+}
+
+async fn load_case(
+    cases: &Arc<dyn RefundCaseRepository>,
+    case_id: Uuid,
+) -> Result<RefundCase, DomainError> {
+    cases
+        .find_by_id(case_id)
+        .await?
+        .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))
+}
+
+async fn load_order_by_no(
+    orders: &Arc<dyn OrderRepository>,
+    order_no: &str,
+) -> Result<Order, DomainError> {
+    orders
+        .find_by_order_no(order_no)
+        .await?
+        .ok_or_else(|| DomainError::NotFound(format!("order '{order_no}' not found")))
+}
+
+async fn transition_case_if_allowed(
+    cases: &Arc<dyn RefundCaseRepository>,
+    case: &RefundCase,
+    next: RefundCaseStatus,
+) -> Result<(), DomainError> {
+    if case.status == next {
+        return Ok(());
+    }
+    if case.status.can_transition_to(next) {
+        cases
+            .update_status_optimistic(case.id, case.version, next, None)
+            .await?;
+    } else {
+        warn!(
+            case_id = %case.id,
+            from = %case.status,
+            to = %next,
+            "skipping disallowed refund case state transition"
+        );
+    }
+    Ok(())
+}

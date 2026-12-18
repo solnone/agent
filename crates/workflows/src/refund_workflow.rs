@@ -7,7 +7,10 @@ use std::{
 };
 
 use agent::{AgentAnalysisInput, ConversationTurn, RefundIntentDecision, TurnRole};
-use domain::{ApprovalDecisionKind, EligibilityOutcome, Money, RefundCaseStatus};
+use domain::{
+    ApprovalDecisionKind, EligibilityOutcome, Money, RefundCaseStatus,
+    canonical_provider_idempotency_key,
+};
 use temporalio_common::RetryPolicy;
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::{
@@ -29,6 +32,7 @@ use crate::{
 
 const STANDARD_ACTIVITY_TIMEOUT_SECS: u64 = 30;
 const NOTIFY_ACTIVITY_TIMEOUT_SECS: u64 = 15;
+const MAX_PENDING_MESSAGES: usize = 32;
 
 /// Durable refund lifecycle workflow for one customer refund request.
 #[workflow]
@@ -89,7 +93,9 @@ impl RefundWorkflow {
         _ctx: &mut SyncWorkflowContext<Self>,
         msg: CustomerMessageSignal,
     ) {
-        if self.seen_event_ids.insert(msg.event_id.clone()) {
+        if self.pending_messages.len() < MAX_PENDING_MESSAGES
+            && self.seen_event_ids.insert(msg.event_id.clone())
+        {
             self.pending_messages.push_back(msg);
         }
     }
@@ -156,6 +162,7 @@ impl RefundWorkflow {
             sla_escalated: self.sla_escalated,
             clarification_turns: self.clarification_turns,
             reconcile_attempts: self.reconcile_attempts,
+            pending_message_count: self.pending_messages.len(),
             last_message: self.last_message.clone(),
         }
     }
@@ -225,6 +232,30 @@ impl RefundWorkflow {
                             });
                             notify_customer(ctx, &prompt).await?;
                         }
+                        HumanStepOutcome::EscalationTimedOut => {
+                            let reason = "escalated human approval timed out";
+                            mark_case_terminal(
+                                ctx,
+                                eval.case_id,
+                                RefundCaseStatus::FailedManualReview,
+                                reason,
+                            )
+                            .await?;
+                            let msg = format!(
+                                "您的訂單 {} 退款人工審核等候逾時，已轉入主管人工處理佇列。",
+                                eval.order_no
+                            );
+                            return finish_with_notification(
+                                ctx,
+                                RefundCaseStatus::FailedManualReview,
+                                Some(eval.case_id),
+                                Some(eval.order_no),
+                                None,
+                                &msg,
+                                reason.to_owned(),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -248,6 +279,7 @@ enum HumanStepOutcome {
     Approved,
     Rejected(Option<String>),
     RequestInfo(Option<String>),
+    EscalationTimedOut,
 }
 
 async fn collect_and_analyze_intent(
@@ -438,7 +470,12 @@ async fn wait_and_apply_human_decision(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     eval: &EvaluateCaseOutput,
 ) -> WorkflowResult<HumanStepOutcome> {
-    let sla_secs = ctx.state(|s| s.timings.approval_sla_secs);
+    let (sla_secs, escalated_timeout_secs) = ctx.state(|s| {
+        (
+            s.timings.approval_sla_secs,
+            s.timings.escalated_approval_timeout_secs,
+        )
+    });
     let task_id = eval.approval_task_id.ok_or_else(|| {
         ApplicationFailure::non_retryable(anyhow::anyhow!(
             "missing approval_task_id for human review case {}",
@@ -466,7 +503,14 @@ async fn wait_and_apply_human_decision(
             s.sla_escalated = true;
             s.phase = RefundCaseStatus::EscalatedApproval;
         });
-        ctx.wait_condition(|s| s.pending_decision.is_some()).await?;
+        let decided_after_escalation =
+            wait_condition_with_timeout(ctx, escalated_timeout_secs, |s| {
+                s.pending_decision.is_some()
+            })
+            .await?;
+        if !decided_after_escalation {
+            return Ok(HumanStepOutcome::EscalationTimedOut);
+        }
     }
 
     let (decision, apply_input) = ctx
@@ -517,7 +561,7 @@ async fn execute_and_reconcile_refund(
     eval: &EvaluateCaseOutput,
     reason: &str,
 ) -> WorkflowResult<RefundWorkflowOutput> {
-    let provider_idempotency_key = format!("wf-refund-{}", eval.case_id);
+    let provider_idempotency_key = canonical_provider_idempotency_key(eval.case_id);
     let timings = ctx.state(|s| s.timings.clone());
 
     for _attempt in 0..timings.max_payment_attempts.max(1) {
@@ -687,8 +731,18 @@ async fn finish_with_notification(
     customer_message: &str,
     summary: String,
 ) -> WorkflowResult<RefundWorkflowOutput> {
-    ctx.state_mut(|s| s.phase = phase);
-    notify_customer(ctx, customer_message).await?;
+    let has_queued = ctx.state_mut(|s| {
+        s.phase = phase;
+        !s.pending_messages.is_empty()
+    });
+    let final_message = if has_queued {
+        format!(
+            "{customer_message}\n\n（提醒：您剛才傳送的新訊息尚未進入本案處理，請重新發送一次訊息即可開啟新案件。）"
+        )
+    } else {
+        customer_message.to_owned()
+    };
+    notify_customer(ctx, &final_message).await?;
     Ok(RefundWorkflowOutput {
         final_status: phase,
         case_id,

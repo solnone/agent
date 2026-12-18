@@ -155,6 +155,47 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         model_to_domain(updated)
     }
 
+    async fn update_request_details(
+        &self,
+        id: Uuid,
+        order_id: Option<Uuid>,
+        requested_amount: Option<Money>,
+        reason: Option<String>,
+    ) -> Result<RefundCase, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case tx begin failed: {err}"))
+        })?;
+
+        let _existing = refund_cases::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case lock query failed: {err}"))
+            })?
+            .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+
+        let active = refund_cases::ActiveModel {
+            id: Set(id),
+            order_id: Set(order_id),
+            requested_minor: Set(requested_amount.map(Money::minor)),
+            currency: Set(requested_amount.map(|m| m.currency().as_str().to_owned())),
+            reason: Set(reason),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case details update failed: {err}"))
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund case commit failed: {err}"))
+        })?;
+
+        model_to_domain(updated)
+    }
+
     async fn count_recent_by_customer(
         &self,
         customer_line_id: &str,
@@ -173,7 +214,7 @@ impl RefundCaseRepository for PgRefundCaseRepository {
     }
 }
 
-fn model_to_domain(m: refund_cases::Model) -> Result<RefundCase, DomainError> {
+pub(crate) fn model_to_domain(m: refund_cases::Model) -> Result<RefundCase, DomainError> {
     let requested_amount = match (m.requested_minor, m.currency) {
         (Some(minor), Some(curr)) => Some(Money::new(minor, Currency::from_str(&curr)?)?),
         (None, None) => None,

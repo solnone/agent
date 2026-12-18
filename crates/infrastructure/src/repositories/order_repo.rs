@@ -134,7 +134,7 @@ impl OrderRepository for PgOrderRepository {
     }
 }
 
-fn model_to_domain(m: orders::Model) -> Result<Order, DomainError> {
+pub(crate) fn model_to_domain(m: orders::Model) -> Result<Order, DomainError> {
     let currency = Currency::from_str(&m.currency)?;
     Ok(Order {
         id: m.id,

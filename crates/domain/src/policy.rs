@@ -15,10 +15,14 @@ use crate::{
 pub struct RefundPolicyConfig {
     /// Maximum number of days since order creation within which refunds are allowed.
     pub refund_window_days: i64,
-    /// Refund amount (in minor units) at or above which human reviewer approval is required.
+    /// TWD refund amount (in minor units) at or above which human reviewer approval is required.
     pub human_review_threshold_minor: i64,
-    /// Refund amount (in minor units) at or above which finance approver sign-off is required.
+    /// TWD refund amount (in minor units) at or above which finance approver sign-off is required.
     pub finance_approval_threshold_minor: i64,
+    /// USD refund amount (in cents) at or above which human reviewer approval is required.
+    pub usd_human_review_threshold_minor: i64,
+    /// USD refund amount (in cents) at or above which finance approver sign-off is required.
+    pub usd_finance_approval_threshold_minor: i64,
     /// Customer refund count threshold that triggers manual review.
     pub frequent_refund_threshold: u32,
 }
@@ -29,7 +33,25 @@ impl Default for RefundPolicyConfig {
             refund_window_days: 14,
             human_review_threshold_minor: 3_000,
             finance_approval_threshold_minor: 20_000,
+            usd_human_review_threshold_minor: 10_000,
+            usd_finance_approval_threshold_minor: 60_000,
             frequent_refund_threshold: 3,
+        }
+    }
+}
+
+impl RefundPolicyConfig {
+    /// Returns `(human_review_threshold_minor, finance_approval_threshold_minor)` for `currency`.
+    pub const fn review_thresholds(&self, currency: crate::money::Currency) -> (i64, i64) {
+        match currency {
+            crate::money::Currency::Twd => (
+                self.human_review_threshold_minor,
+                self.finance_approval_threshold_minor,
+            ),
+            crate::money::Currency::Usd => (
+                self.usd_human_review_threshold_minor,
+                self.usd_finance_approval_threshold_minor,
+            ),
         }
     }
 }
@@ -137,18 +159,17 @@ pub fn evaluate_refund_eligibility(
     let mut triggers = Vec::new();
     let mut risk_level = RiskLevel::Low;
     let mut required_role: Option<UserRole> = None;
+    let (human_threshold, finance_threshold) = config.review_thresholds(order.currency());
 
-    if requested_amount.minor() >= config.finance_approval_threshold_minor {
+    if requested_amount.minor() >= finance_threshold {
         triggers.push(format!(
-            "amount {} meets high-value finance threshold ({})",
-            requested_amount, config.finance_approval_threshold_minor
+            "amount {requested_amount} meets high-value finance threshold ({finance_threshold})"
         ));
         risk_level = RiskLevel::Critical;
         required_role = Some(UserRole::FinanceApprover);
-    } else if requested_amount.minor() >= config.human_review_threshold_minor {
+    } else if requested_amount.minor() >= human_threshold {
         triggers.push(format!(
-            "amount {} meets manual review threshold ({})",
-            requested_amount, config.human_review_threshold_minor
+            "amount {requested_amount} meets manual review threshold ({human_threshold})"
         ));
         risk_level = RiskLevel::High;
         required_role = Some(UserRole::RefundReviewer);

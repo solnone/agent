@@ -147,7 +147,9 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
     }
 }
 
-fn model_to_domain(m: refund_transactions::Model) -> Result<RefundTransaction, DomainError> {
+pub(crate) fn model_to_domain(
+    m: refund_transactions::Model,
+) -> Result<RefundTransaction, DomainError> {
     let currency = Currency::from_str(&m.currency)?;
     Ok(RefundTransaction {
         id: m.id,

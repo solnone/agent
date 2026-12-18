@@ -21,7 +21,7 @@
 # 1. 複製環境變數範本（Windows PowerShell 亦可用 Copy-Item .env.example .env）
 cp .env.example .env
 
-# 2. 啟動 PostgreSQL 16 與 Temporal Server (Web UI: http://localhost:8080)
+# 2. 啟動 PostgreSQL (docker-compose.yml 使用 postgres:19-alpine) 與 Temporal Server (Web UI: http://localhost:8080)
 docker compose up -d --wait
 
 # 3. 程式碼格式、靜態分析與工作區測試（含混沌壓測）
@@ -35,7 +35,18 @@ cargo test -p infrastructure --test postgres_integration -- --ignored --nocaptur
 
 # 5. Criterion 熱路徑微基準測試
 cargo bench -p infrastructure --bench critical_paths -- --quick
+
+# 6. 建置生產用多階段容器映像（內含 refund-api 與 refund-worker）
+docker build -t refund-agent:latest .
+# 啟動 API: docker run --rm -p 3000:3000 --env-file .env refund-agent:latest
+# 啟動 Worker: docker run --rm --env-file .env refund-agent:latest /usr/local/bin/refund-worker
 ```
+
+## 生產環境設定與硬化設計重點
+
+- **金流介面切換**：透過 `PAYMENT_GATEWAY_PROVIDER=http` 與 `PAYMENT_GATEWAY_BASE_URL` / `PAYMENT_GATEWAY_API_KEY` 啟用 `HttpPaymentGateway`（預設 `mock` 供開發/測試）；API 與 Worker 共用同一份 `RefundExecutionService` 與 `refund-case-{case_id}` 冪等鍵，並在單一 DB Transaction 內完成原子結算。
+- **HTTP 與 Auth 防護**：掛載請求逾時（30s）、Gzip 壓縮、Panic 防護、`/api/v1/auth/login` 限流，以及即時查詢使用者啟用狀態與角色的 JWT 驗證。
+- **Workflow 與 AI 護欄**：`EscalatedApproval` 設有二次逾時保護、`REQUEST_INFO` 補件同步更新案件欄位、Cursor 分批驗證稽核鏈、`idempotency_keys` 定期過期清理，以及 LLM 呼叫逾時、歷史視窗裁剪與不安全歷史輪次隔離。
 
 ## 分階段實作進度
 

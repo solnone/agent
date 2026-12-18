@@ -6,7 +6,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use domain::{AuditLogEntry, RefundCase};
-use infrastructure::verify_audit_chain;
+use infrastructure::verify_audit_log_stream;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -19,7 +19,7 @@ use crate::{
     state::AppState,
 };
 
-const MAX_AUDIT_VERIFY_ENTRIES: u64 = 10_000;
+const AUDIT_VERIFY_BATCH_SIZE: u64 = 1_000;
 
 /// Serialized refund case returned by `GET /api/v1/cases/{case_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -124,6 +124,7 @@ pub struct WorkflowStatusResponse {
     pub sla_escalated: bool,
     pub clarification_turns: u32,
     pub reconcile_attempts: u32,
+    pub pending_message_count: usize,
     pub last_message: Option<String>,
 }
 
@@ -141,6 +142,7 @@ impl From<WorkflowStatusSnapshot> for WorkflowStatusResponse {
             sla_escalated: s.sla_escalated,
             clarification_turns: s.clarification_turns,
             reconcile_attempts: s.reconcile_attempts,
+            pending_message_count: s.pending_message_count,
             last_message: s.last_message,
         }
     }
@@ -268,25 +270,13 @@ pub async fn verify_audit_logs(
 ) -> Result<Json<AuditVerifyResponse>, ApiError> {
     require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
-    let entries = state
-        .audit_logs
-        .list_all_ordered(MAX_AUDIT_VERIFY_ENTRIES + 1)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-
-    if u64::try_from(entries.len()).unwrap_or(u64::MAX) > MAX_AUDIT_VERIFY_ENTRIES {
-        return Err(ApiError::new(
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "AUDIT_VERIFY_LIMIT_EXCEEDED",
-            format!("audit log exceeds single-pass verification limit of {MAX_AUDIT_VERIFY_ENTRIES} entries"),
-        )
-        .with_trace_id(&trace_id));
-    }
-
-    verify_audit_chain(&entries).map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let checked_entries =
+        verify_audit_log_stream(state.audit_logs.as_ref(), AUDIT_VERIFY_BATCH_SIZE)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     Ok(Json(AuditVerifyResponse {
         valid: true,
-        checked_entries: entries.len(),
+        checked_entries,
     }))
 }

@@ -183,7 +183,15 @@ async fn prepare_evaluating_case(
                 .await
                 .map_err(map_domain_error)?;
         }
-        return Ok(current);
+        return cases
+            .update_request_details(
+                current.id,
+                Some(order.id),
+                Some(amount),
+                Some(input.reason.clone()),
+            )
+            .await
+            .map_err(map_domain_error);
     }
 
     let case_no = deterministic_case_no(&input.run_id);

@@ -1,24 +1,28 @@
 //! Binary entrypoint for the Axum Business API server.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use api::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher, build_router,
-    state::AppState,
+    middleware::LoginRateLimiter, state::AppState,
 };
-use domain::RefundPolicyConfig;
+use chrono::Utc;
+use domain::{IdempotencyStore, RefundPolicyConfig};
 use infrastructure::{
-    AppConfig, AppEnvironment, JwtService, MockPaymentGateway, PgApprovalTaskRepository,
-    PgAuditLogRepository, PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundTransactionRepository, PgUserRepository, connect_database, init_tracing,
-    seed_demo_data,
+    AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
+    PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository, build_payment_gateway, connect_database,
+    init_tracing, seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
-use tokio::net::TcpListener;
-use tracing::info;
+use tokio::{net::TcpListener, sync::watch};
+use tracing::{info, warn};
 use workflows::connect_temporal_client;
+
+const IDEMPOTENCY_GC_INTERVAL_SECS: u64 = 900;
+const IDEMPOTENCY_GC_BATCH_LIMIT: u64 = 1_000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -69,21 +73,29 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(RecordingWorkflowDispatcher::new())
     };
 
+    let payment_gateway =
+        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
+    let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
+    let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
+    let gc_task = spawn_idempotency_gc_task(Arc::clone(&idempotency), gc_shutdown_rx);
+
     let state = AppState {
         users,
         orders,
         cases: Arc::new(PgRefundCaseRepository::new(db.clone())),
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
-        idempotency: Arc::new(PgIdempotencyStore::new(db.clone())),
+        settlement: Arc::new(PgRefundSettlementRepository::new(db.clone())),
+        idempotency,
         audit_logs: Arc::new(PgAuditLogRepository::new(db)),
-        payment_gateway: Arc::new(MockPaymentGateway::new()),
+        payment_gateway,
         workflow_dispatcher,
         jwt_service,
         policy: RefundPolicyConfig::default(),
         line_channel_secret: config.line_channel_secret,
         enable_line_simulator: config.enable_line_simulator,
         cors_allowed_origins: config.cors_allowed_origins,
+        login_rate_limiter: LoginRateLimiter::default(),
         metrics_handle: Some(metrics_handle),
     };
 
@@ -99,8 +111,41 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("refund-api server exited with error")?;
 
+    let _ = gc_shutdown_tx.send(true);
+    let _ = gc_task.await;
+
     info!("refund-api server shut down cleanly");
     Ok(())
+}
+
+fn spawn_idempotency_gc_task(
+    store: Arc<dyn IdempotencyStore>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(IDEMPOTENCY_GC_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip immediate startup tick so normal boot doesn't contend on cold connections.
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    match store.purge_expired(Utc::now(), IDEMPOTENCY_GC_BATCH_LIMIT).await {
+                        Ok(purged) if purged > 0 => {
+                            info!(purged, "purged expired idempotency keys");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "idempotency key purge failed");
+                        }
+                    }
+                }
+                _ = shutdown_rx.changed() => {
+                    break;
+                }
+            }
+        }
+    })
 }
 
 async fn shutdown_signal() {

@@ -2,6 +2,7 @@
 
 use agent::AgentError;
 use domain::{DomainError, GatewayError};
+use infrastructure::RefundExecutionError;
 use temporalio_sdk::{ApplicationFailure, activities::ActivityError};
 
 pub(super) fn non_retryable(msg: impl Into<String>) -> ActivityError {
@@ -37,6 +38,13 @@ pub(super) fn map_domain_error(err: DomainError) -> ActivityError {
             ActivityError::from(anyhow::anyhow!("transient infrastructure error: {msg}"))
         }
         other => non_retryable(other.to_string()),
+    }
+}
+
+pub(super) fn map_refund_execution_error(err: RefundExecutionError) -> ActivityError {
+    match err {
+        RefundExecutionError::Domain(domain_err) => map_domain_error(domain_err),
+        RefundExecutionError::Gateway(gw_err) => map_gateway_query_error(gw_err),
     }
 }
 

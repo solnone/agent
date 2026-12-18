@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::OnceLock};
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use domain::NewAuditLog;
 use infrastructure::PasswordService;
 use secrecy::SecretString;
@@ -68,7 +68,8 @@ fn dummy_password_hash() -> &'static str {
     request_body = LoginRequest,
     responses(
         (status = 200, description = "JWT issued", body = LoginResponse),
-        (status = 401, description = "Invalid credentials")
+        (status = 401, description = "Invalid credentials"),
+        (status = 429, description = "Too many login attempts")
     )
 )]
 pub async fn login(
@@ -76,6 +77,17 @@ pub async fn login(
     TraceId(trace_id): TraceId,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    let normalized_email = req.email.trim().to_ascii_lowercase();
+    if let Err(retry_after) = state.login_rate_limiter.check_and_record(&normalized_email) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many login attempts; please retry later",
+        )
+        .with_trace_id(&trace_id)
+        .with_retry_after(retry_after));
+    }
+
     let maybe_user = state
         .users
         .find_by_email(req.email.trim())

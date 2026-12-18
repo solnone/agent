@@ -15,6 +15,7 @@ pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry,
     IdempotencyRecord, IdempotencyStatus, NewAuditLog, Order, OrderStatus, RefundCase,
     RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+    canonical_provider_idempotency_key,
 };
 pub use money::{Currency, Money};
 pub use policy::{
@@ -25,7 +26,7 @@ pub use ports::{
     ApprovalTaskRepository, AuditLogRepository, CreateRefundCase, GatewayError, GatewayQueryResult,
     GatewayRefundRequest, GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore,
     LineNotifier, OrderRepository, PaymentGateway, RefundCaseRepository,
-    RefundTransactionRepository, UserRepository,
+    RefundSettlementRepository, RefundTransactionRepository, SettleRefundOutcome, UserRepository,
 };
 
 #[cfg(test)]
@@ -451,6 +452,70 @@ mod tests {
             EligibilityOutcome::EligibleNeedsHumanReview {
                 risk_level: RiskLevel::Medium,
                 required_role: UserRole::RefundReviewer,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn policy_uses_currency_specific_thresholds_for_usd() {
+        let cfg = RefundPolicyConfig::default();
+        let now = Utc::now();
+        let usd_order = Order {
+            id: Uuid::new_v4(),
+            order_no: "ORD-USD-1".to_owned(),
+            customer_line_id: "U-USD".to_owned(),
+            amount: Money::new(100_000, Currency::Usd).unwrap(),
+            refunded: Money::zero(Currency::Usd),
+            status: OrderStatus::Paid,
+            shipped_at: None,
+            created_at: now - Duration::days(1),
+            updated_at: now,
+        };
+
+        // $50.00 (5000 cents) -> AutoApprove under USD $100 threshold (even though >= 3000 TWD)
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(5_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleAutoApprove { .. }
+        ));
+
+        // $100.00 (10_000 cents) -> RefundReviewer
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(10_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleNeedsHumanReview {
+                risk_level: RiskLevel::High,
+                required_role: UserRole::RefundReviewer,
+                ..
+            }
+        ));
+
+        // $600.00 (60_000 cents) -> FinanceApprover
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(60_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleNeedsHumanReview {
+                risk_level: RiskLevel::Critical,
+                required_role: UserRole::FinanceApprover,
                 ..
             }
         ));

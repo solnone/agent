@@ -419,6 +419,12 @@ pub struct RefundTransaction {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Builds the single canonical payment gateway idempotency key for a refund case,
+/// ensuring API and Temporal worker paths share the exact same key.
+pub fn canonical_provider_idempotency_key(case_id: Uuid) -> String {
+    format!("refund-case-{case_id}")
+}
+
 /// Persisted immutable hash-chained audit entry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLogEntry {

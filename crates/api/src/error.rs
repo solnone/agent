@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use domain::{DomainError, GatewayError};
@@ -33,6 +33,7 @@ pub struct ApiError {
     pub message: String,
     pub trace_id: Option<String>,
     pub details: Option<serde_json::Value>,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -44,7 +45,15 @@ impl ApiError {
             message: message.into(),
             trace_id: None,
             details: None,
+            retry_after_secs: None,
         }
+    }
+
+    /// Attaches a `Retry-After` delay (in seconds) for `429` / `503` responses.
+    #[must_use]
+    pub const fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after_secs = Some(secs);
+        self
     }
 
     /// Attaches a request trace identifier to the error envelope.
@@ -160,7 +169,13 @@ impl IntoResponse for ApiError {
                 details: self.details,
             },
         };
-        (self.status, Json(envelope)).into_response()
+        let mut resp = (self.status, Json(envelope)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 
