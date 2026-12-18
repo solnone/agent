@@ -1177,3 +1177,132 @@ async fn line_webhook_skips_non_text_events_and_rejects_malformed_json() {
         .unwrap();
     assert_eq!(bad_json_st, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn orders_create_enforces_rbac_validation_and_conflicts() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    // Reviewer cannot create orders (403 Forbidden)
+    let (forbidden_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden_st, StatusCode::FORBIDDEN);
+
+    // Validation errors return 400 Bad Request
+    for bad_payload in [
+        json!({"order_no": "ORD-BAD-1", "customer_line_id": "U-NEW", "amount_minor": 0, "currency": "TWD"}),
+        json!({"order_no": "ORD-BAD-2", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD", "status": "UNKNOWN"}),
+        json!({"order_no": "ORD-BAD-3", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD", "status": "REFUNDED"}),
+        json!({"order_no": "   ", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD"}),
+    ] {
+        let (bad_st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/orders",
+            Some(&admin_tok),
+            &[],
+            Some(bad_payload),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+    }
+
+    // Admin creates a new order (201 Created)
+    let (created_st, created_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD",
+            "status": "SHIPPING"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created_st, StatusCode::CREATED);
+    assert_eq!(created_body["order_no"], "ORD-NEW-001");
+    assert_eq!(created_body["customer_line_id"], "U-NEW-CUST");
+    assert_eq!(created_body["amount_minor"], 2500);
+    assert_eq!(created_body["remaining_refundable_minor"], 2500);
+    assert_eq!(created_body["status"], "SHIPPING");
+
+    // Duplicate order_no returns 409 Conflict
+    let (dup_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn orders_list_returns_customer_orders_and_validates_query() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let (list_st, list_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=U-DEMO-CUSTOMER",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_st, StatusCode::OK);
+    let list_arr = list_body.as_array().unwrap();
+    assert_eq!(list_arr.len(), 3);
+
+    let (empty_q_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=%20",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_q_st, StatusCode::BAD_REQUEST);
+}

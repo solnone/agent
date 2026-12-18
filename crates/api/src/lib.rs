@@ -46,6 +46,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ops", get(ops::ops_dashboard))
         .route("/webhooks/line", post(webhooks::line_webhook))
         .route("/api/v1/auth/login", post(auth::login))
+        .route(
+            "/api/v1/orders",
+            get(orders::list_orders).post(orders::create_order),
+        )
         .route("/api/v1/orders/{order_no}", get(orders::get_order))
         .route(
             "/api/v1/orders/{order_no}/eligibility",
