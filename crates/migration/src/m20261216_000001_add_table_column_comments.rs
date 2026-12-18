@@ -20,7 +20,7 @@ const TABLE_COMMENTS: &[TableComments] = &[
             ("password_hash", "Argon2id password hash"),
             (
                 "role",
-                "Authorization role (e.g. operator, approver, admin)",
+                "Authorization role (CUSTOMER_SUPPORT|REFUND_REVIEWER|FINANCE_APPROVER|AUDITOR|ADMIN|SERVICE_ACCOUNT)",
             ),
             ("is_active", "Whether the account is enabled for login"),
             ("created_at", "Record creation timestamp (UTC)"),
@@ -67,7 +67,7 @@ const TABLE_COMMENTS: &[TableComments] = &[
             ("status", "Current refund case state"),
             (
                 "risk_level",
-                "Evaluated risk level (e.g. low, medium, high)",
+                "Evaluated risk level (LOW|MEDIUM|HIGH|CRITICAL)",
             ),
             (
                 "initiator_user_id",
@@ -90,7 +90,7 @@ const TABLE_COMMENTS: &[TableComments] = &[
             ),
             (
                 "status",
-                "Approval task status (e.g. pending, approved, rejected, expired)",
+                "Approval task status (PENDING|APPROVED|REJECTED|INFO_REQUESTED|ESCALATED)",
             ),
             (
                 "decided_by",
@@ -158,7 +158,7 @@ const TABLE_COMMENTS: &[TableComments] = &[
                 "request_hash",
                 "SHA-256 hash of the canonical request payload",
             ),
-            ("status", "Processing status (e.g. in_progress, completed)"),
+            ("status", "Processing status (IN_PROGRESS|COMPLETED)"),
             ("response_status", "Cached HTTP status code"),
             ("response_body", "Cached JSON response payload"),
             (
@@ -184,7 +184,7 @@ const TABLE_COMMENTS: &[TableComments] = &[
             ("entity_id", "Target entity identifier"),
             (
                 "actor_type",
-                "Actor category (e.g. user, system, customer, workflow)",
+                "Actor category (CUSTOMER|LLM_AGENT|WORKFLOW|SYSTEM|HUMAN)",
             ),
             ("actor_id", "Identifier of the actor performing the action"),
             ("action", "Audited action name"),

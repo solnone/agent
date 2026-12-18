@@ -24,13 +24,12 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, webhooks},
-    middleware::trace_and_security_headers,
+    middleware::{record_http_metrics, trace_and_security_headers},
     openapi::ApiDoc,
-    state::AppState,
 };
 
 pub use handlers::health::HealthResponse;
-pub use state::{AppState as ApiState, InMemoryTestContext};
+pub use state::{AppState, InMemoryTestContext};
 pub use workflow_port::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher,
 };
@@ -77,8 +76,7 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/audit-logs/verify",
             get(cases_audit::verify_audit_logs),
-        )
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", ApiDoc::openapi()));
+        );
 
     if state.enable_line_simulator {
         router = router.route(
@@ -87,9 +85,16 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
 
+    let mut openapi = ApiDoc::openapi();
+    if !state.enable_line_simulator {
+        openapi.paths.paths.remove("/dev/line-simulator/send");
+    }
+
     let cors = build_cors_layer(&state.cors_allowed_origins);
 
     router
+        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi))
+        .route_layer(from_fn(record_http_metrics))
         .layer(from_fn(trace_and_security_headers))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(cors)
@@ -100,7 +105,9 @@ pub fn build_router(state: AppState) -> Router {
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
     let parsed_origins: Vec<HeaderValue> = allowed_origins
         .iter()
-        .filter_map(|origin| HeaderValue::from_str(origin.trim()).ok())
+        .map(|origin| origin.trim())
+        .filter(|origin| !origin.is_empty())
+        .filter_map(|origin| HeaderValue::from_str(origin).ok())
         .collect();
 
     let layer = CorsLayer::new()

@@ -8,7 +8,7 @@ use domain::{DomainError, User, UserRepository, UserRole};
 use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
 use uuid::Uuid;
 
-use crate::entities::users;
+use crate::{entities::users, repositories::map_insert_err};
 
 /// `SeaORM`-backed `UserRepository`.
 #[derive(Clone)]
@@ -64,7 +64,7 @@ impl UserRepository for PgUserRepository {
         let inserted = active
             .insert(&self.db)
             .await
-            .map_err(|err| DomainError::Conflict(format!("failed to create user: {err}")))?;
+            .map_err(|err| map_insert_err("failed to create user", &err))?;
 
         model_to_domain(inserted)
     }

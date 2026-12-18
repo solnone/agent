@@ -13,7 +13,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::refund_transactions;
+use crate::{entities::refund_transactions, repositories::map_insert_err};
 
 /// `SeaORM`-backed `RefundTransactionRepository`.
 #[derive(Clone)]
@@ -52,9 +52,10 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
             updated_at: Set(now),
         };
 
-        let inserted = active.insert(&self.db).await.map_err(|err| {
-            DomainError::Conflict(format!("failed to create pending refund tx: {err}"))
-        })?;
+        let inserted = active
+            .insert(&self.db)
+            .await
+            .map_err(|err| map_insert_err("failed to create pending refund tx", &err))?;
 
         model_to_domain(inserted)
     }
@@ -127,6 +128,8 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
         }
         if let Some(reason) = failure_reason {
             active.failure_reason = Set(Some(reason));
+        } else if validated == RefundTxStatus::Succeeded {
+            active.failure_reason = Set(None);
         }
         if let Some(ts) = reconciled_at {
             active.last_reconciled_at = Set(Some(ts.fixed_offset()));

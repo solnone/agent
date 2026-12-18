@@ -11,3 +11,14 @@ pub use order_repo::PgOrderRepository;
 pub use refund_case_repo::PgRefundCaseRepository;
 pub use refund_tx_repo::PgRefundTransactionRepository;
 pub use user_repo::PgUserRepository;
+
+pub(crate) fn map_insert_err(context: &str, err: &sea_orm::DbErr) -> domain::DomainError {
+    if matches!(
+        err.sql_err(),
+        Some(sea_orm::SqlErr::UniqueConstraintViolation(_))
+    ) {
+        domain::DomainError::Conflict(format!("{context}: {err}"))
+    } else {
+        domain::DomainError::Infrastructure(format!("{context}: {err}"))
+    }
+}

@@ -14,7 +14,7 @@ use infrastructure::{
 use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
 #[tokio::main]
@@ -30,10 +30,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to run SeaORM database migrations")?;
 
-    let users = Arc::new(PgUserRepository::new(db.clone()));
     let orders = Arc::new(PgOrderRepository::new(db.clone()));
     if config.app_env == AppEnvironment::Development {
-        seed_demo_data(users.as_ref(), orders.as_ref())
+        let users = PgUserRepository::new(db.clone());
+        seed_demo_data(&users, orders.as_ref())
             .await
             .context("failed to seed development demo data")?;
         info!("development demo users and orders seeded for worker");
@@ -60,6 +60,11 @@ async fn main() -> anyhow::Result<()> {
         .trim()
         .is_empty()
     {
+        if config.app_env == AppEnvironment::Production {
+            warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
+            );
+        }
         Arc::new(MockLineNotifier::new())
     } else {
         Arc::new(
@@ -67,6 +72,10 @@ async fn main() -> anyhow::Result<()> {
                 .context("failed to initialize LINE HTTP notifier")?,
         )
     };
+
+    if config.app_env == AppEnvironment::Production {
+        warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
+    }
 
     let activities = RefundActivities {
         agent,
@@ -97,11 +106,11 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown = worker.shutdown_handle();
     tokio::spawn(async move {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            error!(error = %err, "failed to install Ctrl+C signal handler");
+        if let Err(err) = wait_for_shutdown_signal().await {
+            error!(error = %err, "failed to listen for shutdown signal");
             return;
         }
-        info!("Ctrl+C received, initiating graceful Temporal worker shutdown");
+        info!("shutdown signal received, initiating graceful Temporal worker shutdown");
         shutdown();
     });
 
@@ -120,4 +129,20 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

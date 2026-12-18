@@ -211,6 +211,24 @@ async fn prepare_evaluating_case(
         .map_err(map_domain_error)
 }
 
+const DEFAULT_APPROVAL_SLA_SECS: i64 = 14_400;
+
+async fn ensure_case_status(
+    cases: &Arc<dyn RefundCaseRepository>,
+    case: &RefundCase,
+    already_at: &[RefundCaseStatus],
+    target: RefundCaseStatus,
+    risk_level: Option<RiskLevel>,
+) -> Result<RefundCase, ActivityError> {
+    if already_at.contains(&case.status) {
+        return Ok(case.clone());
+    }
+    cases
+        .update_status_optimistic(case.id, case.version, target, risk_level)
+        .await
+        .map_err(map_domain_error)
+}
+
 async fn finalize_evaluation_state(
     act: &RefundActivities,
     input: &EvaluateCaseInput,
@@ -220,19 +238,14 @@ async fn finalize_evaluation_state(
 ) -> Result<(RefundCase, Option<Uuid>, String), ActivityError> {
     match eligibility {
         EligibilityOutcome::EligibleAutoApprove { risk_level, .. } => {
-            let updated = if case.status == RefundCaseStatus::RefundExecuting {
-                case.clone()
-            } else {
-                act.cases
-                    .update_status_optimistic(
-                        case.id,
-                        case.version,
-                        RefundCaseStatus::RefundExecuting,
-                        Some(*risk_level),
-                    )
-                    .await
-                    .map_err(map_domain_error)?
-            };
+            let updated = ensure_case_status(
+                &act.cases,
+                case,
+                &[RefundCaseStatus::RefundExecuting],
+                RefundCaseStatus::RefundExecuting,
+                Some(*risk_level),
+            )
+            .await?;
             Ok((
                 updated,
                 None,
@@ -247,22 +260,17 @@ async fn finalize_evaluation_state(
             required_role,
             reasons,
         } => {
-            let updated = if matches!(
-                case.status,
-                RefundCaseStatus::PendingHumanApproval | RefundCaseStatus::EscalatedApproval
-            ) {
-                case.clone()
-            } else {
-                act.cases
-                    .update_status_optimistic(
-                        case.id,
-                        case.version,
-                        RefundCaseStatus::PendingHumanApproval,
-                        Some(*risk_level),
-                    )
-                    .await
-                    .map_err(map_domain_error)?
-            };
+            let updated = ensure_case_status(
+                &act.cases,
+                case,
+                &[
+                    RefundCaseStatus::PendingHumanApproval,
+                    RefundCaseStatus::EscalatedApproval,
+                ],
+                RefundCaseStatus::PendingHumanApproval,
+                Some(*risk_level),
+            )
+            .await?;
             let task_id =
                 ensure_open_approval_task(act, input, &updated, *required_role, reasons, now)
                     .await?;
@@ -277,19 +285,14 @@ async fn finalize_evaluation_state(
             ))
         }
         EligibilityOutcome::Ineligible { reason, .. } => {
-            let updated = if case.status == RefundCaseStatus::AutoRejected {
-                case.clone()
-            } else {
-                act.cases
-                    .update_status_optimistic(
-                        case.id,
-                        case.version,
-                        RefundCaseStatus::AutoRejected,
-                        None,
-                    )
-                    .await
-                    .map_err(map_domain_error)?
-            };
+            let updated = ensure_case_status(
+                &act.cases,
+                case,
+                &[RefundCaseStatus::AutoRejected],
+                RefundCaseStatus::AutoRejected,
+                None,
+            )
+            .await?;
             Ok((
                 updated,
                 None,
@@ -316,7 +319,7 @@ async fn ensure_open_approval_task(
         return Ok(existing_task.id);
     }
 
-    let sla_secs = i64::try_from(input.approval_sla_secs).unwrap_or(14_400);
+    let sla_secs = i64::try_from(input.approval_sla_secs).unwrap_or(DEFAULT_APPROVAL_SLA_SECS);
     let task = act
         .approvals
         .create(
@@ -348,8 +351,8 @@ fn deterministic_case_no(run_id: &str) -> String {
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .take(16)
-        .collect::<String>()
-        .to_ascii_uppercase();
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
     if suffix.is_empty() {
         "RC-UNKNOWN".to_owned()
     } else {

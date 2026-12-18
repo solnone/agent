@@ -316,6 +316,7 @@ async fn verify_immutable_audit_chain(db: &DatabaseConnection, order_id: Uuid) -
 
     let all_entries = audit_repo.list_all_ordered(10_000).await?;
     verify_audit_chain(&all_entries)?;
+    assert!(all_entries.iter().any(|e| e.id == e1.id));
 
     let tamper_res = db
         .execute_raw(Statement::from_sql_and_values(

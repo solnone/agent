@@ -7,16 +7,15 @@ use api::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher, build_router,
     state::AppState,
 };
-use domain::{LineNotifier, RefundPolicyConfig};
+use domain::RefundPolicyConfig;
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, JwtService, MockLineNotifier, MockPaymentGateway,
-    PgApprovalTaskRepository, PgAuditLogRepository, PgIdempotencyStore, PgOrderRepository,
-    PgRefundCaseRepository, PgRefundTransactionRepository, PgUserRepository, connect_database,
-    init_tracing, seed_demo_data,
+    AppConfig, AppEnvironment, JwtService, MockPaymentGateway, PgApprovalTaskRepository,
+    PgAuditLogRepository, PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository,
+    PgRefundTransactionRepository, PgUserRepository, connect_database, init_tracing,
+    seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
-use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 use tracing::info;
 use workflows::connect_temporal_client;
@@ -46,20 +45,6 @@ async fn main() -> anyhow::Result<()> {
             .context("failed to seed development demo data")?;
         info!("development demo users and orders seeded");
     }
-
-    let line_notifier: Arc<dyn LineNotifier> = if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
-    {
-        Arc::new(MockLineNotifier::new())
-    } else {
-        Arc::new(
-            HttpLineNotifier::new(config.line_channel_access_token.clone())
-                .context("failed to initialize LINE HTTP notifier")?,
-        )
-    };
 
     let jwt_service =
         JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
@@ -93,7 +78,6 @@ async fn main() -> anyhow::Result<()> {
         idempotency: Arc::new(PgIdempotencyStore::new(db.clone())),
         audit_logs: Arc::new(PgAuditLogRepository::new(db)),
         payment_gateway: Arc::new(MockPaymentGateway::new()),
-        line_notifier,
         workflow_dispatcher,
         jwt_service,
         policy: RefundPolicyConfig::default(),
@@ -120,7 +104,33 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn shutdown_signal() {
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        tracing::error!(error = %err, "failed to install Ctrl+C signal handler");
+    #[cfg(unix)]
+    {
+        let mut sigterm = match tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to install SIGTERM signal handler");
+                if let Err(ctrl_err) = tokio::signal::ctrl_c().await {
+                    tracing::error!(error = %ctrl_err, "failed to install Ctrl+C signal handler");
+                }
+                return;
+            }
+        };
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                if let Err(err) = res {
+                    tracing::error!(error = %err, "failed to install Ctrl+C signal handler");
+                }
+            }
+            _ = sigterm.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %err, "failed to install Ctrl+C signal handler");
+        }
     }
 }

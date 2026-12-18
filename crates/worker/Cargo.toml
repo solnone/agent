@@ -16,7 +16,6 @@ domain.workspace = true
 infrastructure.workspace = true
 migration.workspace = true
 secrecy.workspace = true
-temporalio-client.workspace = true
 temporalio-sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true

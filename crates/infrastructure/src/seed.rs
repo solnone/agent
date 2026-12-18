@@ -35,7 +35,7 @@ pub async fn seed_demo_data(
 
     for (email, password, role) in demo_users {
         if users.find_by_email(email).await?.is_none() {
-            let hash = PasswordService::hash_password(&SecretString::from(password.to_owned()))?;
+            let hash = PasswordService::hash_password(&SecretString::from(password))?;
             match users.create(email, &hash, role).await {
                 Ok(_) | Err(DomainError::Conflict(_)) => {}
                 Err(err) => return Err(err),

@@ -43,7 +43,7 @@ pub(super) async fn run_execute_refund_payment(
     };
 
     match act.payment_gateway.execute_refund(gw_req).await {
-        Ok(resp) => handle_gateway_success(act, &case, &order, &pending_tx, resp, input).await,
+        Ok(resp) => handle_gateway_success(act, &case, &pending_tx, resp, input).await,
         Err(GatewayError::TimeoutUnknownOutcome(msg)) => {
             handle_gateway_timeout(act, &case, &pending_tx, &msg, input).await
         }
@@ -169,7 +169,6 @@ async fn finalize_succeeded_refund_ledger(
 async fn handle_gateway_success(
     act: &RefundActivities,
     case: &RefundCase,
-    order: &Order,
     pending_tx: &RefundTransaction,
     resp: GatewayRefundResponse,
     input: &ExecuteRefundActivityInput,
@@ -186,13 +185,11 @@ async fn handle_gateway_success(
         )
         .await
         .map_err(map_domain_error)?;
-    let _ = order;
     finalize_succeeded_refund_ledger(act, case, input.amount).await?;
-    let fresh_case = load_case(&act.cases, case.id).await?;
     append_case_audit(
         &act.audit_logs,
         &input.trace_id,
-        &fresh_case,
+        case,
         "REFUND_EXECUTED_SUCCEEDED",
         json!({
             "tx_id": updated_tx.id,
@@ -216,8 +213,7 @@ async fn handle_gateway_timeout(
     msg: &str,
     input: &ExecuteRefundActivityInput,
 ) -> Result<ExecuteRefundActivityOutput, ActivityError> {
-    let _ = act
-        .refund_txs
+    act.refund_txs
         .update_status(
             pending_tx.id,
             RefundTxStatus::UnknownTimeout,
@@ -256,8 +252,7 @@ async fn handle_gateway_decline(
     reason: &str,
     input: &ExecuteRefundActivityInput,
 ) -> Result<ExecuteRefundActivityOutput, ActivityError> {
-    let _ = act
-        .refund_txs
+    act.refund_txs
         .update_status(
             pending_tx.id,
             RefundTxStatus::Failed,
@@ -309,11 +304,10 @@ async fn finalize_reconcile_succeeded(
         .await
         .map_err(map_domain_error)?;
     finalize_succeeded_refund_ledger(act, case, tx.amount).await?;
-    let fresh_case = load_case(&act.cases, case.id).await?;
     append_case_audit(
         &act.audit_logs,
         &input.trace_id,
-        &fresh_case,
+        case,
         "REFUND_RECONCILED_CONFIRMED_SUCCEEDED",
         json!({ "tx_id": tx.id, "provider_tx_id": provider_tx_id }),
     )

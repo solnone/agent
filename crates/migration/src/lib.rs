@@ -10,7 +10,7 @@ mod m20261215_000001_create_core_tables;
 mod m20261215_000002_relax_refund_case_workflow_id_unique;
 mod m20261216_000001_add_table_column_comments;
 
-const MIGRATION_LOCK_KEY: i64 = 918_273_645;
+const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(918273645);";
 
 /// Workspace migration registry.
 pub struct Migrator;
@@ -21,10 +21,7 @@ pub struct Migrator;
 /// against a newly provisioned database.
 pub async fn run_locked_migrations(db: &DatabaseConnection) -> Result<(), DbErr> {
     let tx = db.begin().await?;
-    tx.execute_unprepared(&format!(
-        "SELECT pg_advisory_xact_lock({MIGRATION_LOCK_KEY});"
-    ))
-    .await?;
+    tx.execute_unprepared(MIGRATION_LOCK_SQL).await?;
     Migrator::up(&tx, None).await?;
     tx.commit().await
 }
@@ -45,7 +42,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrator_registers_core_migration() {
+    fn migrator_registers_all_migrations() {
         assert_eq!(Migrator::migrations().len(), 3);
     }
 }

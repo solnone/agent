@@ -3,8 +3,8 @@
 use std::future::Future;
 
 use axum::{
-    extract::{FromRequestParts, Request},
-    http::{HeaderName, HeaderValue, header},
+    extract::{FromRequestParts, MatchedPath, Request},
+    http::{HeaderMap, HeaderName, HeaderValue, header},
     middleware::Next,
     response::Response,
 };
@@ -15,6 +15,16 @@ use uuid::Uuid;
 use crate::{error::ApiError, state::AppState};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const MAX_TRACE_ID_LEN: usize = 128;
+
+fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
+    headers
+        .get(&X_REQUEST_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TRACE_ID_LEN)
+        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned)
+}
 
 /// Request trace identifier extracted from `x-request-id` or generated per request.
 #[derive(Debug, Clone)]
@@ -30,17 +40,11 @@ where
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        let value = if let Some(existing) = parts.extensions.get::<Self>() {
-            existing.clone()
-        } else {
-            let id = parts
-                .headers
-                .get(&X_REQUEST_ID)
-                .and_then(|v| v.to_str().ok())
-                .filter(|s| !s.trim().is_empty())
-                .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-            Self(id)
-        };
+        let value = parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .unwrap_or_else(|| Self(extract_or_generate_trace_id(&parts.headers)));
         std::future::ready(Ok(value))
     }
 }
@@ -64,10 +68,10 @@ fn extract_authenticated_user(
     parts: &axum::http::request::Parts,
     state: &AppState,
 ) -> Result<AuthenticatedUser, ApiError> {
-    let trace_id = parts
-        .extensions
-        .get::<TraceId>()
-        .map_or_else(|| "unknown".to_owned(), |t| t.0.clone());
+    let trace_id = parts.extensions.get::<TraceId>().map_or_else(
+        || extract_or_generate_trace_id(&parts.headers),
+        |t| t.0.clone(),
+    );
 
     let auth_header = parts
         .headers
@@ -78,9 +82,9 @@ fn extract_authenticated_user(
         })?;
 
     let token = auth_header
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_header.strip_prefix("bearer "))
-        .map(str::trim)
+        .split_once(' ')
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, tok)| tok.trim())
         .filter(|t| !t.is_empty())
         .ok_or_else(|| ApiError::unauthorized("expected Bearer token").with_trace_id(&trace_id))?;
 
@@ -108,30 +112,39 @@ pub fn require_role(
     .with_trace_id(trace_id))
 }
 
-/// Middleware attaching `x-request-id`, hardened HTTP security headers, and request counters.
-pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Response {
-    let trace_id = req
-        .headers()
-        .get(&X_REQUEST_ID)
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.trim().is_empty())
-        .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned);
-
+/// Route-layer middleware recording Prometheus request counters keyed by matched route template.
+pub async fn record_http_metrics(req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_owned();
-    let path = req.uri().path().to_owned();
-    req.extensions_mut().insert(TraceId(trace_id.clone()));
+    let matched_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("UNMATCHED", MatchedPath::as_str)
+        .to_owned();
 
-    let mut response = next.run(req).await;
+    let response = next.run(req).await;
     let status = response.status().as_u16().to_string();
-    let is_sensitive_path = path.starts_with("/api/") || path.starts_with("/webhooks/");
 
     metrics::counter!(
         "http_requests_total",
         "method" => method,
-        "path" => path,
+        "path" => matched_path,
         "status" => status
     )
     .increment(1);
+
+    response
+}
+
+/// Middleware attaching `x-request-id` and hardened HTTP security headers.
+pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Response {
+    let trace_id = extract_or_generate_trace_id(req.headers());
+    let is_sensitive_path = {
+        let raw_path = req.uri().path();
+        raw_path.starts_with("/api/") || raw_path.starts_with("/webhooks/")
+    };
+    req.extensions_mut().insert(TraceId(trace_id.clone()));
+
+    let mut response = next.run(req).await;
 
     let headers = response.headers_mut();
     if let Ok(val) = HeaderValue::from_str(&trace_id) {
@@ -247,6 +260,7 @@ mod tests {
 
         // Lowercase "bearer <valid_jwt>" -> 200
         let ok = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/check")
@@ -257,5 +271,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok.status(), StatusCode::OK);
+
+        // Uppercase "BEARER <valid_jwt>" -> 200 (case-insensitive per RFC 9110)
+        let ok_upper = app
+            .oneshot(
+                Request::builder()
+                    .uri("/check")
+                    .header(header::AUTHORIZATION, format!("BEARER {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_upper.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn extract_or_generate_trace_id_trims_and_bounds_length() {
+        let mut headers = HeaderMap::new();
+        headers.insert(X_REQUEST_ID, HeaderValue::from_static("  req-123  "));
+        assert_eq!(extract_or_generate_trace_id(&headers), "req-123");
+
+        let oversized = "x".repeat(MAX_TRACE_ID_LEN + 1);
+        headers.insert(X_REQUEST_ID, HeaderValue::from_str(&oversized).unwrap());
+        let generated = extract_or_generate_trace_id(&headers);
+        assert_ne!(generated, oversized);
+        assert!(Uuid::parse_str(&generated).is_ok());
     }
 }

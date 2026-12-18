@@ -45,6 +45,19 @@ pub enum IneligibilityCode {
     RefundWindowExpired,
 }
 
+impl IneligibilityCode {
+    /// Canonical uppercase string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidAmount => "INVALID_AMOUNT",
+            Self::CurrencyMismatch => "CURRENCY_MISMATCH",
+            Self::OrderStatusNotRefundable => "ORDER_STATUS_NOT_REFUNDABLE",
+            Self::ExceedsRefundableBalance => "EXCEEDS_REFUNDABLE_BALANCE",
+            Self::RefundWindowExpired => "REFUND_WINDOW_EXPIRED",
+        }
+    }
+}
+
 /// Deterministic outcome of evaluating refund eligibility and risk rules.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EligibilityOutcome {
@@ -109,8 +122,9 @@ pub fn evaluate_refund_eligibility(
         });
     }
 
-    let age_days = (now - order.created_at).num_days();
-    if age_days > config.refund_window_days {
+    let age = now - order.created_at;
+    if age > chrono::Duration::days(config.refund_window_days) {
+        let age_days = age.num_days();
         return Ok(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::RefundWindowExpired,
             reason: format!(
@@ -136,7 +150,7 @@ pub fn evaluate_refund_eligibility(
             "amount {} meets manual review threshold ({})",
             requested_amount, config.human_review_threshold_minor
         ));
-        risk_level = risk_level.max(RiskLevel::High);
+        risk_level = RiskLevel::High;
         required_role = Some(UserRole::RefundReviewer);
     }
 
@@ -146,9 +160,7 @@ pub fn evaluate_refund_eligibility(
             order.status
         ));
         risk_level = risk_level.max(RiskLevel::High);
-        if required_role.is_none() {
-            required_role = Some(UserRole::RefundReviewer);
-        }
+        required_role.get_or_insert(UserRole::RefundReviewer);
     }
 
     if customer_recent_refund_count >= config.frequent_refund_threshold {
@@ -157,9 +169,7 @@ pub fn evaluate_refund_eligibility(
             config.frequent_refund_threshold
         ));
         risk_level = risk_level.max(RiskLevel::Medium);
-        if required_role.is_none() {
-            required_role = Some(UserRole::RefundReviewer);
-        }
+        required_role.get_or_insert(UserRole::RefundReviewer);
     }
 
     if let Some(role) = required_role {

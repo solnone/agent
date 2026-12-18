@@ -3,14 +3,13 @@
 use std::sync::Arc;
 
 use domain::{
-    ApprovalTaskRepository, AuditLogRepository, IdempotencyStore, LineNotifier, OrderRepository,
-    PaymentGateway, RefundCaseRepository, RefundPolicyConfig, RefundTransactionRepository,
-    UserRepository,
+    ApprovalTaskRepository, AuditLogRepository, IdempotencyStore, OrderRepository, PaymentGateway,
+    RefundCaseRepository, RefundPolicyConfig, RefundTransactionRepository, UserRepository,
 };
 use infrastructure::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryIdempotencyStore,
     InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository,
-    InMemoryUserRepository, JwtService, MockLineNotifier, MockPaymentGateway,
+    InMemoryUserRepository, JwtService, MockPaymentGateway,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -28,7 +27,6 @@ pub struct AppState {
     pub idempotency: Arc<dyn IdempotencyStore>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
-    pub line_notifier: Arc<dyn LineNotifier>,
     pub workflow_dispatcher: Arc<dyn WorkflowDispatcher>,
     pub jwt_service: JwtService,
     pub policy: RefundPolicyConfig,
@@ -49,7 +47,6 @@ pub struct InMemoryTestContext {
     pub idempotency: InMemoryIdempotencyStore,
     pub audit_logs: InMemoryAuditLogRepository,
     pub payment_gateway: MockPaymentGateway,
-    pub line_notifier: MockLineNotifier,
     pub workflow_dispatcher: RecordingWorkflowDispatcher,
 }
 
@@ -68,7 +65,6 @@ impl AppState {
         let idempotency = InMemoryIdempotencyStore::new();
         let audit_logs = InMemoryAuditLogRepository::new();
         let payment_gateway = MockPaymentGateway::new();
-        let line_notifier = MockLineNotifier::new();
         let workflow_dispatcher = RecordingWorkflowDispatcher::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
 
@@ -81,7 +77,6 @@ impl AppState {
             idempotency: Arc::new(idempotency.clone()),
             audit_logs: Arc::new(audit_logs.clone()),
             payment_gateway: Arc::new(payment_gateway.clone()),
-            line_notifier: Arc::new(line_notifier.clone()),
             workflow_dispatcher: Arc::new(workflow_dispatcher.clone()),
             jwt_service,
             policy: RefundPolicyConfig::default(),
@@ -101,7 +96,6 @@ impl AppState {
             idempotency,
             audit_logs,
             payment_gateway,
-            line_notifier,
             workflow_dispatcher,
         })
     }

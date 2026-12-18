@@ -5,7 +5,7 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod db;
-pub mod entities;
+pub(crate) mod entities;
 pub mod idempotency;
 pub mod in_memory;
 pub mod line;
@@ -631,8 +631,6 @@ mod tests {
         assert_eq!(updated.version, 2);
         assert_eq!(updated.risk_level, RiskLevel::High);
 
-        // Ensure distinct created_at timestamps on Windows before querying latest by workflow_id.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let c2 = cases
             .create(sample_case_input(
                 "RC-2",

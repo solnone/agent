@@ -20,7 +20,8 @@ use uuid::Uuid;
 use crate::types::{
     AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, EscalateApprovalInput,
     EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput, ExecuteRefundActivityOutput,
-    NotifyCustomerInput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+    MarkCaseTerminalInput, NotifyCustomerInput, ReconcileRefundActivityInput,
+    ReconcileRefundActivityOutput,
 };
 
 use errors::{map_agent_error, map_domain_error, non_retryable};
@@ -126,6 +127,46 @@ impl RefundActivities {
             .await
             .map_err(map_domain_error)
     }
+
+    /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
+    #[activity]
+    pub async fn mark_case_terminal(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: MarkCaseTerminalInput,
+    ) -> Result<(), ActivityError> {
+        let case = load_case(&self.cases, input.case_id).await?;
+        if case.status == input.target_status {
+            return Ok(());
+        }
+        if !case.status.can_transition_to(input.target_status) {
+            warn!(
+                case_id = %case.id,
+                from = %case.status,
+                to = %input.target_status,
+                "skipping disallowed terminal case transition"
+            );
+            return Ok(());
+        }
+        let updated = self
+            .cases
+            .update_status_optimistic(case.id, case.version, input.target_status, None)
+            .await
+            .map_err(map_domain_error)?;
+
+        append_case_audit(
+            &self.audit_logs,
+            &input.trace_id,
+            &updated,
+            "CASE_MARKED_TERMINAL",
+            serde_json::json!({
+                "target_status": input.target_status.as_str(),
+                "reason": input.reason,
+            }),
+        )
+        .await;
+        Ok(())
+    }
 }
 
 pub(super) async fn load_order_by_no(
@@ -163,6 +204,13 @@ pub(super) async fn transition_case_if_allowed(
             .update_status_optimistic(case.id, case.version, next, None)
             .await
             .map_err(map_domain_error)?;
+    } else {
+        warn!(
+            case_id = %case.id,
+            from = %case.status,
+            to = %next,
+            "skipping disallowed refund case state transition"
+        );
     }
     Ok(())
 }
@@ -174,7 +222,7 @@ pub(super) async fn append_case_audit(
     action: &str,
     payload_json: serde_json::Value,
 ) {
-    let _ = audit_logs
+    if let Err(err) = audit_logs
         .append(NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: Some(case.workflow_id.clone()),
@@ -185,5 +233,8 @@ pub(super) async fn append_case_audit(
             action: action.to_owned(),
             payload_json,
         })
-        .await;
+        .await
+    {
+        warn!(case_id = %case.id, action, error = %err, "failed to append workflow case audit log");
+    }
 }

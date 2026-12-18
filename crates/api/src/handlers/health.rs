@@ -50,11 +50,15 @@ pub async fn readyz(
     State(state): State<AppState>,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<ReadyResponse>, ApiError> {
-    state
-        .approvals
-        .list_pending()
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    if let Err(err) = state.audit_logs.list_all_ordered(1).await {
+        tracing::error!(%trace_id, error = %err, "readiness probe dependency check failed");
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "SERVICE_UNAVAILABLE",
+            "backing dependencies unavailable",
+        )
+        .with_trace_id(&trace_id));
+    }
 
     Ok(Json(ReadyResponse {
         status: "ready".to_owned(),

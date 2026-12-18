@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use domain::{
-    ActorType, Currency, EligibilityOutcome, Money, NewAuditLog, Order, OrderStatus, UserRole,
+    EligibilityOutcome, Money, NewAuditLog, Order, OrderStatus, UserRole,
     evaluate_refund_eligibility,
 };
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,15 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
+    handlers::common::{
+        ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES, ORDER_WRITE_ROLES, actor_type_for_role,
+        append_audit_logged, load_order, parse_money,
+    },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
 
-/// Serialized order view returned by `GET /api/v1/orders/{order_no}`.
+/// Serialized order view returned by `POST /api/v1/orders`, `GET /api/v1/orders`, and `GET /api/v1/orders/{order_no}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OrderDto {
     pub id: Uuid,
@@ -72,17 +76,6 @@ pub struct EligibilityResponseDto {
     pub reasons: Vec<String>,
 }
 
-const ORDER_READ_ROLES: &[UserRole] = &[
-    UserRole::CustomerSupport,
-    UserRole::RefundReviewer,
-    UserRole::FinanceApprover,
-    UserRole::Auditor,
-    UserRole::Admin,
-    UserRole::ServiceAccount,
-];
-
-const ORDER_WRITE_ROLES: &[UserRole] = &[UserRole::Admin, UserRole::ServiceAccount];
-
 struct ValidatedCreateOrder<'a> {
     order_no: &'a str,
     customer_line_id: &'a str,
@@ -98,12 +91,6 @@ fn require_non_empty<'a>(value: &'a str, field: &str, trace_id: &str) -> Result<
         );
     }
     Ok(trimmed)
-}
-
-fn parse_money(amount_minor: i64, currency_raw: &str, trace_id: &str) -> Result<Money, ApiError> {
-    let currency = Currency::from_str(currency_raw)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    Money::new(amount_minor, currency).map_err(|err| ApiError::from(err).with_trace_id(trace_id))
 }
 
 fn parse_initial_order_status(
@@ -149,21 +136,6 @@ fn validate_create_order<'a>(
     })
 }
 
-async fn find_order_or_not_found(
-    state: &AppState,
-    order_no: &str,
-    trace_id: &str,
-) -> Result<Order, ApiError> {
-    state
-        .orders
-        .find_by_order_no(order_no)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("order '{order_no}' not found")).with_trace_id(trace_id)
-        })
-}
-
 async fn record_order_created_audit(
     state: &AppState,
     actor_id: Uuid,
@@ -171,19 +143,14 @@ async fn record_order_created_audit(
     order: &Order,
     trace_id: &str,
 ) {
-    let actor_type = if role == UserRole::ServiceAccount {
-        ActorType::System
-    } else {
-        ActorType::Human
-    };
-    let _ = state
-        .audit_logs
-        .append(NewAuditLog {
+    append_audit_logged(
+        state,
+        NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: None,
             entity_type: "order".to_owned(),
             entity_id: order.id.to_string(),
-            actor_type,
+            actor_type: actor_type_for_role(role),
             actor_id: actor_id.to_string(),
             action: "ORDER_CREATED".to_owned(),
             payload_json: json!({
@@ -193,8 +160,9 @@ async fn record_order_created_audit(
                 "currency": order.currency().as_str(),
                 "status": order.status.as_str(),
             }),
-        })
-        .await;
+        },
+    )
+    .await;
 }
 
 impl From<EligibilityOutcome> for EligibilityResponseDto {
@@ -225,7 +193,7 @@ impl From<EligibilityOutcome> for EligibilityResponseDto {
                 decision: "INELIGIBLE".to_owned(),
                 risk_level: "LOW".to_owned(),
                 required_role: None,
-                ineligibility_code: Some(format!("{code:?}")),
+                ineligibility_code: Some(code.as_str().to_owned()),
                 reasons: vec![reason],
             },
         }
@@ -347,7 +315,7 @@ pub async fn get_order(
 ) -> Result<Json<OrderDto>, ApiError> {
     require_role(&user, ORDER_READ_ROLES, &trace_id)?;
 
-    let order = find_order_or_not_found(&state, &order_no, &trace_id).await?;
+    let order = load_order(&state, &order_no, &trace_id).await?;
     Ok(Json(order_to_dto(order, &trace_id)?))
 }
 
@@ -371,19 +339,9 @@ pub async fn check_eligibility(
     Path(order_no): Path<String>,
     Json(req): Json<EligibilityRequest>,
 ) -> Result<Json<EligibilityResponseDto>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::CustomerSupport,
-            UserRole::RefundReviewer,
-            UserRole::FinanceApprover,
-            UserRole::Admin,
-            UserRole::ServiceAccount,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, ORDER_ELIGIBILITY_ROLES, &trace_id)?;
 
-    let order = find_order_or_not_found(&state, &order_no, &trace_id).await?;
+    let order = load_order(&state, &order_no, &trace_id).await?;
     let requested = parse_money(req.requested_minor, &req.currency, &trace_id)?;
 
     let now = Utc::now();

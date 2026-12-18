@@ -3,14 +3,11 @@
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    http::HeaderMap,
+    response::Response,
 };
 use chrono::{DateTime, Utc};
-use domain::{
-    ActorType, ApprovalDecisionKind, ApprovalTask, IdempotencyBeginResult, NewAuditLog, UserRole,
-    validate_human_decision,
-};
+use domain::{ActorType, ApprovalDecisionKind, ApprovalTask, NewAuditLog, validate_human_decision};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -18,15 +15,15 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    idempotency_guard::{
-        canonical_request_hash, extract_optional_idempotency_key, replay_response,
+    handlers::common::{
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case,
     },
+    idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
 
 const APPROVAL_DECISION_SCOPE: &str = "api:approval:decision";
-const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 
 /// Serialized HITL approval task returned by approval APIs.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -83,16 +80,7 @@ pub async fn list_pending_approvals(
     AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<Vec<ApprovalTaskDto>>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::RefundReviewer,
-            UserRole::FinanceApprover,
-            UserRole::Auditor,
-            UserRole::Admin,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
     let tasks = state
         .approvals
@@ -125,61 +113,20 @@ pub async fn submit_approval_decision(
     Path(task_id): Path<Uuid>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Response, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::RefundReviewer,
-            UserRole::FinanceApprover,
-            UserRole::Admin,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, APPROVAL_DECISION_ROLES, &trace_id)?;
 
     let optional_idem_key =
-        extract_optional_idempotency_key(&headers).map(|k| format!("{task_id}:{k}"));
+        extract_optional_idempotency_key(&headers).map(|k| format!("{task_id}:{}:{k}", user.sub));
 
-    if let Some(ref idem_key) = optional_idem_key {
-        let req_hash = canonical_request_hash(&req, &trace_id)?;
-        if let IdempotencyBeginResult::Replay {
-            response_status,
-            response_body,
-        } = state
-            .idempotency
-            .begin(
-                APPROVAL_DECISION_SCOPE,
-                idem_key,
-                &req_hash,
-                IDEMPOTENCY_TTL_SECS,
-            )
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
-        {
-            return Ok(replay_response(response_status, response_body));
-        }
-    }
-
-    let outcome = process_approval_decision(&state, &user, &trace_id, task_id, req).await;
-    match outcome {
-        Ok(dto) => {
-            if let Some(ref idem_key) = optional_idem_key {
-                let body = serde_json::to_value(&dto).unwrap_or(serde_json::Value::Null);
-                let _ = state
-                    .idempotency
-                    .complete(APPROVAL_DECISION_SCOPE, idem_key, 200, body)
-                    .await;
-            }
-            Ok((StatusCode::OK, Json(dto)).into_response())
-        }
-        Err(err) => {
-            if let Some(ref idem_key) = optional_idem_key {
-                let _ = state
-                    .idempotency
-                    .release(APPROVAL_DECISION_SCOPE, idem_key)
-                    .await;
-            }
-            Err(err)
-        }
-    }
+    run_idempotent(
+        state.idempotency.as_ref(),
+        APPROVAL_DECISION_SCOPE,
+        optional_idem_key.as_deref(),
+        &req,
+        &trace_id,
+        || process_approval_decision(&state, &user, &trace_id, task_id, &req),
+    )
+    .await
 }
 
 async fn process_approval_decision(
@@ -187,7 +134,7 @@ async fn process_approval_decision(
     user: &infrastructure::AuthClaims,
     trace_id: &str,
     task_id: Uuid,
-    req: ApprovalDecisionRequest,
+    req: &ApprovalDecisionRequest,
 ) -> Result<ApprovalTaskDto, ApiError> {
     let task = state
         .approvals
@@ -199,15 +146,7 @@ async fn process_approval_decision(
                 .with_trace_id(trace_id)
         })?;
 
-    let case = state
-        .cases
-        .find_by_id(task.case_id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("refund case {} not found", task.case_id))
-                .with_trace_id(trace_id)
-        })?;
+    let case = load_case(state, task.case_id, trace_id).await?;
 
     validate_human_decision(&task, user.sub, user.role, case.initiator_user_id)
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
@@ -257,9 +196,9 @@ async fn process_approval_decision(
         Err(err) => return Err(ApiError::from(err).with_trace_id(trace_id)),
     };
 
-    let _ = state
-        .audit_logs
-        .append(NewAuditLog {
+    append_audit_logged(
+        state,
+        NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: Some(case.workflow_id),
             entity_type: "approval_task".to_owned(),
@@ -273,8 +212,9 @@ async fn process_approval_decision(
                 "role": user.role.as_str(),
                 "note": req.note,
             }),
-        })
-        .await;
+        },
+    )
+    .await;
 
     Ok(ApprovalTaskDto::from(updated))
 }

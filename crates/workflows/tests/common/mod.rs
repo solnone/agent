@@ -117,7 +117,21 @@ where
             let worker_task = tokio::task::spawn_local(async move { worker.run().await });
             let res = test_fn(ctx).await;
             shutdown();
-            let _ = worker_task.await;
+            match worker_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if res.is_ok() {
+                        return Err(format!("live Temporal worker exited with error: {err}").into());
+                    }
+                }
+                Err(join_err) => {
+                    if res.is_ok() {
+                        return Err(
+                            format!("live Temporal worker task panicked: {join_err}").into()
+                        );
+                    }
+                }
+            }
             res
         })
         .await

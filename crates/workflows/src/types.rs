@@ -225,3 +225,12 @@ pub struct NotifyCustomerInput {
     pub reply_token: Option<String>,
     pub message: String,
 }
+
+/// Input for `RefundActivities::mark_case_terminal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkCaseTerminalInput {
+    pub trace_id: String,
+    pub case_id: Uuid,
+    pub target_status: RefundCaseStatus,
+    pub reason: String,
+}

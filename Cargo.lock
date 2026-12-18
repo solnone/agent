@@ -136,7 +136,6 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "api"
 version = "0.1.0"
 dependencies = [
- "agent",
  "anyhow",
  "async-trait",
  "axum",
@@ -150,7 +149,6 @@ dependencies = [
  "serde",
  "serde_json",
  "temporalio-client",
- "thiserror 2.0.21",
  "tokio",
  "tower",
  "tower-http",
@@ -2100,7 +2098,6 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "uuid",
 ]
@@ -6338,7 +6335,6 @@ dependencies = [
  "infrastructure",
  "migration",
  "secrecy",
- "temporalio-client",
  "temporalio-sdk",
  "tokio",
  "tracing",
@@ -6363,7 +6359,6 @@ dependencies = [
  "temporalio-macros",
  "temporalio-sdk",
  "temporalio-workflow",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",

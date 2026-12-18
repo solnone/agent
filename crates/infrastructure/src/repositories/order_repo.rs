@@ -11,7 +11,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::orders;
+use crate::{entities::orders, repositories::map_insert_err};
 
 /// `SeaORM`-backed `OrderRepository`.
 #[derive(Clone)]
@@ -89,7 +89,7 @@ impl OrderRepository for PgOrderRepository {
         let inserted = active
             .insert(&self.db)
             .await
-            .map_err(|err| DomainError::Conflict(format!("failed to create order: {err}")))?;
+            .map_err(|err| map_insert_err("failed to create order", &err))?;
 
         model_to_domain(inserted)
     }
@@ -111,11 +111,11 @@ impl OrderRepository for PgOrderRepository {
             .map_err(|err| DomainError::Infrastructure(format!("order lock query failed: {err}")))?
             .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
 
-        let domain_order = model_to_domain(row.clone())?;
+        let domain_order = model_to_domain(row)?;
         let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
 
         let active = orders::ActiveModel {
-            id: Set(row.id),
+            id: Set(order_id),
             refunded_minor: Set(new_refunded.minor()),
             status: Set(next_status.as_str().to_owned()),
             updated_at: Set(Utc::now().fixed_offset()),

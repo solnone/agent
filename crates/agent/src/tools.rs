@@ -13,6 +13,7 @@ use rig_core::{
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::intent::ToolCallAuditRecord;
 
@@ -250,30 +251,51 @@ impl Tool for CheckRefundPolicyTool {
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         let order_no = args.order_no.trim().to_owned();
+        match self.evaluate_preview(&order_no, args.requested_minor).await {
+            Ok((preview, args_summary)) => {
+                record_tool_call(&self.trace, Self::NAME, args_summary, true);
+                Ok(preview)
+            }
+            Err(err) => {
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({ "order_no": order_no }),
+                    false,
+                );
+                Err(err)
+            }
+        }
+    }
+}
+
+impl CheckRefundPolicyTool {
+    async fn evaluate_preview(
+        &self,
+        order_no: &str,
+        requested_minor: Option<i64>,
+    ) -> Result<(PolicyPreviewOutput, serde_json::Value), ToolExecutionError> {
         let maybe_order = self
             .orders
-            .find_by_order_no_for_customer(&order_no, &self.customer_line_id)
+            .find_by_order_no_for_customer(order_no, &self.customer_line_id)
             .await
             .map_err(domain_to_tool_err)?;
 
         let Some(order) = maybe_order else {
-            record_tool_call(
-                &self.trace,
-                Self::NAME,
+            return Ok((
+                PolicyPreviewOutput {
+                    found: false,
+                    decision: "NOT_FOUND".to_owned(),
+                    risk_level: None,
+                    requires_human_review: false,
+                    reasons: vec!["order not found for this customer".to_owned()],
+                },
                 serde_json::json!({ "order_no": order_no, "found": false }),
-                true,
-            );
-            return Ok(PolicyPreviewOutput {
-                found: false,
-                decision: "NOT_FOUND".to_owned(),
-                risk_level: None,
-                requires_human_review: false,
-                reasons: vec!["order not found for this customer".to_owned()],
-            });
+            ));
         };
 
         let remaining = order.remaining_refundable().map_err(domain_to_tool_err)?;
-        let requested_minor = args.requested_minor.unwrap_or_else(|| remaining.minor());
+        let requested_minor = requested_minor.unwrap_or_else(|| remaining.minor());
         let requested =
             Money::new(requested_minor, order.currency()).map_err(domain_to_tool_err)?;
 
@@ -313,24 +335,25 @@ impl Tool for CheckRefundPolicyTool {
             EligibilityOutcome::Ineligible { reason, .. } => PolicyPreviewOutput {
                 found: true,
                 decision: "INELIGIBLE".to_owned(),
-                risk_level: Some("LOW".to_owned()),
+                risk_level: None,
                 requires_human_review: false,
                 reasons: vec![reason],
             },
         };
 
-        record_tool_call(
-            &self.trace,
-            Self::NAME,
-            serde_json::json!({ "order_no": order_no, "decision": preview.decision }),
-            true,
-        );
-        Ok(preview)
+        let summary = serde_json::json!({ "order_no": order_no, "decision": preview.decision });
+        Ok((preview, summary))
     }
 }
 
 fn to_order_summary(order: &Order) -> Option<OrderSummary> {
-    let remaining = order.remaining_refundable().ok()?;
+    let remaining = match order.remaining_refundable() {
+        Ok(money) => money,
+        Err(err) => {
+            warn!(order_no = %order.order_no, error = %err, "skipping order with invalid balance");
+            return None;
+        }
+    };
     Some(OrderSummary {
         order_no: order.order_no.clone(),
         amount_minor: order.amount.minor(),

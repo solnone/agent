@@ -15,7 +15,7 @@ use domain::{
 };
 use uuid::Uuid;
 
-use crate::audit::{AuditHashInput, GENESIS_HASH, compute_entry_hash, redact_pii};
+use crate::audit::GENESIS_HASH;
 
 fn lock_err<T>(err: &std::sync::PoisonError<T>) -> DomainError {
     DomainError::Infrastructure(format!("in-memory repository lock poisoned: {err}"))
@@ -112,7 +112,7 @@ impl OrderRepository for InMemoryOrderRepository {
             .filter(|o| o.customer_line_id == customer_line_id)
             .cloned()
             .collect();
-        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
         Ok(out)
     }
 
@@ -224,7 +224,7 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         Ok(guard
             .values()
             .filter(|c| c.workflow_id == workflow_id)
-            .max_by_key(|c| c.created_at)
+            .max_by_key(|c| (c.created_at, c.id))
             .cloned())
     }
 
@@ -321,14 +321,8 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
         Ok(guard
             .values()
-            .filter(|t| {
-                t.case_id == case_id
-                    && matches!(
-                        t.status,
-                        ApprovalStatus::Pending | ApprovalStatus::Escalated
-                    )
-            })
-            .max_by_key(|t| t.created_at)
+            .filter(|t| t.case_id == case_id && t.status.is_open())
+            .max_by_key(|t| (t.created_at, t.id))
             .cloned())
     }
 
@@ -336,15 +330,10 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
         let mut pending: Vec<ApprovalTask> = guard
             .values()
-            .filter(|t| {
-                matches!(
-                    t.status,
-                    ApprovalStatus::Pending | ApprovalStatus::Escalated
-                )
-            })
+            .filter(|t| t.status.is_open())
             .cloned()
             .collect();
-        pending.sort_by_key(|a| a.sla_due_at);
+        pending.sort_by_key(|a| (a.sla_due_at, a.id));
         Ok(pending)
     }
 
@@ -377,10 +366,7 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         let task = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
-        if !matches!(
-            task.status,
-            ApprovalStatus::Pending | ApprovalStatus::Escalated
-        ) {
+        if !task.status.is_open() {
             return Err(DomainError::Conflict(format!(
                 "approval task {id} is already finalized with status {}",
                 task.status
@@ -481,6 +467,8 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
         }
         if let Some(reason) = failure_reason {
             tx.failure_reason = Some(reason);
+        } else if tx.status == RefundTxStatus::Succeeded {
+            tx.failure_reason = None;
         }
         if let Some(ts) = reconciled_at {
             tx.last_reconciled_at = Some(ts);
@@ -512,22 +500,8 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
             .map_or_else(|| GENESIS_HASH.to_owned(), |last| last.entry_hash.clone());
         let id = i64::try_from(guard.len() + 1)
             .map_err(|err| DomainError::Infrastructure(format!("audit id overflow: {err}")))?;
-        let now = Utc::now();
-        let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
-            .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
-        let redacted = redact_pii(&entry.payload_json);
-        let entry_hash = compute_entry_hash(&AuditHashInput {
-            prev_hash: &prev_hash,
-            trace_id: &entry.trace_id,
-            workflow_id: entry.workflow_id.as_deref(),
-            entity_type: &entry.entity_type,
-            entity_id: &entry.entity_id,
-            actor_type: entry.actor_type,
-            actor_id: &entry.actor_id,
-            action: &entry.action,
-            payload_json: &redacted,
-            created_at: now_millis,
-        })?;
+        let (now_millis, redacted, entry_hash) =
+            crate::audit::prepare_audit_entry(&prev_hash, &entry)?;
 
         let record = AuditLogEntry {
             id,

@@ -18,7 +18,7 @@ pub struct Model {
     pub entity_type: String,
     #[sea_orm(comment = "Target entity identifier")]
     pub entity_id: String,
-    #[sea_orm(comment = "Actor category (e.g. user, system, customer, workflow)")]
+    #[sea_orm(comment = "Actor category (CUSTOMER|LLM_AGENT|WORKFLOW|SYSTEM|HUMAN)")]
     pub actor_type: String,
     #[sea_orm(comment = "Identifier of the actor performing the action")]
     pub actor_id: String,

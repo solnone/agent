@@ -14,7 +14,7 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::refund_cases;
+use crate::{entities::refund_cases, repositories::map_insert_err};
 
 /// `SeaORM`-backed `RefundCaseRepository`.
 #[derive(Clone)]
@@ -55,7 +55,7 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         let inserted = active
             .insert(&self.db)
             .await
-            .map_err(|err| DomainError::Conflict(format!("failed to create refund case: {err}")))?;
+            .map_err(|err| map_insert_err("failed to create refund case", &err))?;
 
         model_to_domain(inserted)
     }
@@ -90,6 +90,7 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         let row = refund_cases::Entity::find()
             .filter(refund_cases::Column::WorkflowId.eq(workflow_id))
             .order_by_desc(refund_cases::Column::CreatedAt)
+            .order_by_desc(refund_cases::Column::Id)
             .one(&self.db)
             .await
             .map_err(|err| {

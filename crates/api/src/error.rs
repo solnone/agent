@@ -15,6 +15,8 @@ pub struct ErrorBody {
     pub code: String,
     pub message: String,
     pub trace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// Standard JSON error response wrapper.
@@ -150,23 +152,12 @@ impl From<GatewayError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let trace_id = self.trace_id.unwrap_or_else(|| "unknown".to_owned());
-        if let Some(extra) = self.details {
-            let body = serde_json::json!({
-                "error": {
-                    "code": self.code,
-                    "message": self.message,
-                    "trace_id": trace_id,
-                    "details": extra,
-                }
-            });
-            return (self.status, Json(body)).into_response();
-        }
-
         let envelope = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code.to_owned(),
                 message: self.message,
                 trace_id,
+                details: self.details,
             },
         };
         (self.status, Json(envelope)).into_response()

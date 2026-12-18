@@ -1,18 +1,16 @@
 //! Role 3 internal endpoints: idempotent refund execution & timeout reconciliation.
 
-use std::str::FromStr;
-
 use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use chrono::Utc;
 use domain::{
-    ActorType, Currency, GatewayError, GatewayQueryResult, GatewayRefundRequest,
-    GatewayRefundResponse, IdempotencyBeginResult, Money, NewAuditLog, Order, RefundCase,
-    RefundCaseStatus, RefundTransaction, RefundTxStatus, UserRole,
+    ActorType, DomainError, GatewayError, GatewayQueryResult, GatewayRefundRequest,
+    GatewayRefundResponse, Money, NewAuditLog, Order, RefundCase, RefundCaseStatus,
+    RefundTransaction, RefundTxStatus,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,15 +19,15 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    idempotency_guard::{
-        canonical_request_hash, extract_required_idempotency_key, replay_response,
+    handlers::common::{
+        REFUND_INTERNAL_ROLES, append_audit_logged, load_case, load_order, parse_money,
     },
+    idempotency_guard::{extract_required_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
 
 const REFUND_EXECUTE_SCOPE: &str = "api:refund:execute";
-const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 
 /// Request payload to execute an approved refund transaction.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -53,6 +51,43 @@ pub struct RefundExecutionResponse {
     pub reconciliation_outcome: Option<String>,
 }
 
+impl RefundExecutionResponse {
+    fn from_tx(
+        tx: RefundTransaction,
+        case_id: Uuid,
+        order_status: impl Into<String>,
+        reconciliation_outcome: Option<&str>,
+    ) -> Self {
+        Self {
+            tx_id: tx.id,
+            case_id,
+            provider_idempotency_key: tx.provider_idempotency_key,
+            status: tx.status.as_str().to_owned(),
+            provider_tx_id: tx.provider_tx_id,
+            order_status: order_status.into(),
+            reconciliation_outcome: reconciliation_outcome.map(str::to_owned),
+        }
+    }
+}
+
+fn timeout_reconcile_required_error(
+    tx: &RefundTransaction,
+    message: impl Into<String>,
+    trace_id: &str,
+) -> ApiError {
+    ApiError::new(
+        StatusCode::GATEWAY_TIMEOUT,
+        "GATEWAY_TIMEOUT_RECONCILE_REQUIRED",
+        message,
+    )
+    .with_trace_id(trace_id)
+    .with_details(json!({
+        "tx_id": tx.id,
+        "provider_idempotency_key": tx.provider_idempotency_key,
+        "reconciliation_required": true,
+    }))
+}
+
 /// Executes a deterministic refund against the payment gateway using two-phase tracking and `Idempotency-Key`.
 #[utoipa::path(
     post,
@@ -74,48 +109,18 @@ pub async fn execute_refund(
     headers: HeaderMap,
     Json(req): Json<ExecuteRefundRequest>,
 ) -> Result<Response, ApiError> {
-    require_role(
-        &user,
-        &[UserRole::ServiceAccount, UserRole::Admin],
-        &trace_id,
-    )?;
+    require_role(&user, REFUND_INTERNAL_ROLES, &trace_id)?;
     let idem_key = extract_required_idempotency_key(&headers, &trace_id)?;
-    let req_hash = canonical_request_hash(&req, &trace_id)?;
 
-    if let IdempotencyBeginResult::Replay {
-        response_status,
-        response_body,
-    } = state
-        .idempotency
-        .begin(
-            REFUND_EXECUTE_SCOPE,
-            &idem_key,
-            &req_hash,
-            IDEMPOTENCY_TTL_SECS,
-        )
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
-    {
-        return Ok(replay_response(response_status, response_body));
-    }
-
-    match execute_refund_inner(&state, &trace_id, &req).await {
-        Ok(payload) => {
-            let json_val = serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null);
-            let _ = state
-                .idempotency
-                .complete(REFUND_EXECUTE_SCOPE, &idem_key, 200, json_val)
-                .await;
-            Ok((StatusCode::OK, Json(payload)).into_response())
-        }
-        Err(err) => {
-            let _ = state
-                .idempotency
-                .release(REFUND_EXECUTE_SCOPE, &idem_key)
-                .await;
-            Err(err)
-        }
-    }
+    run_idempotent(
+        state.idempotency.as_ref(),
+        REFUND_EXECUTE_SCOPE,
+        Some(&idem_key),
+        &req,
+        &trace_id,
+        || execute_refund_inner(&state, &trace_id, &req),
+    )
+    .await
 }
 
 async fn execute_refund_inner(
@@ -123,13 +128,19 @@ async fn execute_refund_inner(
     trace_id: &str,
     req: &ExecuteRefundRequest,
 ) -> Result<RefundExecutionResponse, ApiError> {
-    let currency = Currency::from_str(&req.currency)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    let amount = Money::new(req.amount_minor, currency)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
+    let amount = parse_money(req.amount_minor, &req.currency, trace_id)?;
     let case = load_case(state, req.case_id, trace_id).await?;
     let order = load_order(state, &req.order_no, trace_id).await?;
+
+    if let Some(expected_order_id) = case.order_id
+        && expected_order_id != order.id
+    {
+        return Err(ApiError::bad_request(format!(
+            "refund case {} is linked to a different order than '{}'",
+            case.id, order.order_no
+        ))
+        .with_trace_id(trace_id));
+    }
 
     let provider_key = format!("refund-case-{}", req.case_id);
     let pending_tx = if let Some(existing_tx) = state
@@ -140,31 +151,38 @@ async fn execute_refund_inner(
     {
         match existing_tx.status {
             RefundTxStatus::Succeeded => {
-                return Ok(RefundExecutionResponse {
-                    tx_id: existing_tx.id,
-                    case_id: case.id,
-                    provider_idempotency_key: existing_tx.provider_idempotency_key,
-                    status: existing_tx.status.as_str().to_owned(),
-                    provider_tx_id: existing_tx.provider_tx_id,
-                    order_status: order.status.as_str().to_owned(),
-                    reconciliation_outcome: Some("ALREADY_SUCCEEDED".to_owned()),
-                });
+                return Ok(RefundExecutionResponse::from_tx(
+                    existing_tx,
+                    case.id,
+                    order.status.as_str(),
+                    Some("ALREADY_SUCCEEDED"),
+                ));
             }
             RefundTxStatus::UnknownTimeout => {
-                return Err(ApiError::new(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "GATEWAY_TIMEOUT_RECONCILE_REQUIRED",
+                return Err(timeout_reconcile_required_error(
+                    &existing_tx,
                     "previous refund attempt timed out with unknown outcome; call reconcile endpoint first",
-                )
-                .with_trace_id(trace_id)
-                .with_details(json!({
-                    "tx_id": existing_tx.id,
-                    "provider_idempotency_key": existing_tx.provider_idempotency_key,
-                    "reconciliation_required": true,
-                })));
+                    trace_id,
+                ));
             }
             // Safe retry after reconciliation confirmed gateway had no record (NOT_FOUND_SAFE_TO_RETRY).
-            RefundTxStatus::Pending => existing_tx,
+            RefundTxStatus::Pending => {
+                if existing_tx.amount != amount {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "CONFLICT",
+                        format!(
+                            "pending refund transaction {} amount ({}) does not match requested ({})",
+                            existing_tx.id, existing_tx.amount, amount
+                        ),
+                    )
+                    .with_trace_id(trace_id));
+                }
+                order
+                    .apply_refund(existing_tx.amount)
+                    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+                existing_tx
+            }
             RefundTxStatus::Failed => {
                 return Err(ApiError::new(
                     StatusCode::CONFLICT,
@@ -189,16 +207,20 @@ async fn execute_refund_inner(
             .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
     };
 
+    let tx_amount = pending_tx.amount;
     let gw_req = GatewayRefundRequest {
         provider_idempotency_key: pending_tx.provider_idempotency_key.clone(),
         order_no: req.order_no.clone(),
-        amount,
+        amount: tx_amount,
         reason: req.reason.clone(),
     };
 
     match state.payment_gateway.execute_refund(gw_req).await {
         Ok(gw_resp) => {
-            on_gateway_success(state, &case, &order, pending_tx, gw_resp, amount, trace_id).await
+            on_gateway_success(
+                state, &case, &order, pending_tx, gw_resp, tx_amount, trace_id,
+            )
+            .await
         }
         Err(GatewayError::TimeoutUnknownOutcome(msg)) => {
             on_gateway_timeout(state, &case, &pending_tx, msg, trace_id).await
@@ -252,15 +274,12 @@ async fn on_gateway_success(
     )
     .await;
 
-    Ok(RefundExecutionResponse {
-        tx_id: updated_tx.id,
-        case_id: case.id,
-        provider_idempotency_key: updated_tx.provider_idempotency_key,
-        status: updated_tx.status.as_str().to_owned(),
-        provider_tx_id: updated_tx.provider_tx_id,
-        order_status: updated_order.status.as_str().to_owned(),
-        reconciliation_outcome: None,
-    })
+    Ok(RefundExecutionResponse::from_tx(
+        updated_tx,
+        case.id,
+        updated_order.status.as_str(),
+        None,
+    ))
 }
 
 async fn on_gateway_timeout(
@@ -270,7 +289,7 @@ async fn on_gateway_timeout(
     msg: String,
     trace_id: &str,
 ) -> Result<RefundExecutionResponse, ApiError> {
-    let _ = state
+    if let Err(err) = state
         .refund_txs
         .update_status(
             pending_tx.id,
@@ -280,7 +299,10 @@ async fn on_gateway_timeout(
             false,
             None,
         )
-        .await;
+        .await
+    {
+        tracing::error!(tx_id = %pending_tx.id, %trace_id, error = %err, "failed to mark refund tx as UnknownTimeout");
+    }
     transition_case_if_allowed(state, case, RefundCaseStatus::Reconciling).await;
     record_refund_audit(
         state,
@@ -295,17 +317,7 @@ async fn on_gateway_timeout(
     )
     .await;
 
-    Err(ApiError::new(
-        StatusCode::GATEWAY_TIMEOUT,
-        "GATEWAY_TIMEOUT_RECONCILE_REQUIRED",
-        msg,
-    )
-    .with_trace_id(trace_id)
-    .with_details(json!({
-        "tx_id": pending_tx.id,
-        "provider_idempotency_key": pending_tx.provider_idempotency_key,
-        "reconciliation_required": true,
-    })))
+    Err(timeout_reconcile_required_error(pending_tx, msg, trace_id))
 }
 
 async fn on_gateway_error(
@@ -331,7 +343,7 @@ async fn on_gateway_error(
         return Err(ApiError::from(gw_err).with_trace_id(trace_id));
     }
 
-    let _ = state
+    if let Err(err) = state
         .refund_txs
         .update_status(
             pending_tx.id,
@@ -341,7 +353,10 @@ async fn on_gateway_error(
             false,
             None,
         )
-        .await;
+        .await
+    {
+        tracing::error!(tx_id = %pending_tx.id, %trace_id, error = %err, "failed to mark refund tx as Failed");
+    }
     transition_case_if_allowed(state, case, RefundCaseStatus::FailedManualReview).await;
     record_refund_audit(
         state,
@@ -375,11 +390,7 @@ pub async fn reconcile_refund(
     TraceId(trace_id): TraceId,
     Path(tx_id): Path<Uuid>,
 ) -> Result<Json<RefundExecutionResponse>, ApiError> {
-    require_role(
-        &user,
-        &[UserRole::ServiceAccount, UserRole::Admin],
-        &trace_id,
-    )?;
+    require_role(&user, REFUND_INTERNAL_ROLES, &trace_id)?;
 
     let tx = state
         .refund_txs
@@ -393,15 +404,20 @@ pub async fn reconcile_refund(
 
     let case = load_case(&state, tx.case_id, &trace_id).await?;
     if tx.status == RefundTxStatus::Succeeded {
-        return Ok(Json(RefundExecutionResponse {
-            tx_id: tx.id,
-            case_id: case.id,
-            provider_idempotency_key: tx.provider_idempotency_key,
-            status: tx.status.as_str().to_owned(),
-            provider_tx_id: tx.provider_tx_id,
-            order_status: "UNCHANGED".to_owned(),
-            reconciliation_outcome: Some("ALREADY_SUCCEEDED".to_owned()),
-        }));
+        return Ok(Json(RefundExecutionResponse::from_tx(
+            tx,
+            case.id,
+            "UNCHANGED",
+            Some("ALREADY_SUCCEEDED"),
+        )));
+    }
+
+    if tx.status != RefundTxStatus::UnknownTimeout {
+        return Err(ApiError::from(DomainError::InvalidStateTransition {
+            from: tx.status.as_str().to_owned(),
+            to: RefundTxStatus::UnknownTimeout.as_str().to_owned(),
+        })
+        .with_trace_id(&trace_id));
     }
 
     let query_res = state
@@ -411,7 +427,21 @@ pub async fn reconcile_refund(
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     let response = match query_res {
-        GatewayQueryResult::FoundSucceeded { provider_tx_id, .. } => {
+        GatewayQueryResult::FoundSucceeded {
+            provider_tx_id,
+            amount_minor,
+        } => {
+            if amount_minor != tx.amount.minor() {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "CONFLICT",
+                    format!(
+                        "gateway settled amount {amount_minor} does not match expected {}",
+                        tx.amount.minor()
+                    ),
+                )
+                .with_trace_id(&trace_id));
+            }
             reconcile_succeeded(&state, &case, &tx, provider_tx_id, &trace_id).await?
         }
         GatewayQueryResult::NotFound => reconcile_not_found(&state, &case, &tx, &trace_id).await?,
@@ -466,15 +496,12 @@ async fn reconcile_succeeded(
     )
     .await;
 
-    Ok(RefundExecutionResponse {
-        tx_id: updated_tx.id,
-        case_id: case.id,
-        provider_idempotency_key: updated_tx.provider_idempotency_key,
-        status: updated_tx.status.as_str().to_owned(),
-        provider_tx_id: updated_tx.provider_tx_id,
+    Ok(RefundExecutionResponse::from_tx(
+        updated_tx,
+        case.id,
         order_status,
-        reconciliation_outcome: Some("CONFIRMED_SUCCEEDED_NO_RETRY".to_owned()),
-    })
+        Some("CONFIRMED_SUCCEEDED_NO_RETRY"),
+    ))
 }
 
 async fn reconcile_not_found(
@@ -505,15 +532,12 @@ async fn reconcile_not_found(
     )
     .await;
 
-    Ok(RefundExecutionResponse {
-        tx_id: updated_tx.id,
-        case_id: case.id,
-        provider_idempotency_key: updated_tx.provider_idempotency_key,
-        status: updated_tx.status.as_str().to_owned(),
-        provider_tx_id: None,
-        order_status: "UNCHANGED".to_owned(),
-        reconciliation_outcome: Some("NOT_FOUND_SAFE_TO_RETRY".to_owned()),
-    })
+    Ok(RefundExecutionResponse::from_tx(
+        updated_tx,
+        case.id,
+        "UNCHANGED",
+        Some("NOT_FOUND_SAFE_TO_RETRY"),
+    ))
 }
 
 async fn reconcile_failed(
@@ -545,49 +569,22 @@ async fn reconcile_failed(
     )
     .await;
 
-    Ok(RefundExecutionResponse {
-        tx_id: updated_tx.id,
-        case_id: case.id,
-        provider_idempotency_key: updated_tx.provider_idempotency_key,
-        status: updated_tx.status.as_str().to_owned(),
-        provider_tx_id: None,
-        order_status: "UNCHANGED".to_owned(),
-        reconciliation_outcome: Some("CONFIRMED_FAILED".to_owned()),
-    })
-}
-
-async fn load_case(
-    state: &AppState,
-    case_id: Uuid,
-    trace_id: &str,
-) -> Result<RefundCase, ApiError> {
-    state
-        .cases
-        .find_by_id(case_id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("refund case {case_id} not found")).with_trace_id(trace_id)
-        })
-}
-
-async fn load_order(state: &AppState, order_no: &str, trace_id: &str) -> Result<Order, ApiError> {
-    state
-        .orders
-        .find_by_order_no(order_no)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("order '{order_no}' not found")).with_trace_id(trace_id)
-        })
+    Ok(RefundExecutionResponse::from_tx(
+        updated_tx,
+        case.id,
+        "UNCHANGED",
+        Some("CONFIRMED_FAILED"),
+    ))
 }
 
 async fn transition_case_if_allowed(state: &AppState, case: &RefundCase, next: RefundCaseStatus) {
-    if case.status.can_transition_to(next) {
-        let _ = state
+    if case.status.can_transition_to(next)
+        && let Err(err) = state
             .cases
             .update_status_optimistic(case.id, case.version, next, None)
-            .await;
+            .await
+    {
+        tracing::warn!(case_id = %case.id, to = %next, error = %err, "failed to transition refund case status");
     }
 }
 
@@ -598,9 +595,9 @@ async fn record_refund_audit(
     action: &str,
     payload: serde_json::Value,
 ) {
-    let _ = state
-        .audit_logs
-        .append(NewAuditLog {
+    append_audit_logged(
+        state,
+        NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: Some(case.workflow_id.clone()),
             entity_type: "refund_case".to_owned(),
@@ -609,6 +606,7 @@ async fn record_refund_audit(
             actor_id: "business-api".to_owned(),
             action: action.to_owned(),
             payload_json: payload,
-        })
-        .await;
+        },
+    )
+    .await;
 }

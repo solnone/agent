@@ -13,9 +13,10 @@ use domain::{
 use uuid::Uuid;
 
 /// Scriptable fault behaviors for simulating real-world payment gateway failure modes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum FaultMode {
     /// Normal immediate success.
+    #[default]
     Normal,
     /// Gateway commits the refund internally, then times out before sending HTTP response.
     TimeoutAfterCommit,
@@ -34,7 +35,7 @@ struct CommittedRefund {
     settled_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MockGatewayState {
     default_mode: FaultMode,
     scripted_faults: VecDeque<FaultMode>,
@@ -43,15 +44,24 @@ struct MockGatewayState {
     total_execute_calls: usize,
 }
 
-impl Default for MockGatewayState {
-    fn default() -> Self {
-        Self {
-            default_mode: FaultMode::Normal,
-            scripted_faults: VecDeque::new(),
-            committed: HashMap::new(),
-            declined: HashMap::new(),
-            total_execute_calls: 0,
-        }
+fn commit_refund(
+    committed: &mut HashMap<String, CommittedRefund>,
+    provider_idempotency_key: String,
+    amount_minor: i64,
+) -> GatewayRefundResponse {
+    let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
+    let settled_at = Utc::now();
+    committed.insert(
+        provider_idempotency_key,
+        CommittedRefund {
+            provider_tx_id: provider_tx_id.clone(),
+            amount_minor,
+            settled_at,
+        },
+    );
+    GatewayRefundResponse {
+        provider_tx_id,
+        settled_at,
     }
 }
 
@@ -65,13 +75,6 @@ impl MockPaymentGateway {
     /// Creates a new gateway defaulting to `FaultMode::Normal`.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Sets the fallback fault mode when the scripted queue is empty.
-    pub fn set_default_mode(&self, mode: FaultMode) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.default_mode = mode;
-        }
     }
 
     /// Enqueues a one-shot fault mode for the next `execute_refund` invocation.
@@ -122,32 +125,16 @@ impl PaymentGateway for MockPaymentGateway {
             .unwrap_or_else(|| guard.default_mode.clone());
 
         match mode {
-            FaultMode::Normal => {
-                let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
-                let settled_at = Utc::now();
-                guard.committed.insert(
-                    req.provider_idempotency_key,
-                    CommittedRefund {
-                        provider_tx_id: provider_tx_id.clone(),
-                        amount_minor: req.amount.minor(),
-                        settled_at,
-                    },
-                );
-                Ok(GatewayRefundResponse {
-                    provider_tx_id,
-                    settled_at,
-                })
-            }
+            FaultMode::Normal => Ok(commit_refund(
+                &mut guard.committed,
+                req.provider_idempotency_key,
+                req.amount.minor(),
+            )),
             FaultMode::TimeoutAfterCommit => {
-                let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
-                let settled_at = Utc::now();
-                guard.committed.insert(
+                commit_refund(
+                    &mut guard.committed,
                     req.provider_idempotency_key,
-                    CommittedRefund {
-                        provider_tx_id,
-                        amount_minor: req.amount.minor(),
-                        settled_at,
-                    },
+                    req.amount.minor(),
                 );
                 Err(GatewayError::TimeoutUnknownOutcome(
                     "gateway timed out after committing refund".to_owned(),

@@ -118,13 +118,22 @@ impl IdempotencyStore for PgIdempotencyStore {
             }
 
             if row.request_hash != request_hash {
+                let _ = tx.rollback().await;
                 return Err(DomainError::IdempotencyPayloadMismatch {
                     scope: scope.to_owned(),
                     key: key.to_owned(),
                 });
             }
 
-            return match IdempotencyStatus::from_str(&row.status)? {
+            let status = match IdempotencyStatus::from_str(&row.status) {
+                Ok(status) => status,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+            let _ = tx.rollback().await;
+            return match status {
                 IdempotencyStatus::InProgress => Err(DomainError::IdempotencyInProgress {
                     scope: scope.to_owned(),
                     key: key.to_owned(),
@@ -204,6 +213,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
+        if guard.len() >= 1024 {
+            guard.retain(|_, entry| entry.expires_at > now);
+        }
         let map_key = (scope.to_owned(), key.to_owned());
 
         if let Some(existing) = guard.get(&map_key)

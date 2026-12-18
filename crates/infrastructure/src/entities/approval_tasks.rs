@@ -18,7 +18,9 @@ pub struct Model {
     pub case_id: Uuid,
     #[sea_orm(comment = "Minimum user role required to decide this task")]
     pub required_role: String,
-    #[sea_orm(comment = "Approval task status (e.g. pending, approved, rejected, expired)")]
+    #[sea_orm(
+        comment = "Approval task status (PENDING|APPROVED|REJECTED|INFO_REQUESTED|ESCALATED)"
+    )]
     pub status: String,
     #[sea_orm(comment = "User ID of the approver who made the decision")]
     pub decided_by: Option<Uuid>,
