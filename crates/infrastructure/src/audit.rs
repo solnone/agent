@@ -195,6 +195,35 @@ pub fn verify_audit_chain_from(
     Ok(())
 }
 
+/// Verifies cryptographic continuity of an entire audit log repository in cursor-paginated batches.
+pub async fn verify_audit_log_stream(
+    repo: &dyn AuditLogRepository,
+    batch_size: u64,
+) -> Result<usize, DomainError> {
+    let page_size = batch_size.max(1);
+    let mut after_id = 0_i64;
+    let mut expected_prev = GENESIS_HASH.to_owned();
+    let mut total_checked = 0usize;
+
+    loop {
+        let batch = repo.list_after_id(after_id, page_size).await?;
+        if batch.is_empty() {
+            break;
+        }
+        verify_audit_chain_from(&batch, &expected_prev)?;
+        total_checked += batch.len();
+        if let Some(last) = batch.last() {
+            after_id = last.id;
+            expected_prev.clone_from(&last.entry_hash);
+        }
+        if (batch.len() as u64) < page_size {
+            break;
+        }
+    }
+
+    Ok(total_checked)
+}
+
 /// `PostgreSQL`-backed append-only audit log repository using advisory locks to prevent chain forks.
 #[derive(Clone)]
 pub struct PgAuditLogRepository {
@@ -226,29 +255,12 @@ impl AuditLogRepository for PgAuditLogRepository {
 
         let prev_hash = audit_logs::Entity::find()
             .order_by_desc(audit_logs::Column::Id)
-            .limit(1)
             .one(&tx)
             .await
             .map_err(|err| DomainError::Infrastructure(format!("audit query failed: {err}")))?
             .map_or_else(|| GENESIS_HASH.to_owned(), |row| row.entry_hash);
 
-        let now = Utc::now();
-        // Normalize timestamp to millisecond precision so DB round-trip matches hash calculation.
-        let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
-            .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
-        let redacted = redact_pii(&entry.payload_json);
-        let entry_hash = compute_entry_hash(&AuditHashInput {
-            prev_hash: &prev_hash,
-            trace_id: &entry.trace_id,
-            workflow_id: entry.workflow_id.as_deref(),
-            entity_type: &entry.entity_type,
-            entity_id: &entry.entity_id,
-            actor_type: entry.actor_type,
-            actor_id: &entry.actor_id,
-            action: &entry.action,
-            payload_json: &redacted,
-            created_at: now_millis,
-        })?;
+        let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry)?;
 
         let active = audit_logs::ActiveModel {
             id: sea_orm::ActiveValue::NotSet,
@@ -303,6 +315,48 @@ impl AuditLogRepository for PgAuditLogRepository {
 
         rows.into_iter().map(model_to_domain).collect()
     }
+
+    async fn list_after_id(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::Id.gt(after_id))
+            .order_by_asc(audit_logs::Column::Id)
+            .limit(limit)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit cursor list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+}
+
+pub(crate) fn prepare_audit_entry(
+    prev_hash: &str,
+    entry: &NewAuditLog,
+) -> Result<(DateTime<Utc>, Value, String), DomainError> {
+    let now = Utc::now();
+    // Normalize timestamp to millisecond precision so DB round-trip matches hash calculation.
+    let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
+        .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
+    let redacted = redact_pii(&entry.payload_json);
+    let entry_hash = compute_entry_hash(&AuditHashInput {
+        prev_hash,
+        trace_id: &entry.trace_id,
+        workflow_id: entry.workflow_id.as_deref(),
+        entity_type: &entry.entity_type,
+        entity_id: &entry.entity_id,
+        actor_type: entry.actor_type,
+        actor_id: &entry.actor_id,
+        action: &entry.action,
+        payload_json: &redacted,
+        created_at: now_millis,
+    })?;
+    Ok((now_millis, redacted, entry_hash))
 }
 
 fn model_to_domain(m: audit_logs::Model) -> Result<AuditLogEntry, DomainError> {

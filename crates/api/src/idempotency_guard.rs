@@ -1,14 +1,19 @@
 //! Shared HTTP idempotency key extraction, canonical hashing, and cached replay helpers.
 
+use std::future::Future;
+
 use axum::{
     Json,
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use domain::{IdempotencyBeginResult, IdempotencyStore};
 use infrastructure::{canonicalize_json, sha256_hex};
 use serde::Serialize;
 
 use crate::error::ApiError;
+
+const DEFAULT_IDEMPOTENCY_TTL_SECS: i64 = 86_400;
 
 /// Extracts an optional non-empty `Idempotency-Key` header.
 pub fn extract_optional_idempotency_key(headers: &HeaderMap) -> Option<String> {
@@ -45,6 +50,82 @@ pub fn replay_response(response_status: i16, response_body: serde_json::Value) -
     let status = StatusCode::from_u16(u16::try_from(response_status).unwrap_or(200))
         .unwrap_or(StatusCode::OK);
     (status, Json(response_body)).into_response()
+}
+
+/// Runs an idempotent operation if `idem_key` is `Some`, otherwise executes `op` directly.
+pub async fn run_idempotent<Req, Resp, F, Fut>(
+    store: &dyn IdempotencyStore,
+    scope: &str,
+    idem_key: Option<&str>,
+    req: &Req,
+    trace_id: &str,
+    op: F,
+) -> Result<Response, ApiError>
+where
+    Req: Serialize,
+    Resp: Serialize,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Resp, ApiError>>,
+{
+    let Some(key) = idem_key else {
+        let payload = op().await?;
+        return Ok((StatusCode::OK, Json(payload)).into_response());
+    };
+
+    let req_hash = canonical_request_hash(req, trace_id)?;
+    if let IdempotencyBeginResult::Replay {
+        response_status,
+        response_body,
+    } = store
+        .begin(scope, key, &req_hash, DEFAULT_IDEMPOTENCY_TTL_SECS)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+    {
+        return Ok(replay_response(response_status, response_body));
+    }
+
+    match op().await {
+        Ok(payload) => {
+            match serde_json::to_value(&payload) {
+                Ok(json_val) => {
+                    if let Err(err) = store.complete(scope, key, 200, json_val).await {
+                        tracing::warn!(
+                            scope,
+                            key,
+                            trace_id,
+                            error = %err,
+                            "failed to persist completed idempotency record"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        scope,
+                        key,
+                        trace_id,
+                        error = %err,
+                        "failed to serialize idempotent response; releasing key instead of caching null"
+                    );
+                    if let Err(rel_err) = store.release(scope, key).await {
+                        tracing::warn!(scope, key, trace_id, error = %rel_err, "failed to release idempotency key");
+                    }
+                }
+            }
+            Ok((StatusCode::OK, Json(payload)).into_response())
+        }
+        Err(err) => {
+            if let Err(rel_err) = store.release(scope, key).await {
+                tracing::warn!(
+                    scope,
+                    key,
+                    trace_id,
+                    error = %rel_err,
+                    "failed to release idempotency key after handler error"
+                );
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

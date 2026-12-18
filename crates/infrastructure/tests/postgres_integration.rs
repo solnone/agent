@@ -7,12 +7,14 @@ use domain::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogRepository,
     CreateRefundCase, Currency, DomainError, IdempotencyBeginResult, IdempotencyStore, Money,
     NewAuditLog, Order, OrderRepository, OrderStatus, RefundCaseRepository, RefundCaseStatus,
-    RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRepository, UserRole,
+    RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus, RiskLevel,
+    UserRepository, UserRole,
 };
 use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgIdempotencyStore, PgOrderRepository,
-    PgRefundCaseRepository, PgRefundTransactionRepository, PgUserRepository, connect_database_url,
-    sha256_hex, verify_audit_chain,
+    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
+    PgUserRepository, connect_database_url, sha256_hex, verify_audit_chain,
+    verify_audit_log_stream,
 };
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
@@ -37,6 +39,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_idempotency_and_race(&db).await.unwrap();
     let case_id = verify_case_and_approval(&db, order.id).await.unwrap();
     verify_refund_transactions(&db, case_id).await.unwrap();
+    verify_atomic_partial_settlement(&db).await.unwrap();
     verify_immutable_audit_chain(&db, order.id).await.unwrap();
 }
 
@@ -117,6 +120,26 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
     }
     assert_eq!(acquired_count, 1);
     assert_eq!(in_progress_count, 9);
+
+    // Expired idempotency key GC removes expired entries without touching live ones.
+    let exp_key = format!("exp-{}", Uuid::new_v4());
+    let live_key = format!("live-{}", Uuid::new_v4());
+    assert_eq!(
+        idem_store.begin("it-gc", &exp_key, &h1, 0).await?,
+        IdempotencyBeginResult::Acquired
+    );
+    assert_eq!(
+        idem_store.begin("it-gc", &live_key, &h1, 600).await?,
+        IdempotencyBeginResult::Acquired
+    );
+    let purged = idem_store
+        .purge_expired(Utc::now() + Duration::seconds(1), 100)
+        .await?;
+    assert!(purged >= 1);
+    assert!(matches!(
+        idem_store.begin("it-gc", &live_key, &h1, 600).await,
+        Err(DomainError::IdempotencyInProgress { .. })
+    ));
     Ok(())
 }
 
@@ -189,6 +212,20 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
         .update_status_optimistic(case.id, 1, RefundCaseStatus::PendingHumanApproval, None)
         .await;
     assert!(matches!(stale_update, Err(DomainError::Conflict(_))));
+
+    let synced_case = case_repo
+        .update_request_details(
+            case.id,
+            Some(order_id),
+            Some(Money::new(950, Currency::Twd)?),
+            Some("updated after request info".to_owned()),
+        )
+        .await?;
+    assert_eq!(synced_case.requested_amount.map(Money::minor), Some(950));
+    assert_eq!(
+        synced_case.reason.as_deref(),
+        Some("updated after request info")
+    );
 
     verify_approval_lifecycle(db, case.id, reviewer.id).await?;
     Ok(case.id)
@@ -298,6 +335,63 @@ async fn verify_refund_transactions(db: &DatabaseConnection, case_id: Uuid) -> T
     Ok(())
 }
 
+async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult {
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+
+    let order = order_repo
+        .create(
+            &format!("ORD-SET-{}", Uuid::new_v4()),
+            "U-IT-SET",
+            Money::new(1_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-SET-{}", Uuid::new_v4()),
+            order_id: Some(order.id),
+            workflow_id: format!("wf-set-{}", Uuid::new_v4()),
+            customer_line_id: "U-IT-SET".to_owned(),
+            requested_amount: Some(Money::new(350, Currency::Twd)?),
+            reason: Some("partial settlement test".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    let tx = tx_repo
+        .create_pending(
+            case.id,
+            &format!("refund-case-{}", case.id),
+            Money::new(350, Currency::Twd)?,
+        )
+        .await?;
+
+    let s1 = settlement_repo
+        .settle_succeeded_refund(tx.id, case.id, "pgw-set-1".to_owned(), None)
+        .await?;
+    assert!(!s1.already_settled);
+    assert_eq!(
+        s1.order.as_ref().ok_or("missing order")?.refunded.minor(),
+        350
+    );
+    assert_eq!(s1.case.status, RefundCaseStatus::Refunded);
+
+    let s2 = settlement_repo
+        .settle_succeeded_refund(tx.id, case.id, "pgw-set-1".to_owned(), None)
+        .await?;
+    assert!(s2.already_settled);
+    assert_eq!(
+        s2.order.as_ref().ok_or("missing order")?.refunded.minor(),
+        350
+    );
+    Ok(())
+}
+
 async fn verify_immutable_audit_chain(db: &DatabaseConnection, order_id: Uuid) -> TestResult {
     let audit_repo = PgAuditLogRepository::new(db.clone());
     let e1 = audit_repo
@@ -316,6 +410,10 @@ async fn verify_immutable_audit_chain(db: &DatabaseConnection, order_id: Uuid) -
 
     let all_entries = audit_repo.list_all_ordered(10_000).await?;
     verify_audit_chain(&all_entries)?;
+    assert!(all_entries.iter().any(|e| e.id == e1.id));
+
+    let streamed = verify_audit_log_stream(&audit_repo, 2).await?;
+    assert_eq!(streamed, all_entries.len());
 
     let tamper_res = db
         .execute_raw(Statement::from_sql_and_values(

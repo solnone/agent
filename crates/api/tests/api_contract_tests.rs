@@ -871,6 +871,7 @@ async fn orders_eligibility_endpoint_evaluates_and_validates_inputs() {
     .unwrap();
     assert_eq!(st_zero, StatusCode::OK);
     assert_eq!(body_zero["decision"], "INELIGIBLE");
+    assert_eq!(body_zero["ineligibility_code"], "INVALID_AMOUNT");
 
     let (st_neg, _, _) = send_json(
         &router,
@@ -1176,4 +1177,261 @@ async fn line_webhook_skips_non_text_events_and_rejects_malformed_json() {
         .await
         .unwrap();
     assert_eq!(bad_json_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn orders_create_enforces_rbac_validation_and_conflicts() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    // Reviewer cannot create orders (403 Forbidden)
+    let (forbidden_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden_st, StatusCode::FORBIDDEN);
+
+    // Validation errors return 400 Bad Request
+    for bad_payload in [
+        json!({"order_no": "ORD-BAD-1", "customer_line_id": "U-NEW", "amount_minor": 0, "currency": "TWD"}),
+        json!({"order_no": "ORD-BAD-2", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD", "status": "UNKNOWN"}),
+        json!({"order_no": "ORD-BAD-3", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD", "status": "REFUNDED"}),
+        json!({"order_no": "   ", "customer_line_id": "U-NEW", "amount_minor": 1000, "currency": "TWD"}),
+    ] {
+        let (bad_st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/orders",
+            Some(&admin_tok),
+            &[],
+            Some(bad_payload),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+    }
+
+    // Admin creates a new order (201 Created)
+    let (created_st, created_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD",
+            "status": "SHIPPING"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(created_st, StatusCode::CREATED);
+    assert_eq!(created_body["order_no"], "ORD-NEW-001");
+    assert_eq!(created_body["customer_line_id"], "U-NEW-CUST");
+    assert_eq!(created_body["amount_minor"], 2500);
+    assert_eq!(created_body["remaining_refundable_minor"], 2500);
+    assert_eq!(created_body["status"], "SHIPPING");
+
+    // Duplicate order_no returns 409 Conflict
+    let (dup_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/orders",
+        Some(&admin_tok),
+        &[],
+        Some(json!({
+            "order_no": "ORD-NEW-001",
+            "customer_line_id": "U-NEW-CUST",
+            "amount_minor": 2500,
+            "currency": "TWD"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dup_st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn orders_list_returns_customer_orders_and_validates_query() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let (list_st, list_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=U-DEMO-CUSTOMER",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_st, StatusCode::OK);
+    let list_arr = list_body.as_array().unwrap();
+    assert_eq!(list_arr.len(), 3);
+
+    let (empty_q_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=%20",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(empty_q_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn openapi_hides_simulator_when_disabled_and_audit_rejects_partial_filter() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let auditor_tok = login_as(&router, "auditor@example.com", "Auditor123!")
+        .await
+        .unwrap();
+
+    // OpenAPI in non-simulator mode omits /dev/line-simulator/send.
+    let (spec_st, spec_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api-docs/openapi.json",
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spec_st, StatusCode::OK);
+    assert!(spec_body["paths"].get("/dev/line-simulator/send").is_none());
+
+    // Partial audit filter is rejected with 400 Bad Request.
+    let (partial_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs?entity_type=order",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn approvals_idempotency_is_isolated_by_actor() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let first_case =
+        create_test_refund_case(&ctx, "CASE-IDEM-ACTOR", "wf-idem-actor", None, 25_000)
+            .await
+            .unwrap();
+    let first_task = ctx
+        .approvals
+        .create(
+            first_case.id,
+            UserRole::FinanceApprover,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+    let (approved_status, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decision", first_task.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "shared-k")],
+        Some(json!({ "decision": "APPROVE", "note": "ok" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved_status, StatusCode::OK);
+
+    // Reviewer replaying the same Idempotency-Key must NOT get FinanceApprover's cached 200 OK.
+    let (conflict_status, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decision", first_task.id),
+        Some(&reviewer_tok),
+        &[("idempotency-key", "shared-k")],
+        Some(json!({ "decision": "APPROVE", "note": "ok" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(conflict_status, StatusCode::CONFLICT);
+
+    // On a pending FinanceApprover task, Reviewer is rejected (403), then FinanceApprover succeeds (200).
+    let second_case =
+        create_test_refund_case(&ctx, "CASE-IDEM-ACTOR-2", "wf-idem-actor-2", None, 25_000)
+            .await
+            .unwrap();
+    let second_task = ctx
+        .approvals
+        .create(
+            second_case.id,
+            UserRole::FinanceApprover,
+            Utc::now() + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+    let (forbidden_status, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decision", second_task.id),
+        Some(&reviewer_tok),
+        &[("idempotency-key", "shared-k-2")],
+        Some(json!({ "decision": "APPROVE", "note": "ok" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden_status, StatusCode::FORBIDDEN);
+
+    let (second_approved_status, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decision", second_task.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "shared-k-2")],
+        Some(json!({ "decision": "APPROVE", "note": "ok" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_approved_status, StatusCode::OK);
 }

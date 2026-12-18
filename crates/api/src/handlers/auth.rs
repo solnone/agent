@@ -1,9 +1,9 @@
 //! Operator and service-account authentication endpoint.
 
-use std::sync::OnceLock;
+use std::{fmt, sync::OnceLock};
 
-use axum::{Json, extract::State};
-use domain::{ActorType, NewAuditLog};
+use axum::{Json, extract::State, http::StatusCode};
+use domain::NewAuditLog;
 use infrastructure::PasswordService;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -11,15 +11,29 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{error::ApiError, middleware::TraceId, state::AppState};
+use crate::{
+    error::ApiError,
+    handlers::common::{actor_type_for_role, append_audit_logged},
+    middleware::TraceId,
+    state::AppState,
+};
 
 const TOKEN_TTL_SECS: u64 = 3600;
 
 /// Login request body.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[derive(Clone, Deserialize, ToSchema)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+}
+
+impl fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("email", &self.email)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Issued JWT login response.
@@ -54,7 +68,8 @@ fn dummy_password_hash() -> &'static str {
     request_body = LoginRequest,
     responses(
         (status = 200, description = "JWT issued", body = LoginResponse),
-        (status = 401, description = "Invalid credentials")
+        (status = 401, description = "Invalid credentials"),
+        (status = 429, description = "Too many login attempts")
     )
 )]
 pub async fn login(
@@ -62,6 +77,17 @@ pub async fn login(
     TraceId(trace_id): TraceId,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
+    let normalized_email = req.email.trim().to_ascii_lowercase();
+    if let Err(retry_after) = state.login_rate_limiter.check_and_record(&normalized_email) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "RATE_LIMITED",
+            "too many login attempts; please retry later",
+        )
+        .with_trace_id(&trace_id)
+        .with_retry_after(retry_after));
+    }
+
     let maybe_user = state
         .users
         .find_by_email(req.email.trim())
@@ -70,13 +96,26 @@ pub async fn login(
 
     let password_secret = SecretString::from(req.password);
     let Some(user) = maybe_user else {
-        // Equalize Argon2id CPU work even when the email does not exist.
-        let _ = PasswordService::verify_password(&password_secret, dummy_password_hash());
+        // Equalize Argon2id CPU work off the async executor even when the email does not exist.
+        let _ = tokio::task::spawn_blocking(move || {
+            PasswordService::verify_password(&password_secret, dummy_password_hash())
+        })
+        .await;
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
     };
 
-    let valid = PasswordService::verify_password(&password_secret, &user.password_hash)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let stored_hash = user.password_hash.clone();
+    let valid = tokio::task::spawn_blocking(move || {
+        PasswordService::verify_password(&password_secret, &stored_hash)
+    })
+    .await
+    .map_err(|err| {
+        ApiError::from(domain::DomainError::Infrastructure(format!(
+            "password verification task failed: {err}"
+        )))
+        .with_trace_id(&trace_id)
+    })?
+    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     if !valid {
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
@@ -91,19 +130,20 @@ pub async fn login(
         .issue_token(user.id, &user.email, user.role, TOKEN_TTL_SECS)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    let _ = state
-        .audit_logs
-        .append(NewAuditLog {
+    append_audit_logged(
+        &state,
+        NewAuditLog {
             trace_id: trace_id.clone(),
             workflow_id: None,
             entity_type: "user".to_owned(),
             entity_id: user.id.to_string(),
-            actor_type: ActorType::Human,
+            actor_type: actor_type_for_role(user.role),
             actor_id: user.id.to_string(),
             action: "USER_LOGIN".to_owned(),
             payload_json: json!({ "role": user.role.as_str() }),
-        })
-        .await;
+        },
+    )
+    .await;
 
     Ok(Json(LoginResponse {
         access_token: token,

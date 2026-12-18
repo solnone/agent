@@ -32,6 +32,13 @@ impl MigrationTrait for Migration {
             .execute_unprepared("DROP INDEX IF EXISTS idx_refund_cases_workflow_id;")
             .await?;
 
+        manager
+            .get_connection()
+            .execute_unprepared(
+                "ALTER TABLE refund_cases ADD CONSTRAINT refund_cases_workflow_id_key UNIQUE (workflow_id);",
+            )
+            .await?;
+
         Ok(())
     }
 }

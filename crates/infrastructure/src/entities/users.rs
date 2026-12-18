@@ -18,7 +18,9 @@ pub struct Model {
     pub email: String,
     #[sea_orm(comment = "Argon2id password hash")]
     pub password_hash: String,
-    #[sea_orm(comment = "Authorization role (e.g. operator, approver, admin)")]
+    #[sea_orm(
+        comment = "Authorization role (CUSTOMER_SUPPORT|REFUND_REVIEWER|FINANCE_APPROVER|AUDITOR|ADMIN|SERVICE_ACCOUNT)"
+    )]
     pub role: String,
     #[sea_orm(comment = "Whether the account is enabled for login")]
     pub is_active: bool,

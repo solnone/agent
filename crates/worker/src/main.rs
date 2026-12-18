@@ -6,15 +6,15 @@ use agent::build_refund_agent;
 use anyhow::Context;
 use domain::{LineNotifier, RefundPolicyConfig};
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, MockPaymentGateway,
+    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
     PgApprovalTaskRepository, PgAuditLogRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundTransactionRepository, PgUserRepository, connect_database, init_tracing,
-    seed_demo_data,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
 #[tokio::main]
@@ -30,10 +30,10 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to run SeaORM database migrations")?;
 
-    let users = Arc::new(PgUserRepository::new(db.clone()));
     let orders = Arc::new(PgOrderRepository::new(db.clone()));
     if config.app_env == AppEnvironment::Development {
-        seed_demo_data(users.as_ref(), orders.as_ref())
+        let users = PgUserRepository::new(db.clone());
+        seed_demo_data(&users, orders.as_ref())
             .await
             .context("failed to seed development demo data")?;
         info!("development demo users and orders seeded for worker");
@@ -42,6 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
     let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
     let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
+    let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
     let audit_logs = Arc::new(PgAuditLogRepository::new(db));
     let policy = RefundPolicyConfig::default();
 
@@ -54,19 +55,15 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("failed to initialize LLM RefundAgent")?;
 
-    let line_notifier: Arc<dyn LineNotifier> = if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
+    let line_notifier = build_line_notifier(&config)?;
+
+    if config.app_env == AppEnvironment::Production
+        && config.payment_gateway_provider == PaymentGatewayKind::Mock
     {
-        Arc::new(MockLineNotifier::new())
-    } else {
-        Arc::new(
-            HttpLineNotifier::new(config.line_channel_access_token.clone())
-                .context("failed to initialize LINE HTTP notifier")?,
-        )
-    };
+        warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
+    }
+    let payment_gateway =
+        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
 
     let activities = RefundActivities {
         agent,
@@ -74,8 +71,9 @@ async fn main() -> anyhow::Result<()> {
         cases,
         approvals,
         refund_txs,
+        settlement,
         audit_logs,
-        payment_gateway: Arc::new(MockPaymentGateway::new()),
+        payment_gateway,
         line_notifier,
         policy,
     };
@@ -97,11 +95,11 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown = worker.shutdown_handle();
     tokio::spawn(async move {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            error!(error = %err, "failed to install Ctrl+C signal handler");
+        if let Err(err) = wait_for_shutdown_signal().await {
+            error!(error = %err, "failed to listen for shutdown signal");
             return;
         }
-        info!("Ctrl+C received, initiating graceful Temporal worker shutdown");
+        info!("shutdown signal received, initiating graceful Temporal worker shutdown");
         shutdown();
     });
 
@@ -120,4 +118,40 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifier>> {
+    if config
+        .line_channel_access_token
+        .expose_secret()
+        .trim()
+        .is_empty()
+    {
+        if config.app_env == AppEnvironment::Production {
+            warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
+            );
+        }
+        return Ok(Arc::new(MockLineNotifier::new()));
+    }
+    Ok(Arc::new(
+        HttpLineNotifier::new(config.line_channel_access_token.clone())
+            .context("failed to initialize LINE HTTP notifier")?,
+    ))
+}
+
+async fn wait_for_shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res,
+            _ = sigterm.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await
+    }
 }

@@ -48,9 +48,13 @@ impl PasswordService {
         let parsed = PasswordHash::new(stored_hash).map_err(|err| {
             DomainError::Infrastructure(format!("invalid stored password hash format: {err}"))
         })?;
-        Ok(Argon2::default()
-            .verify_password(plain.expose_secret().as_bytes(), &parsed)
-            .is_ok())
+        match Argon2::default().verify_password(plain.expose_secret().as_bytes(), &parsed) {
+            Ok(()) => Ok(true),
+            Err(argon2::password_hash::Error::Password) => Ok(false),
+            Err(err) => Err(DomainError::Infrastructure(format!(
+                "password verification failed: {err}"
+            ))),
+        }
     }
 }
 
@@ -70,6 +74,7 @@ pub struct AuthClaims {
 #[derive(Clone)]
 pub struct JwtService {
     secret: SecretString,
+    validation: Validation,
 }
 
 impl JwtService {
@@ -80,7 +85,12 @@ impl JwtService {
                 "jwt secret must be at least {MIN_JWT_SECRET_LEN} bytes"
             )));
         }
-        Ok(Self { secret })
+        let mut validation = Validation::new(Algorithm::HS256);
+        validation.validate_exp = true;
+        validation.leeway = 5;
+        validation.set_issuer(&[JWT_ISSUER]);
+        validation.set_audience(&[JWT_AUDIENCE]);
+        Ok(Self { secret, validation })
     }
 
     /// Issues a signed HS256 JWT token valid for `ttl_secs`.
@@ -117,16 +127,10 @@ impl JwtService {
 
     /// Validates signature, issuer, audience, and expiration of a bearer JWT token.
     pub fn verify_token(&self, token: &str) -> Result<AuthClaims, DomainError> {
-        let mut validation = Validation::new(Algorithm::HS256);
-        validation.validate_exp = true;
-        validation.leeway = 5;
-        validation.set_issuer(&[JWT_ISSUER]);
-        validation.set_audience(&[JWT_AUDIENCE]);
-
         decode::<AuthClaims>(
             token,
             &DecodingKey::from_secret(self.secret.expose_secret().as_bytes()),
-            &validation,
+            &self.validation,
         )
         .map(|data| data.claims)
         .map_err(|err| DomainError::Unauthorized(format!("invalid or expired token: {err}")))

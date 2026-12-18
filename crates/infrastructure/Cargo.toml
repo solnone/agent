@@ -27,7 +27,6 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
@@ -35,6 +34,7 @@ uuid.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 migration.workspace = true
+tokio.workspace = true
 
 [[bench]]
 name = "critical_paths"

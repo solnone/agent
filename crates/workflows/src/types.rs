@@ -6,6 +6,10 @@ use domain::{ApprovalDecisionKind, Currency, EligibilityOutcome, Money, RefundCa
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+const fn default_escalated_approval_timeout_secs() -> u64 {
+    86_400
+}
+
 /// Configurable durable workflow timers and retry bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefundWorkflowTimings {
@@ -13,6 +17,9 @@ pub struct RefundWorkflowTimings {
     pub clarification_timeout_secs: u64,
     /// SLA window before a pending human approval task is escalated.
     pub approval_sla_secs: u64,
+    /// Final timeout window after SLA escalation before moving to manual review.
+    #[serde(default = "default_escalated_approval_timeout_secs")]
+    pub escalated_approval_timeout_secs: u64,
     /// Backoff before querying payment gateway reconciliation after a timeout.
     pub reconcile_backoff_secs: u64,
     /// Maximum conversational clarification turns before expiring.
@@ -26,6 +33,7 @@ impl Default for RefundWorkflowTimings {
         Self {
             clarification_timeout_secs: 86_400,
             approval_sla_secs: 14_400,
+            escalated_approval_timeout_secs: default_escalated_approval_timeout_secs(),
             reconcile_backoff_secs: 5,
             max_clarification_turns: 5,
             max_payment_attempts: 3,
@@ -40,6 +48,7 @@ impl RefundWorkflowTimings {
         Self {
             clarification_timeout_secs: 15,
             approval_sla_secs: 2,
+            escalated_approval_timeout_secs: 30,
             reconcile_backoff_secs: 1,
             max_clarification_turns: 5,
             max_payment_attempts: 3,
@@ -95,6 +104,8 @@ pub struct WorkflowStatusSnapshot {
     pub sla_escalated: bool,
     pub clarification_turns: u32,
     pub reconcile_attempts: u32,
+    #[serde(default)]
+    pub pending_message_count: usize,
     pub last_message: Option<String>,
 }
 
@@ -224,4 +235,32 @@ pub struct NotifyCustomerInput {
     pub customer_line_id: String,
     pub reply_token: Option<String>,
     pub message: String,
+}
+
+/// Input for `RefundActivities::mark_case_terminal`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkCaseTerminalInput {
+    pub trace_id: String,
+    pub case_id: Uuid,
+    pub target_status: RefundCaseStatus,
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workflow_timings_defaults_escalated_timeout_when_omitted_in_json() {
+        let legacy_json = r#"{
+            "clarification_timeout_secs": 100,
+            "approval_sla_secs": 200,
+            "reconcile_backoff_secs": 5,
+            "max_clarification_turns": 3,
+            "max_payment_attempts": 2
+        }"#;
+        let parsed: RefundWorkflowTimings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.escalated_approval_timeout_secs, 86_400);
+        assert_eq!(parsed.approval_sla_secs, 200);
+    }
 }

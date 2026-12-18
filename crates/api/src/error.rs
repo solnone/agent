@@ -2,7 +2,7 @@
 
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use domain::{DomainError, GatewayError};
@@ -15,6 +15,8 @@ pub struct ErrorBody {
     pub code: String,
     pub message: String,
     pub trace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
 }
 
 /// Standard JSON error response wrapper.
@@ -31,6 +33,7 @@ pub struct ApiError {
     pub message: String,
     pub trace_id: Option<String>,
     pub details: Option<serde_json::Value>,
+    pub retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -42,7 +45,15 @@ impl ApiError {
             message: message.into(),
             trace_id: None,
             details: None,
+            retry_after_secs: None,
         }
+    }
+
+    /// Attaches a `Retry-After` delay (in seconds) for `429` / `503` responses.
+    #[must_use]
+    pub const fn with_retry_after(mut self, secs: u64) -> Self {
+        self.retry_after_secs = Some(secs);
+        self
     }
 
     /// Attaches a request trace identifier to the error envelope.
@@ -150,26 +161,21 @@ impl From<GatewayError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let trace_id = self.trace_id.unwrap_or_else(|| "unknown".to_owned());
-        if let Some(extra) = self.details {
-            let body = serde_json::json!({
-                "error": {
-                    "code": self.code,
-                    "message": self.message,
-                    "trace_id": trace_id,
-                    "details": extra,
-                }
-            });
-            return (self.status, Json(body)).into_response();
-        }
-
         let envelope = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code.to_owned(),
                 message: self.message,
                 trace_id,
+                details: self.details,
             },
         };
-        (self.status, Json(envelope)).into_response()
+        let mut resp = (self.status, Json(envelope)).into_response();
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 

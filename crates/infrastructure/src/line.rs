@@ -141,33 +141,28 @@ impl MockLineNotifier {
             .lock()
             .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
     }
-}
 
-#[async_trait]
-impl LineNotifier for MockLineNotifier {
-    async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError> {
+    fn record(&self, kind: &str, target: &str, text: &str) -> Result<(), DomainError> {
         let mut guard = self.sent.lock().map_err(|err| {
             DomainError::Infrastructure(format!("mock line notifier lock poisoned: {err}"))
         })?;
         guard.push(RecordedLineMessage {
-            target: reply_token.to_owned(),
-            kind: "reply".to_owned(),
+            target: target.to_owned(),
+            kind: kind.to_owned(),
             text: text.to_owned(),
             sent_at: Utc::now(),
         });
         Ok(())
     }
+}
+
+#[async_trait]
+impl LineNotifier for MockLineNotifier {
+    async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError> {
+        self.record("reply", reply_token, text)
+    }
 
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError> {
-        let mut guard = self.sent.lock().map_err(|err| {
-            DomainError::Infrastructure(format!("mock line notifier lock poisoned: {err}"))
-        })?;
-        guard.push(RecordedLineMessage {
-            target: customer_line_id.to_owned(),
-            kind: "push".to_owned(),
-            text: text.to_owned(),
-            sent_at: Utc::now(),
-        });
-        Ok(())
+        self.record("push", customer_line_id, text)
     }
 }

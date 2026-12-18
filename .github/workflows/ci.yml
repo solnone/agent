@@ -40,9 +40,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace
 
+  postgres-integration:
+    name: PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: refund_agent
+          POSTGRES_PASSWORD: refund_agent_dev
+          POSTGRES_DB: refund_agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U refund_agent -d refund_agent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      DATABASE_URL: postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test -p infrastructure --test postgres_integration -- --ignored --nocapture
+
   security:
     name: Security & License Audit
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - uses: rustsec/audit-check@v2

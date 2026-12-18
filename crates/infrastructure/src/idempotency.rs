@@ -7,7 +7,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use domain::{
     DomainError, IdempotencyBeginResult, IdempotencyRecord, IdempotencyStatus, IdempotencyStore,
 };
@@ -118,13 +118,22 @@ impl IdempotencyStore for PgIdempotencyStore {
             }
 
             if row.request_hash != request_hash {
+                let _ = tx.rollback().await;
                 return Err(DomainError::IdempotencyPayloadMismatch {
                     scope: scope.to_owned(),
                     key: key.to_owned(),
                 });
             }
 
-            return match IdempotencyStatus::from_str(&row.status)? {
+            let status = match IdempotencyStatus::from_str(&row.status) {
+                Ok(status) => status,
+                Err(err) => {
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+            let _ = tx.rollback().await;
+            return match status {
                 IdempotencyStatus::InProgress => Err(DomainError::IdempotencyInProgress {
                     scope: scope.to_owned(),
                     key: key.to_owned(),
@@ -176,6 +185,33 @@ impl IdempotencyStore for PgIdempotencyStore {
             })?;
         Ok(())
     }
+
+    async fn purge_expired(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError> {
+        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX).max(1);
+        let res = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM idempotency_keys \
+                 WHERE (scope, idempotency_key) IN ( \
+                     SELECT scope, idempotency_key \
+                     FROM idempotency_keys \
+                     WHERE expires_at <= $1 \
+                     ORDER BY expires_at ASC \
+                     LIMIT $2 \
+                 )",
+                [now.fixed_offset().into(), limit.into()],
+            ))
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("idempotency purge failed: {err}"))
+            })?;
+        Ok(res.rows_affected())
+    }
 }
 
 /// Thread-safe in-memory idempotency store implementing the exact `PgIdempotencyStore` contract.
@@ -204,6 +240,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
+        if guard.len() >= 1024 {
+            guard.retain(|_, entry| entry.expires_at > now);
+        }
         let map_key = (scope.to_owned(), key.to_owned());
 
         if let Some(existing) = guard.get(&map_key)
@@ -266,5 +305,27 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         })?;
         guard.remove(&(scope.to_owned(), key.to_owned()));
         Ok(())
+    }
+
+    async fn purge_expired(
+        &self,
+        now: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError> {
+        let mut guard = self.inner.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
+        })?;
+        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX);
+        let expired_keys: Vec<(String, String)> = guard
+            .iter()
+            .filter(|(_, entry)| entry.expires_at <= now)
+            .take(max_remove)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let removed = expired_keys.len();
+        for key in expired_keys {
+            guard.remove(&key);
+        }
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 }

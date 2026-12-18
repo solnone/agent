@@ -8,8 +8,9 @@ use agent::MockRefundAgent;
 use domain::{RefundCaseStatus, RefundPolicyConfig};
 use infrastructure::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, InMemoryUserRepository,
-    MockLineNotifier, MockPaymentGateway, seed_demo_data,
+    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryRefundTransactionRepository, InMemoryUserRepository, MockLineNotifier,
+    MockPaymentGateway, seed_demo_data,
 };
 use temporalio_client::{
     Client, WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions,
@@ -49,6 +50,11 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
     let cases = Arc::new(InMemoryRefundCaseRepository::new());
     let approvals = Arc::new(InMemoryApprovalTaskRepository::new());
     let refund_txs = Arc::new(InMemoryRefundTransactionRepository::new());
+    let settlement = Arc::new(InMemoryRefundSettlementRepository::new(
+        orders.as_ref().clone(),
+        cases.as_ref().clone(),
+        refund_txs.as_ref().clone(),
+    ));
     let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
     let gateway = Arc::new(MockPaymentGateway::new());
     let line_notifier = Arc::new(MockLineNotifier::new());
@@ -66,6 +72,7 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
         cases: cases.clone(),
         approvals: approvals.clone(),
         refund_txs: refund_txs.clone(),
+        settlement,
         audit_logs: audit_logs.clone(),
         payment_gateway: gateway.clone(),
         line_notifier: line_notifier.clone(),
@@ -117,7 +124,21 @@ where
             let worker_task = tokio::task::spawn_local(async move { worker.run().await });
             let res = test_fn(ctx).await;
             shutdown();
-            let _ = worker_task.await;
+            match worker_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    if res.is_ok() {
+                        return Err(format!("live Temporal worker exited with error: {err}").into());
+                    }
+                }
+                Err(join_err) => {
+                    if res.is_ok() {
+                        return Err(
+                            format!("live Temporal worker task panicked: {join_err}").into()
+                        );
+                    }
+                }
+            }
             res
         })
         .await

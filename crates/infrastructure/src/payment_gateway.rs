@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -10,12 +11,18 @@ use chrono::{DateTime, Utc};
 use domain::{
     GatewayError, GatewayQueryResult, GatewayRefundRequest, GatewayRefundResponse, PaymentGateway,
 };
+use reqwest::{Client, StatusCode};
+use secrecy::{ExposeSecret, SecretString};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::config::{AppConfig, ConfigError, PaymentGatewayKind};
+
 /// Scriptable fault behaviors for simulating real-world payment gateway failure modes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum FaultMode {
     /// Normal immediate success.
+    #[default]
     Normal,
     /// Gateway commits the refund internally, then times out before sending HTTP response.
     TimeoutAfterCommit,
@@ -34,7 +41,7 @@ struct CommittedRefund {
     settled_at: DateTime<Utc>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct MockGatewayState {
     default_mode: FaultMode,
     scripted_faults: VecDeque<FaultMode>,
@@ -43,15 +50,24 @@ struct MockGatewayState {
     total_execute_calls: usize,
 }
 
-impl Default for MockGatewayState {
-    fn default() -> Self {
-        Self {
-            default_mode: FaultMode::Normal,
-            scripted_faults: VecDeque::new(),
-            committed: HashMap::new(),
-            declined: HashMap::new(),
-            total_execute_calls: 0,
-        }
+fn commit_refund(
+    committed: &mut HashMap<String, CommittedRefund>,
+    provider_idempotency_key: String,
+    amount_minor: i64,
+) -> GatewayRefundResponse {
+    let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
+    let settled_at = Utc::now();
+    committed.insert(
+        provider_idempotency_key,
+        CommittedRefund {
+            provider_tx_id: provider_tx_id.clone(),
+            amount_minor,
+            settled_at,
+        },
+    );
+    GatewayRefundResponse {
+        provider_tx_id,
+        settled_at,
     }
 }
 
@@ -65,13 +81,6 @@ impl MockPaymentGateway {
     /// Creates a new gateway defaulting to `FaultMode::Normal`.
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Sets the fallback fault mode when the scripted queue is empty.
-    pub fn set_default_mode(&self, mode: FaultMode) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.default_mode = mode;
-        }
     }
 
     /// Enqueues a one-shot fault mode for the next `execute_refund` invocation.
@@ -122,32 +131,16 @@ impl PaymentGateway for MockPaymentGateway {
             .unwrap_or_else(|| guard.default_mode.clone());
 
         match mode {
-            FaultMode::Normal => {
-                let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
-                let settled_at = Utc::now();
-                guard.committed.insert(
-                    req.provider_idempotency_key,
-                    CommittedRefund {
-                        provider_tx_id: provider_tx_id.clone(),
-                        amount_minor: req.amount.minor(),
-                        settled_at,
-                    },
-                );
-                Ok(GatewayRefundResponse {
-                    provider_tx_id,
-                    settled_at,
-                })
-            }
+            FaultMode::Normal => Ok(commit_refund(
+                &mut guard.committed,
+                req.provider_idempotency_key,
+                req.amount.minor(),
+            )),
             FaultMode::TimeoutAfterCommit => {
-                let provider_tx_id = format!("pgw-tx-{}", Uuid::new_v4());
-                let settled_at = Utc::now();
-                guard.committed.insert(
+                commit_refund(
+                    &mut guard.committed,
                     req.provider_idempotency_key,
-                    CommittedRefund {
-                        provider_tx_id,
-                        amount_minor: req.amount.minor(),
-                        settled_at,
-                    },
+                    req.amount.minor(),
                 );
                 Err(GatewayError::TimeoutUnknownOutcome(
                     "gateway timed out after committing refund".to_owned(),
@@ -190,5 +183,197 @@ impl PaymentGateway for MockPaymentGateway {
         }
 
         Ok(GatewayQueryResult::NotFound)
+    }
+}
+
+#[derive(Serialize)]
+struct HttpRefundPayload<'a> {
+    order_no: &'a str,
+    amount_minor: i64,
+    currency: &'a str,
+    reason: &'a str,
+}
+
+#[derive(Deserialize)]
+struct HttpRefundResponseBody {
+    provider_tx_id: String,
+    settled_at: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+struct HttpRefundQueryBody {
+    status: String,
+    provider_tx_id: Option<String>,
+    amount_minor: Option<i64>,
+    reason: Option<String>,
+}
+
+/// Production HTTP payment gateway adapter using bearer authentication and `Idempotency-Key`.
+#[derive(Clone)]
+pub struct HttpPaymentGateway {
+    client: Client,
+    base_url: String,
+    api_key: SecretString,
+}
+
+impl HttpPaymentGateway {
+    /// Constructs an `HttpPaymentGateway` targeting `base_url` with a 10-second request timeout.
+    pub fn new(base_url: impl Into<String>, api_key: SecretString) -> Result<Self, ConfigError> {
+        let base = base_url.into().trim().trim_end_matches('/').to_owned();
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(ConfigError::InvalidValue {
+                key: "PAYMENT_GATEWAY_BASE_URL",
+                reason: "must start with http:// or https://".to_owned(),
+            });
+        }
+        if api_key.expose_secret().trim().is_empty() {
+            return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
+        }
+        let client = Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|err| ConfigError::InvalidValue {
+                key: "PAYMENT_GATEWAY_BASE_URL",
+                reason: format!("failed to build HTTP client: {err}"),
+            })?;
+        Ok(Self {
+            client,
+            base_url: base,
+            api_key,
+        })
+    }
+}
+
+#[async_trait]
+impl PaymentGateway for HttpPaymentGateway {
+    async fn execute_refund(
+        &self,
+        req: GatewayRefundRequest,
+    ) -> Result<GatewayRefundResponse, GatewayError> {
+        let url = format!("{}/v1/refunds", self.base_url);
+        let payload = HttpRefundPayload {
+            order_no: &req.order_no,
+            amount_minor: req.amount.minor(),
+            currency: req.amount.currency().as_str(),
+            reason: &req.reason,
+        };
+
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(self.api_key.expose_secret())
+            .header("Idempotency-Key", &req.provider_idempotency_key)
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|err| {
+                GatewayError::TimeoutUnknownOutcome(format!(
+                    "payment gateway request failed or timed out: {err}"
+                ))
+            })?;
+
+        let status = resp.status();
+        if status.is_success() {
+            let body: HttpRefundResponseBody = resp.json().await.map_err(|err| {
+                GatewayError::TimeoutUnknownOutcome(format!(
+                    "invalid gateway success response body: {err}"
+                ))
+            })?;
+            return Ok(GatewayRefundResponse {
+                provider_tx_id: body.provider_tx_id,
+                settled_at: body.settled_at,
+            });
+        }
+
+        let err_text = resp.text().await.unwrap_or_default();
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(GatewayError::TransientUnavailable(format!(
+                "payment gateway returned HTTP {status}: {err_text}"
+            )));
+        }
+        Err(GatewayError::PermanentDecline(format!(
+            "payment gateway declined refund ({status}): {err_text}"
+        )))
+    }
+
+    async fn query_refund_by_idempotency_key(
+        &self,
+        provider_idempotency_key: &str,
+    ) -> Result<GatewayQueryResult, GatewayError> {
+        let url = format!(
+            "{}/v1/refunds/by-idempotency-key/{provider_idempotency_key}",
+            self.base_url
+        );
+        let resp = self
+            .client
+            .get(&url)
+            .bearer_auth(self.api_key.expose_secret())
+            .send()
+            .await
+            .map_err(|err| {
+                GatewayError::TimeoutUnknownOutcome(format!(
+                    "payment gateway query failed or timed out: {err}"
+                ))
+            })?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(GatewayQueryResult::NotFound);
+        }
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(GatewayError::TransientUnavailable(format!(
+                "payment gateway query returned HTTP {status}: {err_text}"
+            )));
+        }
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(GatewayError::PermanentDecline(format!(
+                "payment gateway query rejected ({status}): {err_text}"
+            )));
+        }
+
+        let body: HttpRefundQueryBody = resp.json().await.map_err(|err| {
+            GatewayError::TransientUnavailable(format!("invalid gateway query JSON: {err}"))
+        })?;
+        match body.status.trim().to_ascii_uppercase().as_str() {
+            "SUCCEEDED" => Ok(GatewayQueryResult::FoundSucceeded {
+                provider_tx_id: body.provider_tx_id.unwrap_or_default(),
+                amount_minor: body.amount_minor.unwrap_or(0),
+            }),
+            "FAILED" => Ok(GatewayQueryResult::FoundFailed {
+                reason: body
+                    .reason
+                    .unwrap_or_else(|| "gateway reported failed refund".to_owned()),
+            }),
+            "NOT_FOUND" => Ok(GatewayQueryResult::NotFound),
+            other => Err(GatewayQueryResultParseError(other).into()),
+        }
+    }
+}
+
+struct GatewayQueryResultParseError<'a>(&'a str);
+
+impl From<GatewayQueryResultParseError<'_>> for GatewayError {
+    fn from(err: GatewayQueryResultParseError<'_>) -> Self {
+        Self::TransientUnavailable(format!("unknown gateway query status '{}'", err.0))
+    }
+}
+
+/// Builds the configured [`PaymentGateway`] adapter from [`AppConfig`].
+pub fn build_payment_gateway(config: &AppConfig) -> Result<Arc<dyn PaymentGateway>, ConfigError> {
+    match config.payment_gateway_provider {
+        PaymentGatewayKind::Mock => Ok(Arc::new(MockPaymentGateway::new())),
+        PaymentGatewayKind::Http => {
+            let base_url = config
+                .payment_gateway_base_url
+                .as_deref()
+                .ok_or(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL"))?;
+            let api_key = config
+                .payment_gateway_api_key
+                .clone()
+                .ok_or(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"))?;
+            Ok(Arc::new(HttpPaymentGateway::new(base_url, api_key)?))
+        }
     }
 }

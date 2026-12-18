@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use agent::RefundAgent;
 use domain::{
-    ActorType, ApprovalTaskRepository, AuditLogRepository, LineNotifier, NewAuditLog, Order,
-    OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus,
-    RefundPolicyConfig, RefundTransactionRepository,
+    ActorType, ApprovalTaskRepository, AuditLogRepository, LineNotifier, NewAuditLog,
+    OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundPolicyConfig,
+    RefundSettlementRepository, RefundTransactionRepository,
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -20,7 +20,8 @@ use uuid::Uuid;
 use crate::types::{
     AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, EscalateApprovalInput,
     EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput, ExecuteRefundActivityOutput,
-    NotifyCustomerInput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+    MarkCaseTerminalInput, NotifyCustomerInput, ReconcileRefundActivityInput,
+    ReconcileRefundActivityOutput,
 };
 
 use errors::{map_agent_error, map_domain_error, non_retryable};
@@ -33,6 +34,7 @@ pub struct RefundActivities {
     pub cases: Arc<dyn RefundCaseRepository>,
     pub approvals: Arc<dyn ApprovalTaskRepository>,
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
+    pub settlement: Arc<dyn RefundSettlementRepository>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub line_notifier: Arc<dyn LineNotifier>,
@@ -126,17 +128,46 @@ impl RefundActivities {
             .await
             .map_err(map_domain_error)
     }
-}
 
-pub(super) async fn load_order_by_no(
-    orders: &Arc<dyn OrderRepository>,
-    order_no: &str,
-) -> Result<Order, ActivityError> {
-    orders
-        .find_by_order_no(order_no)
-        .await
-        .map_err(map_domain_error)?
-        .ok_or_else(|| non_retryable(format!("order '{order_no}' not found")))
+    /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
+    #[activity]
+    pub async fn mark_case_terminal(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: MarkCaseTerminalInput,
+    ) -> Result<(), ActivityError> {
+        let case = load_case(&self.cases, input.case_id).await?;
+        if case.status == input.target_status {
+            return Ok(());
+        }
+        if !case.status.can_transition_to(input.target_status) {
+            warn!(
+                case_id = %case.id,
+                from = %case.status,
+                to = %input.target_status,
+                "skipping disallowed terminal case transition"
+            );
+            return Ok(());
+        }
+        let updated = self
+            .cases
+            .update_status_optimistic(case.id, case.version, input.target_status, None)
+            .await
+            .map_err(map_domain_error)?;
+
+        append_case_audit(
+            &self.audit_logs,
+            &input.trace_id,
+            &updated,
+            "CASE_MARKED_TERMINAL",
+            serde_json::json!({
+                "target_status": input.target_status.as_str(),
+                "reason": input.reason,
+            }),
+        )
+        .await;
+        Ok(())
+    }
 }
 
 pub(super) async fn load_case(
@@ -150,23 +181,6 @@ pub(super) async fn load_case(
         .ok_or_else(|| non_retryable(format!("refund case {case_id} not found")))
 }
 
-pub(super) async fn transition_case_if_allowed(
-    cases: &Arc<dyn RefundCaseRepository>,
-    case: &RefundCase,
-    next: RefundCaseStatus,
-) -> Result<(), ActivityError> {
-    if case.status == next {
-        return Ok(());
-    }
-    if case.status.can_transition_to(next) {
-        cases
-            .update_status_optimistic(case.id, case.version, next, None)
-            .await
-            .map_err(map_domain_error)?;
-    }
-    Ok(())
-}
-
 pub(super) async fn append_case_audit(
     audit_logs: &Arc<dyn AuditLogRepository>,
     trace_id: &str,
@@ -174,7 +188,7 @@ pub(super) async fn append_case_audit(
     action: &str,
     payload_json: serde_json::Value,
 ) {
-    let _ = audit_logs
+    if let Err(err) = audit_logs
         .append(NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: Some(case.workflow_id.clone()),
@@ -185,5 +199,8 @@ pub(super) async fn append_case_audit(
             action: action.to_owned(),
             payload_json,
         })
-        .await;
+        .await
+    {
+        warn!(case_id = %case.id, action, error = %err, "failed to append workflow case audit log");
+    }
 }

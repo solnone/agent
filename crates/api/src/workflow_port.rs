@@ -61,13 +61,6 @@ impl TemporalWorkflowDispatcher {
             timings: RefundWorkflowTimings::default(),
         }
     }
-
-    /// Overrides durable workflow timers (useful in fast E2E runs).
-    #[must_use]
-    pub const fn with_timings(mut self, timings: RefundWorkflowTimings) -> Self {
-        self.timings = timings;
-        self
-    }
 }
 
 #[async_trait]
@@ -125,7 +118,10 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             .client
             .get_workflow_handle::<RefundWorkflow>(workflow_id);
         let opts = WorkflowExecuteUpdateOptions::builder()
-            .update_id(format!("human-decision-{task_id}"))
+            .update_id(format!(
+                "human-decision-{task_id}-{actor_id}-{}",
+                decision.as_str()
+            ))
             .build();
 
         let update = HumanDecisionUpdate {

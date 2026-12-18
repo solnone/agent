@@ -8,7 +8,9 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{error::ApiError, middleware::TraceId, state::AppState};
+use crate::{
+    error::ApiError, handlers::common::append_audit_logged, middleware::TraceId, state::AppState,
+};
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
 const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
@@ -19,7 +21,7 @@ struct LineWebhookPayload {
     events: Vec<LineEvent>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct LineEvent {
     #[serde(rename = "type")]
     event_type: String,
@@ -31,13 +33,13 @@ struct LineEvent {
     message: Option<LineMessage>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct LineSource {
     #[serde(rename = "userId")]
     user_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 struct LineMessage {
     #[serde(rename = "type")]
     message_type: String,
@@ -108,15 +110,26 @@ pub async fn line_webhook(
         if event.event_type != "message" {
             continue;
         }
+        let webhook_event_id = event.webhook_event_id.trim();
+        if webhook_event_id.is_empty() {
+            continue;
+        }
         let Some(text) = event
             .message
             .as_ref()
             .filter(|m| m.message_type == "text")
             .and_then(|m| m.text.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
         else {
             continue;
         };
-        let Some(customer_line_id) = event.source.as_ref().and_then(|s| s.user_id.as_deref())
+        let Some(customer_line_id) = event
+            .source
+            .as_ref()
+            .and_then(|s| s.user_id.as_deref())
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
         else {
             continue;
         };
@@ -124,7 +137,7 @@ pub async fn line_webhook(
         let wf = ingest_line_text_event(
             &state,
             &trace_id,
-            &event.webhook_event_id,
+            webhook_event_id,
             customer_line_id,
             text,
             event.reply_token.as_deref(),
@@ -173,8 +186,10 @@ pub async fn line_simulator_send(
 
     let event_id = req
         .event_id
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| format!("sim-{}", Uuid::new_v4()));
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| format!("sim-{}", Uuid::new_v4()), str::to_owned);
 
     match ingest_line_text_event(
         &state,
@@ -236,9 +251,9 @@ async fn ingest_line_text_event(
 
     match dispatch_res {
         Ok(workflow_id) => {
-            let _ = state
-                .audit_logs
-                .append(NewAuditLog {
+            append_audit_logged(
+                state,
+                NewAuditLog {
                     trace_id: trace_id.to_owned(),
                     workflow_id: Some(workflow_id.clone()),
                     entity_type: "line_event".to_owned(),
@@ -250,9 +265,10 @@ async fn ingest_line_text_event(
                         "event_id": event_id,
                         "text_length": text.chars().count(),
                     }),
-                })
-                .await;
-            let _ = state
+                },
+            )
+            .await;
+            if let Err(err) = state
                 .idempotency
                 .complete(
                     LINE_WEBHOOK_SCOPE,
@@ -260,14 +276,20 @@ async fn ingest_line_text_event(
                     200,
                     json!({ "workflow_id": workflow_id }),
                 )
-                .await;
+                .await
+            {
+                tracing::warn!(event_id, trace_id, error = %err, "failed to complete webhook idempotency record");
+            }
             Ok(Some(workflow_id))
         }
         Err(err) => {
-            let _ = state
+            if let Err(rel_err) = state
                 .idempotency
                 .release(LINE_WEBHOOK_SCOPE, event_id)
-                .await;
+                .await
+            {
+                tracing::warn!(event_id, trace_id, error = %rel_err, "failed to release webhook idempotency key");
+            }
             Err(ApiError::from(err).with_trace_id(trace_id))
         }
     }

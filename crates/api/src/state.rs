@@ -3,19 +3,23 @@
 use std::sync::Arc;
 
 use domain::{
-    ApprovalTaskRepository, AuditLogRepository, IdempotencyStore, LineNotifier, OrderRepository,
-    PaymentGateway, RefundCaseRepository, RefundPolicyConfig, RefundTransactionRepository,
-    UserRepository,
+    ApprovalTaskRepository, AuditLogRepository, IdempotencyStore, OrderRepository, PaymentGateway,
+    RefundCaseRepository, RefundPolicyConfig, RefundSettlementRepository,
+    RefundTransactionRepository, UserRepository,
 };
 use infrastructure::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryIdempotencyStore,
-    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository,
-    InMemoryUserRepository, JwtService, MockLineNotifier, MockPaymentGateway,
+    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService, MockPaymentGateway,
+    RefundExecutionService,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 
-use crate::workflow_port::{RecordingWorkflowDispatcher, WorkflowDispatcher};
+use crate::{
+    middleware::LoginRateLimiter,
+    workflow_port::{RecordingWorkflowDispatcher, WorkflowDispatcher},
+};
 
 /// Shared dependency container passed to Axum via `Router::with_state`.
 #[derive(Clone)]
@@ -25,16 +29,17 @@ pub struct AppState {
     pub cases: Arc<dyn RefundCaseRepository>,
     pub approvals: Arc<dyn ApprovalTaskRepository>,
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
+    pub settlement: Arc<dyn RefundSettlementRepository>,
     pub idempotency: Arc<dyn IdempotencyStore>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
-    pub line_notifier: Arc<dyn LineNotifier>,
     pub workflow_dispatcher: Arc<dyn WorkflowDispatcher>,
     pub jwt_service: JwtService,
     pub policy: RefundPolicyConfig,
     pub line_channel_secret: SecretString,
     pub enable_line_simulator: bool,
     pub cors_allowed_origins: Vec<String>,
+    pub login_rate_limiter: LoginRateLimiter,
     pub metrics_handle: Option<PrometheusHandle>,
 }
 
@@ -46,10 +51,10 @@ pub struct InMemoryTestContext {
     pub cases: InMemoryRefundCaseRepository,
     pub approvals: InMemoryApprovalTaskRepository,
     pub refund_txs: InMemoryRefundTransactionRepository,
+    pub settlement: InMemoryRefundSettlementRepository,
     pub idempotency: InMemoryIdempotencyStore,
     pub audit_logs: InMemoryAuditLogRepository,
     pub payment_gateway: MockPaymentGateway,
-    pub line_notifier: MockLineNotifier,
     pub workflow_dispatcher: RecordingWorkflowDispatcher,
 }
 
@@ -65,10 +70,14 @@ impl AppState {
         let cases = InMemoryRefundCaseRepository::new();
         let approvals = InMemoryApprovalTaskRepository::new();
         let refund_txs = InMemoryRefundTransactionRepository::new();
+        let settlement = InMemoryRefundSettlementRepository::new(
+            orders.clone(),
+            cases.clone(),
+            refund_txs.clone(),
+        );
         let idempotency = InMemoryIdempotencyStore::new();
         let audit_logs = InMemoryAuditLogRepository::new();
         let payment_gateway = MockPaymentGateway::new();
-        let line_notifier = MockLineNotifier::new();
         let workflow_dispatcher = RecordingWorkflowDispatcher::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
 
@@ -78,16 +87,17 @@ impl AppState {
             cases: Arc::new(cases.clone()),
             approvals: Arc::new(approvals.clone()),
             refund_txs: Arc::new(refund_txs.clone()),
+            settlement: Arc::new(settlement.clone()),
             idempotency: Arc::new(idempotency.clone()),
             audit_logs: Arc::new(audit_logs.clone()),
             payment_gateway: Arc::new(payment_gateway.clone()),
-            line_notifier: Arc::new(line_notifier.clone()),
             workflow_dispatcher: Arc::new(workflow_dispatcher.clone()),
             jwt_service,
             policy: RefundPolicyConfig::default(),
             line_channel_secret: SecretString::from(line_channel_secret.to_owned()),
             enable_line_simulator,
             cors_allowed_origins: vec!["http://localhost:3000".to_owned()],
+            login_rate_limiter: LoginRateLimiter::default(),
             metrics_handle: None,
         };
 
@@ -98,11 +108,23 @@ impl AppState {
             cases,
             approvals,
             refund_txs,
+            settlement,
             idempotency,
             audit_logs,
             payment_gateway,
-            line_notifier,
             workflow_dispatcher,
         })
+    }
+
+    /// Builds a shared [`RefundExecutionService`] wired to the state's repositories and gateway.
+    pub fn refund_executor(&self) -> RefundExecutionService {
+        RefundExecutionService::new(
+            Arc::clone(&self.orders),
+            Arc::clone(&self.cases),
+            Arc::clone(&self.refund_txs),
+            Arc::clone(&self.settlement),
+            Arc::clone(&self.audit_logs),
+            Arc::clone(&self.payment_gateway),
+        )
     }
 }

@@ -14,7 +14,8 @@ pub use error::DomainError;
 pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry,
     IdempotencyRecord, IdempotencyStatus, NewAuditLog, Order, OrderStatus, RefundCase,
-    RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, SystemRole, User, UserRole,
+    RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+    canonical_provider_idempotency_key,
 };
 pub use money::{Currency, Money};
 pub use policy::{
@@ -25,7 +26,7 @@ pub use ports::{
     ApprovalTaskRepository, AuditLogRepository, CreateRefundCase, GatewayError, GatewayQueryResult,
     GatewayRefundRequest, GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore,
     LineNotifier, OrderRepository, PaymentGateway, RefundCaseRepository,
-    RefundTransactionRepository, UserRepository,
+    RefundSettlementRepository, RefundTransactionRepository, SettleRefundOutcome, UserRepository,
 };
 
 #[cfg(test)]
@@ -47,7 +48,7 @@ mod tests {
             id: Uuid::new_v4(),
             order_no: "ORD-2026-001".to_owned(),
             customer_line_id: "U123456".to_owned(),
-            amount: Money::new(amount_minor, Currency::Twd).unwrap(),
+            amount: twd(amount_minor),
             refunded: Money::zero(Currency::Twd),
             status,
             shipped_at: matches!(status, OrderStatus::Shipping | OrderStatus::Shipped)
@@ -64,8 +65,8 @@ mod tests {
             Err(DomainError::InvalidMoney(_))
         ));
 
-        let a = Money::new(500, Currency::Twd).unwrap();
-        let b = Money::new(300, Currency::Twd).unwrap();
+        let a = twd(500);
+        let b = twd(300);
         let usd = Money::new(100, Currency::Usd).unwrap();
 
         assert_eq!(a.checked_add(b).unwrap().minor(), 800);
@@ -79,11 +80,14 @@ mod tests {
             Err(DomainError::InvalidMoney(_))
         ));
 
-        let max = Money::new(i64::MAX, Currency::Twd).unwrap();
+        let max = twd(i64::MAX);
         assert!(matches!(
-            max.checked_add(Money::new(1, Currency::Twd).unwrap()),
+            max.checked_add(twd(1)),
             Err(DomainError::InvalidMoney(_))
         ));
+
+        let neg_json: Result<Money, _> = serde_json::from_str(r#"{"minor":-500,"currency":"TWD"}"#);
+        assert!(neg_json.is_err());
     }
 
     #[test]
@@ -296,18 +300,14 @@ mod tests {
         ));
 
         // Partial refund -> PartiallyRefunded
-        let (new_refunded, next_status) = order
-            .apply_refund(Money::new(400, Currency::Twd).unwrap())
-            .unwrap();
+        let (new_refunded, next_status) = order.apply_refund(twd(400)).unwrap();
         assert_eq!(new_refunded.minor(), 400);
         assert_eq!(next_status, OrderStatus::PartiallyRefunded);
 
         // Remaining -> Refunded
         order.refunded = new_refunded;
         order.status = next_status;
-        let (full_refunded, final_status) = order
-            .apply_refund(Money::new(600, Currency::Twd).unwrap())
-            .unwrap();
+        let (full_refunded, final_status) = order.apply_refund(twd(600)).unwrap();
         assert_eq!(full_refunded.minor(), 1_000);
         assert_eq!(final_status, OrderStatus::Refunded);
 
@@ -319,7 +319,7 @@ mod tests {
         ] {
             let blocked = sample_order(status, 1_000, 1);
             assert!(matches!(
-                blocked.apply_refund(Money::new(100, Currency::Twd).unwrap()),
+                blocked.apply_refund(twd(100)),
                 Err(DomainError::Conflict(_))
             ));
         }
@@ -381,6 +381,18 @@ mod tests {
             EligibilityOutcome::EligibleAutoApprove { .. }
         ));
 
+        let past_window_by_one_sec = Order {
+            created_at: now - Duration::days(14) - Duration::seconds(1),
+            ..sample_order(OrderStatus::Paid, 1_000, 14)
+        };
+        assert!(matches!(
+            evaluate_refund_eligibility(&cfg, &past_window_by_one_sec, twd(500), now, 0).unwrap(),
+            EligibilityOutcome::Ineligible {
+                code: IneligibilityCode::RefundWindowExpired,
+                ..
+            }
+        ));
+
         let past_window = Order {
             created_at: now - Duration::days(15),
             ..sample_order(OrderStatus::Paid, 1_000, 15)
@@ -440,6 +452,70 @@ mod tests {
             EligibilityOutcome::EligibleNeedsHumanReview {
                 risk_level: RiskLevel::Medium,
                 required_role: UserRole::RefundReviewer,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn policy_uses_currency_specific_thresholds_for_usd() {
+        let cfg = RefundPolicyConfig::default();
+        let now = Utc::now();
+        let usd_order = Order {
+            id: Uuid::new_v4(),
+            order_no: "ORD-USD-1".to_owned(),
+            customer_line_id: "U-USD".to_owned(),
+            amount: Money::new(100_000, Currency::Usd).unwrap(),
+            refunded: Money::zero(Currency::Usd),
+            status: OrderStatus::Paid,
+            shipped_at: None,
+            created_at: now - Duration::days(1),
+            updated_at: now,
+        };
+
+        // $50.00 (5000 cents) -> AutoApprove under USD $100 threshold (even though >= 3000 TWD)
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(5_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleAutoApprove { .. }
+        ));
+
+        // $100.00 (10_000 cents) -> RefundReviewer
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(10_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleNeedsHumanReview {
+                risk_level: RiskLevel::High,
+                required_role: UserRole::RefundReviewer,
+                ..
+            }
+        ));
+
+        // $600.00 (60_000 cents) -> FinanceApprover
+        assert!(matches!(
+            evaluate_refund_eligibility(
+                &cfg,
+                &usd_order,
+                Money::new(60_000, Currency::Usd).unwrap(),
+                now,
+                0
+            )
+            .unwrap(),
+            EligibilityOutcome::EligibleNeedsHumanReview {
+                risk_level: RiskLevel::Critical,
+                required_role: UserRole::FinanceApprover,
                 ..
             }
         ));
@@ -792,6 +868,41 @@ mod tests {
         check_enum!(
             IdempotencyStatus,
             [IdempotencyStatus::InProgress, IdempotencyStatus::Completed]
+        );
+    }
+
+    #[test]
+    fn user_debug_redacts_password_hash_and_ineligibility_code_is_screaming_snake_case() {
+        let now = Utc::now();
+        let user = User {
+            id: Uuid::new_v4(),
+            email: "reviewer@example.com".to_owned(),
+            password_hash: "super-secret-argon2-hash".to_owned(),
+            role: UserRole::RefundReviewer,
+            is_active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let dbg = format!("{user:?}");
+        assert!(!dbg.contains("super-secret-argon2-hash"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        assert_eq!(IneligibilityCode::InvalidAmount.as_str(), "INVALID_AMOUNT");
+        assert_eq!(
+            IneligibilityCode::CurrencyMismatch.as_str(),
+            "CURRENCY_MISMATCH"
+        );
+        assert_eq!(
+            IneligibilityCode::OrderStatusNotRefundable.as_str(),
+            "ORDER_STATUS_NOT_REFUNDABLE"
+        );
+        assert_eq!(
+            IneligibilityCode::ExceedsRefundableBalance.as_str(),
+            "EXCEEDS_REFUNDABLE_BALANCE"
+        );
+        assert_eq!(
+            IneligibilityCode::RefundWindowExpired.as_str(),
+            "REFUND_WINDOW_EXPIRED"
         );
     }
 }

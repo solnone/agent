@@ -143,6 +143,13 @@ pub trait RefundCaseRepository: Send + Sync {
         next_status: RefundCaseStatus,
         risk_level: Option<RiskLevel>,
     ) -> Result<RefundCase, DomainError>;
+    async fn update_request_details(
+        &self,
+        id: Uuid,
+        order_id: Option<Uuid>,
+        requested_amount: Option<Money>,
+        reason: Option<String>,
+    ) -> Result<RefundCase, DomainError>;
     async fn count_recent_by_customer(
         &self,
         customer_line_id: &str,
@@ -200,6 +207,29 @@ pub trait RefundTransactionRepository: Send + Sync {
     ) -> Result<RefundTransaction, DomainError>;
 }
 
+/// Result of atomically settling a confirmed gateway refund across transaction, order, and case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettleRefundOutcome {
+    pub tx: RefundTransaction,
+    pub order: Option<Order>,
+    pub case: RefundCase,
+    pub already_settled: bool,
+}
+
+/// Atomic multi-table persistence port preventing partial-refund double-deduction on retries.
+#[async_trait]
+pub trait RefundSettlementRepository: Send + Sync {
+    /// Atomically marks `tx_id` as `SUCCEEDED`, deducts order refundable balance once,
+    /// and transitions `case_id` to `REFUNDED` within a single transaction boundary.
+    async fn settle_succeeded_refund(
+        &self,
+        tx_id: Uuid,
+        case_id: Uuid,
+        provider_tx_id: String,
+        reconciled_at: Option<DateTime<Utc>>,
+    ) -> Result<SettleRefundOutcome, DomainError>;
+}
+
 /// Distributed/DB-backed idempotency store port.
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
@@ -220,6 +250,10 @@ pub trait IdempotencyStore: Send + Sync {
     ) -> Result<(), DomainError>;
 
     async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError>;
+
+    /// Deletes up to `batch_limit` expired idempotency entries (`expires_at <= now`).
+    async fn purge_expired(&self, now: DateTime<Utc>, batch_limit: u64)
+    -> Result<u64, DomainError>;
 }
 
 /// Append-only tamper-evident audit log repository port.
@@ -232,6 +266,12 @@ pub trait AuditLogRepository: Send + Sync {
         entity_id: &str,
     ) -> Result<Vec<AuditLogEntry>, DomainError>;
     async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError>;
+    /// Lists up to `limit` audit entries with `id > after_id` ordered by ascending `id`.
+    async fn list_after_id(
+        &self,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError>;
 }
 
 /// External payment gateway port supporting both execution and timeout reconciliation.

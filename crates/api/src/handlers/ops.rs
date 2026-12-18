@@ -1,5 +1,7 @@
 //! Lightweight self-contained Operations & HITL Approval Dashboard served at `GET /ops`.
 
+use std::sync::OnceLock;
+
 use axum::{extract::State, response::Html};
 
 use crate::state::AppState;
@@ -115,13 +117,14 @@ const OPS_HTML_TEMPLATE: &str = r#"<!doctype html>
     }
 
     async function decide(taskId, decision) {
-      const note = prompt(`請輸入 ${decision} 決策備註（可留空）:`) || "";
+      const note = prompt(`請輸入 ${decision} 決策備註（可留空）:`);
+      if (note === null) return;
       const res = await fetch(`/api/v1/approvals/${taskId}/decision`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "Authorization": `Bearer ${jwtToken}`,
-          "Idempotency-Key": `ops-${taskId}-${decision}-${Date.now()}`
+          "Idempotency-Key": `ops-${taskId}-${decision}`
         },
         body: JSON.stringify({ decision, note: note || null })
       });
@@ -157,16 +160,27 @@ const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
       </div>
     </div>"#;
 
-/// Serves the self-contained HTML Operations & HITL Approval Dashboard.
-pub async fn ops_dashboard(State(state): State<AppState>) -> Html<String> {
-    let (sim_section, default_email, default_password) = if state.enable_line_simulator {
+static OPS_HTML_WITH_SIM: OnceLock<String> = OnceLock::new();
+static OPS_HTML_NO_SIM: OnceLock<String> = OnceLock::new();
+
+fn render_ops_html(enable_simulator: bool) -> String {
+    let (sim_section, default_email, default_password) = if enable_simulator {
         (SIMULATOR_CARD_HTML, "reviewer@example.com", "Reviewer123!")
     } else {
         ("", "", "")
     };
-    let html = OPS_HTML_TEMPLATE
+    OPS_HTML_TEMPLATE
         .replace("__SIMULATOR_SECTION__", sim_section)
         .replace("__DEFAULT_EMAIL__", default_email)
-        .replace("__DEFAULT_PASSWORD__", default_password);
-    Html(html)
+        .replace("__DEFAULT_PASSWORD__", default_password)
+}
+
+/// Serves the self-contained HTML Operations & HITL Approval Dashboard.
+pub async fn ops_dashboard(State(state): State<AppState>) -> Html<String> {
+    let html = if state.enable_line_simulator {
+        OPS_HTML_WITH_SIM.get_or_init(|| render_ops_html(true))
+    } else {
+        OPS_HTML_NO_SIM.get_or_init(|| render_ops_html(false))
+    };
+    Html(html.clone())
 }

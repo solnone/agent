@@ -5,8 +5,8 @@ use axum::{
     extract::{Path, Query, State},
 };
 use chrono::{DateTime, Utc};
-use domain::{AuditLogEntry, RefundCase, UserRole};
-use infrastructure::verify_audit_chain;
+use domain::{AuditLogEntry, RefundCase};
+use infrastructure::verify_audit_log_stream;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -14,9 +14,12 @@ use workflows::WorkflowStatusSnapshot;
 
 use crate::{
     error::ApiError,
+    handlers::common::{APPROVAL_QUEUE_ROLES, AUDIT_READ_ROLES, ORDER_READ_ROLES, load_case},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
+
+const AUDIT_VERIFY_BATCH_SIZE: u64 = 1_000;
 
 /// Serialized refund case returned by `GET /api/v1/cases/{case_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -121,6 +124,7 @@ pub struct WorkflowStatusResponse {
     pub sla_escalated: bool,
     pub clarification_turns: u32,
     pub reconcile_attempts: u32,
+    pub pending_message_count: usize,
     pub last_message: Option<String>,
 }
 
@@ -138,6 +142,7 @@ impl From<WorkflowStatusSnapshot> for WorkflowStatusResponse {
             sla_escalated: s.sla_escalated,
             clarification_turns: s.clarification_turns,
             reconcile_attempts: s.reconcile_attempts,
+            pending_message_count: s.pending_message_count,
             last_message: s.last_message,
         }
     }
@@ -161,16 +166,7 @@ pub async fn get_workflow_status(
     TraceId(trace_id): TraceId,
     Path(workflow_id): Path<String>,
 ) -> Result<Json<WorkflowStatusResponse>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::RefundReviewer,
-            UserRole::FinanceApprover,
-            UserRole::Auditor,
-            UserRole::Admin,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
     let snapshot = state
         .workflow_dispatcher
@@ -202,27 +198,9 @@ pub async fn get_case(
     TraceId(trace_id): TraceId,
     Path(case_id): Path<Uuid>,
 ) -> Result<Json<RefundCaseDto>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::CustomerSupport,
-            UserRole::RefundReviewer,
-            UserRole::FinanceApprover,
-            UserRole::Auditor,
-            UserRole::Admin,
-            UserRole::ServiceAccount,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, ORDER_READ_ROLES, &trace_id)?;
 
-    let case = state
-        .cases
-        .find_by_id(case_id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
-        .ok_or_else(|| {
-            ApiError::not_found(format!("refund case {case_id} not found")).with_trace_id(&trace_id)
-        })?;
+    let case = load_case(&state, case_id, &trace_id).await?;
 
     Ok(Json(RefundCaseDto::from(case)))
 }
@@ -244,23 +222,30 @@ pub async fn list_audit_logs(
     TraceId(trace_id): TraceId,
     Query(query): Query<AuditLogQuery>,
 ) -> Result<Json<Vec<AuditLogDto>>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::Auditor,
-            UserRole::FinanceApprover,
-            UserRole::Admin,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
-    let entries = if let (Some(etype), Some(eid)) =
-        (query.entity_type.as_deref(), query.entity_id.as_deref())
-    {
-        state.audit_logs.list_by_entity(etype, eid).await
-    } else {
-        let limit = query.limit.unwrap_or(200).min(1000);
-        state.audit_logs.list_all_ordered(limit).await
+    let entries = match (query.entity_type.as_deref(), query.entity_id.as_deref()) {
+        (Some(etype), Some(eid)) => {
+            let etype = etype.trim();
+            let eid = eid.trim();
+            if etype.is_empty() || eid.is_empty() {
+                return Err(ApiError::bad_request(
+                    "entity_type and entity_id must not be empty when filtering",
+                )
+                .with_trace_id(&trace_id));
+            }
+            state.audit_logs.list_by_entity(etype, eid).await
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(ApiError::bad_request(
+                "entity_type and entity_id must both be provided when filtering",
+            )
+            .with_trace_id(&trace_id));
+        }
+        (None, None) => {
+            let limit = query.limit.unwrap_or(200).min(1000);
+            state.audit_logs.list_all_ordered(limit).await
+        }
     }
     .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
@@ -283,26 +268,15 @@ pub async fn verify_audit_logs(
     AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<AuditVerifyResponse>, ApiError> {
-    require_role(
-        &user,
-        &[
-            UserRole::Auditor,
-            UserRole::FinanceApprover,
-            UserRole::Admin,
-        ],
-        &trace_id,
-    )?;
+    require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
-    let entries = state
-        .audit_logs
-        .list_all_ordered(10_000)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-
-    verify_audit_chain(&entries).map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let checked_entries =
+        verify_audit_log_stream(state.audit_logs.as_ref(), AUDIT_VERIFY_BATCH_SIZE)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     Ok(Json(AuditVerifyResponse {
         valid: true,
-        checked_entries: entries.len(),
+        checked_entries,
     }))
 }

@@ -36,21 +36,40 @@ impl FromStr for Currency {
     type Err = DomainError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "TWD" => Ok(Self::Twd),
-            "USD" => Ok(Self::Usd),
-            other => Err(DomainError::InvalidMoney(format!(
-                "unsupported currency '{other}'"
-            ))),
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("TWD") {
+            Ok(Self::Twd)
+        } else if trimmed.eq_ignore_ascii_case("USD") {
+            Ok(Self::Usd)
+        } else {
+            Err(DomainError::InvalidMoney(format!(
+                "unsupported currency '{}'",
+                trimmed.to_ascii_uppercase()
+            )))
         }
     }
 }
 
+#[derive(Deserialize)]
+struct RawMoney {
+    minor: i64,
+    currency: Currency,
+}
+
 /// Non-negative monetary amount represented strictly in integer minor units.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawMoney")]
 pub struct Money {
     minor: i64,
     currency: Currency,
+}
+
+impl TryFrom<RawMoney> for Money {
+    type Error = DomainError;
+
+    fn try_from(raw: RawMoney) -> Result<Self, Self::Error> {
+        Self::new(raw.minor, raw.currency)
+    }
 }
 
 impl Money {

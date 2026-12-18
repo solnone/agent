@@ -54,7 +54,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
         order_no: "ORD-2026-002".to_owned(),
         amount: eval.requested_amount,
         reason: "買錯".to_owned(),
-        provider_idempotency_key: format!("wf-refund-{}", eval.case_id),
+        provider_idempotency_key: domain::canonical_provider_idempotency_key(eval.case_id),
     };
 
     // 1. Transient503 returns retryable ActivityError.

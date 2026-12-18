@@ -9,6 +9,7 @@ use domain::{
     ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, DomainError, EligibilityOutcome,
     GatewayRefundRequest, LineNotifier, OrderRepository, OrderStatus, PaymentGateway,
     RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository, RefundTxStatus,
+    canonical_provider_idempotency_key,
 };
 use infrastructure::FaultMode;
 use temporalio_sdk::testing::ActivityEnvironment;
@@ -45,7 +46,7 @@ fn exec_input(tag: &str, eval: &EvaluateCaseOutput) -> ExecuteRefundActivityInpu
         order_no: eval.order_no.clone(),
         amount: eval.requested_amount,
         reason: format!("{tag} reason"),
-        provider_idempotency_key: format!("wf-refund-{}", eval.case_id),
+        provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
     }
 }
 
@@ -119,7 +120,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 order_no: "ORD-2026-002".to_owned(),
                 amount: eval.requested_amount,
                 reason: "買錯商品".to_owned(),
-                provider_idempotency_key: format!("wf-refund-{}", eval.case_id),
+                provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
             },
         )
         .await
@@ -199,7 +200,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
         order_no: "ORD-2026-002".to_owned(),
         amount: eval.requested_amount,
         reason: "買錯商品".to_owned(),
-        provider_idempotency_key: format!("wf-refund-{}", eval.case_id),
+        provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
     };
 
     let first = env
@@ -412,7 +413,7 @@ async fn evaluate_case_handles_request_info_reevaluation() {
         RefundCaseStatus::WaitingCustomerInfo
     );
 
-    let mut reeval_input = eval_input("reqinfo", "ORD-2026-001", 3_500);
+    let mut reeval_input = eval_input("reqinfo", "ORD-2026-001", 3_100);
     reeval_input.trace_id = "trace-reqinfo-2".to_owned();
     reeval_input.existing_case_id = Some(eval1.case_id);
     reeval_input.reason = "已補齊照片".to_owned();
@@ -426,16 +427,18 @@ async fn evaluate_case_handles_request_info_reevaluation() {
     assert_eq!(eval2.case_id, eval1.case_id);
     assert!(eval2.approval_task_id.is_some());
     assert_ne!(eval2.approval_task_id, Some(task1));
+    let persisted = harness
+        .cases
+        .find_by_id(eval1.case_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.status, RefundCaseStatus::PendingHumanApproval);
     assert_eq!(
-        harness
-            .cases
-            .find_by_id(eval1.case_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        RefundCaseStatus::PendingHumanApproval
+        persisted.requested_amount.map(domain::Money::minor),
+        Some(3_100)
     );
+    assert_eq!(persisted.reason.as_deref(), Some("已補齊照片"));
 }
 
 #[tokio::test]
@@ -824,4 +827,105 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             ("U-1".to_owned(), "direct push".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn partial_refund_retry_after_tx_succeeded_never_double_deducts_order() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("partial-retry", "ORD-2026-002", 400),
+        )
+        .await
+        .unwrap();
+
+    let exec_in = exec_input("partial-retry", &eval);
+    let out1 = env
+        .run(RefundActivities::execute_refund_payment, exec_in.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        out1,
+        ExecuteRefundActivityOutput::Succeeded { .. }
+    ));
+
+    // Re-running execute_refund_payment (e.g. Temporal retry after commit) must be idempotent
+    // and must NOT deduct a second 400 from the remaining 800 balance.
+    let out2 = env
+        .run(RefundActivities::execute_refund_payment, exec_in)
+        .await
+        .unwrap();
+    assert!(matches!(
+        out2,
+        ExecuteRefundActivityOutput::Succeeded { .. }
+    ));
+
+    let order = harness
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.refunded.minor(), 400);
+    assert_eq!(order.status, OrderStatus::PartiallyRefunded);
+}
+
+#[tokio::test]
+async fn worker_reconcile_rejects_gateway_amount_mismatch() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("amt-mismatch", "ORD-2026-002", 500),
+        )
+        .await
+        .unwrap();
+
+    let mismatched_key = "refund-case-amt-mismatch";
+    harness
+        .gateway
+        .execute_refund(GatewayRefundRequest {
+            provider_idempotency_key: mismatched_key.to_owned(),
+            order_no: "ORD-2026-002".to_owned(),
+            amount: domain::Money::new(900, domain::Currency::Twd).unwrap(),
+            reason: "mismatch seed".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let tx = harness
+        .refund_txs
+        .create_pending(eval.case_id, mismatched_key, eval.requested_amount)
+        .await
+        .unwrap();
+    harness
+        .refund_txs
+        .update_status(
+            tx.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let err = env
+        .run(
+            RefundActivities::reconcile_refund_payment,
+            reconcile_input("amt-mismatch", &eval, tx.id),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not match expected"));
 }

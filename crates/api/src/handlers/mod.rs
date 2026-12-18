@@ -3,6 +3,7 @@
 pub mod approvals;
 pub mod auth;
 pub mod cases_audit;
+pub(crate) mod common;
 pub mod health;
 pub mod ops;
 pub mod orders;

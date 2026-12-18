@@ -5,35 +5,45 @@ pub mod audit;
 pub mod auth;
 pub mod config;
 pub mod db;
-pub mod entities;
+pub(crate) mod entities;
 pub mod idempotency;
 pub mod in_memory;
 pub mod line;
 pub mod payment_gateway;
+pub mod refund_execution;
 pub mod repositories;
 pub mod seed;
 pub mod telemetry;
 
 pub use audit::{
     AuditHashInput, GENESIS_HASH, PgAuditLogRepository, canonicalize_json, compute_entry_hash,
-    redact_pii, verify_audit_chain, verify_audit_chain_from,
+    redact_pii, verify_audit_chain, verify_audit_chain_from, verify_audit_log_stream,
 };
 pub use auth::{
     AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, PasswordService,
     compute_line_signature, verify_line_signature,
 };
-pub use config::{AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat};
+pub use config::{
+    AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat, PaymentGatewayKind,
+};
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, InMemoryUserRepository,
+    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryRefundTransactionRepository, InMemoryUserRepository,
 };
 pub use line::{HttpLineNotifier, MockLineNotifier, RecordedLineMessage};
-pub use payment_gateway::{FaultMode, MockPaymentGateway};
+pub use payment_gateway::{
+    FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
+};
+pub use refund_execution::{
+    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
+    RefundExecutionError, RefundExecutionService,
+};
 pub use repositories::{
     PgApprovalTaskRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundTransactionRepository, PgUserRepository,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
 };
 pub use seed::seed_demo_data;
 pub use telemetry::init_tracing;
@@ -44,9 +54,10 @@ mod tests {
     use chrono::{DateTime, Duration, Utc};
     use domain::{
         ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogEntry,
-        CreateRefundCase, Currency, DomainError, GatewayError, GatewayQueryResult,
-        GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore, LineNotifier, Money,
-        OrderRepository, OrderStatus, PaymentGateway, RefundCaseRepository, RefundCaseStatus,
+        AuditLogRepository, CreateRefundCase, Currency, DomainError, GatewayError,
+        GatewayQueryResult, GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore,
+        LineNotifier, Money, NewAuditLog, OrderRepository, OrderStatus, PaymentGateway,
+        RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
         RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRole,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
@@ -631,8 +642,6 @@ mod tests {
         assert_eq!(updated.version, 2);
         assert_eq!(updated.risk_level, RiskLevel::High);
 
-        // Ensure distinct created_at timestamps on Windows before querying latest by workflow_id.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         let c2 = cases
             .create(sample_case_input(
                 "RC-2",
@@ -833,5 +842,201 @@ mod tests {
         let drained = mock.take_messages();
         assert_eq!(drained.len(), 2);
         assert_eq!(mock.messages(), []);
+    }
+
+    #[tokio::test]
+    async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
+        let orders = InMemoryOrderRepository::new();
+        let cases = InMemoryRefundCaseRepository::new();
+        let txs = InMemoryRefundTransactionRepository::new();
+        let settlement =
+            InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone());
+
+        let order = orders
+            .create(
+                "ORD-SETTLE-1",
+                "U-1",
+                Money::new(1_000, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await
+            .unwrap();
+        let case = cases
+            .create(CreateRefundCase {
+                case_no: "RC-SETTLE-1".to_owned(),
+                order_id: Some(order.id),
+                workflow_id: "wf-settle-1".to_owned(),
+                customer_line_id: "U-1".to_owned(),
+                requested_amount: Some(Money::new(300, Currency::Twd).unwrap()),
+                reason: Some("partial".to_owned()),
+                status: RefundCaseStatus::RefundExecuting,
+                risk_level: RiskLevel::Low,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+        let tx = txs
+            .create_pending(
+                case.id,
+                "refund-case-settle-1",
+                Money::new(300, Currency::Twd).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let first = settlement
+            .settle_succeeded_refund(tx.id, case.id, "pgw-1".to_owned(), None)
+            .await
+            .unwrap();
+        assert!(!first.already_settled);
+        assert_eq!(first.order.as_ref().unwrap().refunded.minor(), 300);
+        assert_eq!(first.case.status, RefundCaseStatus::Refunded);
+
+        let second = settlement
+            .settle_succeeded_refund(tx.id, case.id, "pgw-1".to_owned(), None)
+            .await
+            .unwrap();
+        assert!(second.already_settled);
+        assert_eq!(second.order.as_ref().unwrap().refunded.minor(), 300);
+    }
+
+    #[tokio::test]
+    async fn in_memory_case_repo_updates_request_details() {
+        let cases = InMemoryRefundCaseRepository::new();
+        let orig_order = Uuid::new_v4();
+        let new_order = Uuid::new_v4();
+        let created = cases
+            .create(sample_case_input(
+                "RC-UPD-1",
+                "wf-upd-1",
+                orig_order,
+                RefundCaseStatus::WaitingCustomerInfo,
+            ))
+            .await
+            .unwrap();
+
+        let updated = cases
+            .update_request_details(
+                created.id,
+                Some(new_order),
+                Some(Money::new(1_800, Currency::Twd).unwrap()),
+                Some("updated reason".to_owned()),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updated.order_id, Some(new_order));
+        assert_eq!(updated.requested_amount.unwrap().minor(), 1_800);
+        assert_eq!(updated.reason.as_deref(), Some("updated reason"));
+    }
+
+    #[tokio::test]
+    async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
+        struct TamperingRepo {
+            inner: InMemoryAuditLogRepository,
+        }
+
+        #[async_trait::async_trait]
+        impl AuditLogRepository for TamperingRepo {
+            async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+                self.inner.append(entry).await
+            }
+            async fn list_by_entity(
+                &self,
+                entity_type: &str,
+                entity_id: &str,
+            ) -> Result<Vec<AuditLogEntry>, DomainError> {
+                self.inner.list_by_entity(entity_type, entity_id).await
+            }
+            async fn list_all_ordered(
+                &self,
+                limit: u64,
+            ) -> Result<Vec<AuditLogEntry>, DomainError> {
+                self.inner.list_all_ordered(limit).await
+            }
+            async fn list_after_id(
+                &self,
+                after_id: i64,
+                limit: u64,
+            ) -> Result<Vec<AuditLogEntry>, DomainError> {
+                let mut rows = self.inner.list_after_id(after_id, limit).await?;
+                if let Some(row) = rows.iter_mut().find(|r| r.id == 5) {
+                    row.action = "TAMPERED".to_owned();
+                }
+                Ok(rows)
+            }
+        }
+
+        let repo = InMemoryAuditLogRepository::new();
+        for idx in 0..10 {
+            repo.append(NewAuditLog {
+                trace_id: format!("trace-stream-{idx}"),
+                workflow_id: None,
+                entity_type: "order".to_owned(),
+                entity_id: format!("ord-{idx}"),
+                actor_type: ActorType::System,
+                actor_id: "stream-test".to_owned(),
+                action: "CHECKED".to_owned(),
+                payload_json: json!({ "idx": idx }),
+            })
+            .await
+            .unwrap();
+        }
+
+        let checked = verify_audit_log_stream(&repo, 3).await.unwrap();
+        assert_eq!(checked, 10);
+
+        let tampered_repo = TamperingRepo { inner: repo };
+        assert!(matches!(
+            verify_audit_log_stream(&tampered_repo, 3).await,
+            Err(DomainError::TamperDetected { audit_id: 5, .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_memory_idempotency_purge_expired_respects_expiry_and_limit() {
+        let store = InMemoryIdempotencyStore::new();
+        let hash = sha256_hex(b"payload");
+        store.begin("gc", "exp-1", &hash, 0).await.unwrap();
+        store.begin("gc", "exp-2", &hash, 0).await.unwrap();
+        store.begin("gc", "exp-3", &hash, 0).await.unwrap();
+        store.begin("gc", "live-1", &hash, 600).await.unwrap();
+
+        let now = Utc::now() + Duration::seconds(1);
+        let removed_first = store.purge_expired(now, 2).await.unwrap();
+        assert_eq!(removed_first, 2);
+
+        let removed_second = store.purge_expired(now, 10).await.unwrap();
+        assert_eq!(removed_second, 1);
+
+        // Live entry still replays or conflicts as InProgress
+        assert!(matches!(
+            store.begin("gc", "live-1", &hash, 600).await,
+            Err(DomainError::IdempotencyInProgress { .. })
+        ));
+    }
+
+    #[test]
+    fn http_payment_gateway_config_validates_required_fields() {
+        let missing_url = AppConfig::from_lookup(|k| match k {
+            "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+            "PAYMENT_GATEWAY_API_KEY" => Some("sk-gw".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            missing_url,
+            Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL"))
+        ));
+
+        let valid = AppConfig::from_lookup(|k| match k {
+            "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+            "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+            "PAYMENT_GATEWAY_API_KEY" => Some("sk-gw".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(valid.payment_gateway_provider, PaymentGatewayKind::Http);
+        assert!(build_payment_gateway(&valid).is_ok());
     }
 }

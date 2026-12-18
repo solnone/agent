@@ -41,6 +41,15 @@ pub enum LlmProviderKind {
     Sidrune,
 }
 
+/// Supported payment gateway backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentGatewayKind {
+    /// Fault-injectable in-memory payment gateway for tests and local demos.
+    Mock,
+    /// Real HTTP payment gateway client using bearer auth and idempotency keys.
+    Http,
+}
+
 /// Errors encountered while loading or validating runtime configuration.
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -78,6 +87,9 @@ pub struct AppConfig {
     pub sidrune_api_key: Option<SecretString>,
     pub sidrune_base_url: String,
     pub sidrune_model: String,
+    pub payment_gateway_provider: PaymentGatewayKind,
+    pub payment_gateway_base_url: Option<String>,
+    pub payment_gateway_api_key: Option<SecretString>,
     pub enable_line_simulator: bool,
     pub cors_allowed_origins: Vec<String>,
     pub log_format: LogFormat,
@@ -87,74 +99,68 @@ impl AppConfig {
     /// Loads configuration from `.env` (if present) and process environment variables.
     pub fn from_env() -> Result<Self, ConfigError> {
         let _ = dotenvy::dotenv();
+        Self::from_lookup(|key| env::var(key).ok())
+    }
 
-        let app_env = match env_or_default("APP_ENV", "development")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "development" | "dev" => AppEnvironment::Development,
-            "production" | "prod" => AppEnvironment::Production,
-            other => {
-                return Err(ConfigError::InvalidValue {
-                    key: "APP_ENV",
-                    reason: format!(
-                        "unsupported environment '{other}', expected development|production"
-                    ),
-                });
-            }
-        };
-
+    /// Loads configuration from a custom environment variable lookup closure.
+    pub fn from_lookup<F>(get: F) -> Result<Self, ConfigError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let app_env = parse_app_env(&get)?;
         let database_url = SecretString::from(env_or_default(
+            &get,
             "DATABASE_URL",
             "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
         ));
-        let api_bind_addr = env_or_default("API_BIND_ADDR", "0.0.0.0:3000");
-        let temporal_enabled =
-            parse_bool_env("TEMPORAL_ENABLED", app_env == AppEnvironment::Production)?;
-        let temporal_target_url = env_or_default("TEMPORAL_TARGET_URL", "http://localhost:7233");
-        let temporal_namespace = env_or_default("TEMPORAL_NAMESPACE", "default");
-        let temporal_task_queue = env_or_default("TEMPORAL_TASK_QUEUE", "refund-workflow-queue");
+        let api_bind_addr = env_or_default(&get, "API_BIND_ADDR", "0.0.0.0:3000");
+        let temporal_enabled = parse_bool_env(
+            &get,
+            "TEMPORAL_ENABLED",
+            app_env == AppEnvironment::Production,
+        )?;
+        let temporal_target_url =
+            env_or_default(&get, "TEMPORAL_TARGET_URL", "http://localhost:7233");
+        let temporal_namespace = env_or_default(&get, "TEMPORAL_NAMESPACE", "default");
+        let temporal_task_queue =
+            env_or_default(&get, "TEMPORAL_TASK_QUEUE", "refund-workflow-queue");
 
-        let jwt_secret = SecretString::from(env_or_default("JWT_SECRET", DEV_JWT_DEFAULT));
+        let jwt_secret = SecretString::from(env_or_default(&get, "JWT_SECRET", DEV_JWT_DEFAULT));
         let line_channel_secret = SecretString::from(env_or_default(
+            &get,
             "LINE_CHANNEL_SECRET",
             DEV_LINE_SECRET_DEFAULT,
         ));
         let line_channel_access_token =
-            SecretString::from(env_or_default("LINE_CHANNEL_ACCESS_TOKEN", ""));
+            SecretString::from(env_or_default(&get, "LINE_CHANNEL_ACCESS_TOKEN", ""));
 
-        let llm_provider = parse_llm_provider()?;
+        let llm_provider = parse_llm_provider(&get)?;
+        let openai_api_key = env_non_empty(&get, "OPENAI_API_KEY").map(SecretString::from);
+        let openai_model = env_or_default(&get, "OPENAI_MODEL", "gpt-4o-mini");
+        let gemini_api_key = env_non_empty(&get, "GEMINI_API_KEY").map(SecretString::from);
+        let gemini_model = env_or_default(&get, "GEMINI_MODEL", "gemini-2.5-flash");
+        let sidrune_api_key = env_non_empty(&get, "SIDRUNE_API_KEY").map(SecretString::from);
+        let sidrune_base_url =
+            env_or_default(&get, "SIDRUNE_BASE_URL", "https://global.sidrune.ai/v1");
+        let sidrune_model = env_or_default(&get, "SIDRUNE_MODEL", "gpt-4o-mini");
+        let payment_gateway_provider = parse_payment_gateway_provider(&get)?;
+        let payment_gateway_base_url = env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL");
+        let payment_gateway_api_key =
+            env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY").map(SecretString::from);
 
-        let openai_api_key = env_non_empty("OPENAI_API_KEY").map(SecretString::from);
-        let openai_model = env_or_default("OPENAI_MODEL", "gpt-4o-mini");
-        let gemini_api_key = env_non_empty("GEMINI_API_KEY").map(SecretString::from);
-        let gemini_model = env_or_default("GEMINI_MODEL", "gemini-2.5-flash");
-        let sidrune_api_key = env_non_empty("SIDRUNE_API_KEY").map(SecretString::from);
-        let sidrune_base_url = env_or_default("SIDRUNE_BASE_URL", "https://global.sidrune.ai/v1");
-        let sidrune_model = env_or_default("SIDRUNE_MODEL", "gpt-4o-mini");
-
-        let enable_line_simulator = parse_bool_env("ENABLE_LINE_SIMULATOR", true)?;
+        let enable_line_simulator = parse_bool_env(
+            &get,
+            "ENABLE_LINE_SIMULATOR",
+            app_env != AppEnvironment::Production,
+        )?;
         let cors_allowed_origins: Vec<String> =
-            env_or_default("CORS_ALLOWED_ORIGINS", "http://localhost:3000")
+            env_or_default(&get, "CORS_ALLOWED_ORIGINS", "http://localhost:3000")
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
-
-        let log_format = match env_or_default("LOG_FORMAT", "pretty")
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "pretty" => LogFormat::Pretty,
-            "json" => LogFormat::Json,
-            other => {
-                return Err(ConfigError::InvalidValue {
-                    key: "LOG_FORMAT",
-                    reason: format!("unsupported format '{other}', expected pretty|json"),
-                });
-            }
-        };
+        let log_format = parse_log_format(&get)?;
 
         let config = Self {
             app_env,
@@ -175,6 +181,9 @@ impl AppConfig {
             sidrune_api_key,
             sidrune_base_url,
             sidrune_model,
+            payment_gateway_provider,
+            payment_gateway_base_url,
+            payment_gateway_api_key,
             enable_line_simulator,
             cors_allowed_origins,
             log_format,
@@ -190,6 +199,22 @@ impl AppConfig {
                 key: "JWT_SECRET",
                 reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
             });
+        }
+
+        if self.payment_gateway_provider == PaymentGatewayKind::Http {
+            match self.payment_gateway_base_url.as_deref() {
+                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
+                Some(_) => {
+                    return Err(ConfigError::InvalidValue {
+                        key: "PAYMENT_GATEWAY_BASE_URL",
+                        reason: "must start with http:// or https://".to_owned(),
+                    });
+                }
+                None => return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL")),
+            }
+            if self.payment_gateway_api_key.is_none() {
+                return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
+            }
         }
 
         if self.app_env == AppEnvironment::Production {
@@ -230,8 +255,48 @@ impl AppConfig {
     }
 }
 
-fn parse_llm_provider() -> Result<LlmProviderKind, ConfigError> {
-    match env_or_default("LLM_PROVIDER", "mock")
+fn parse_app_env<F>(get: &F) -> Result<AppEnvironment, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "APP_ENV", "development")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "development" | "dev" => Ok(AppEnvironment::Development),
+        "production" | "prod" => Ok(AppEnvironment::Production),
+        other => Err(ConfigError::InvalidValue {
+            key: "APP_ENV",
+            reason: format!("unsupported environment '{other}', expected development|production"),
+        }),
+    }
+}
+
+fn parse_log_format<F>(get: &F) -> Result<LogFormat, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LOG_FORMAT", "pretty")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pretty" => Ok(LogFormat::Pretty),
+        "json" => Ok(LogFormat::Json),
+        other => Err(ConfigError::InvalidValue {
+            key: "LOG_FORMAT",
+            reason: format!("unsupported format '{other}', expected pretty|json"),
+        }),
+    }
+}
+
+fn parse_llm_provider<F>(get: &F) -> Result<LlmProviderKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LLM_PROVIDER", "mock")
+        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -246,18 +311,52 @@ fn parse_llm_provider() -> Result<LlmProviderKind, ConfigError> {
     }
 }
 
-fn env_or_default(key: &str, default: &str) -> String {
-    env_non_empty(key).unwrap_or_else(|| default.to_owned())
+fn parse_payment_gateway_provider<F>(get: &F) -> Result<PaymentGatewayKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "PAYMENT_GATEWAY_PROVIDER", "mock")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mock" => Ok(PaymentGatewayKind::Mock),
+        "http" => Ok(PaymentGatewayKind::Http),
+        other => Err(ConfigError::InvalidValue {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected mock|http"),
+        }),
+    }
 }
 
-fn env_non_empty(key: &str) -> Option<String> {
-    env::var(key).ok().filter(|v| !v.trim().is_empty())
+fn env_or_default<F>(get: &F, key: &str, default: &str) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_non_empty(get, key).unwrap_or_else(|| default.to_owned())
 }
 
-fn parse_bool_env(key: &'static str, default: bool) -> Result<bool, ConfigError> {
-    match env_non_empty(key) {
+fn env_non_empty<F>(get: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get(key).and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+fn parse_bool_env<F>(get: &F, key: &'static str, default: bool) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
         None => Ok(default),
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" => Ok(true),
             "false" | "0" | "no" => Ok(false),
             _ => Err(ConfigError::InvalidValue {
@@ -272,15 +371,35 @@ fn parse_bool_env(key: &'static str, default: bool) -> Result<bool, ConfigError>
 mod tests {
     use super::*;
 
+    fn default_test_config() -> AppConfig {
+        AppConfig::from_lookup(|_| None).unwrap()
+    }
+
     #[test]
     fn default_config_loads_without_missing_env() {
-        let cfg = AppConfig::from_env().unwrap();
+        let cfg = default_test_config();
         assert_eq!(cfg.app_env, AppEnvironment::Development);
+        assert!(cfg.enable_line_simulator);
+    }
+
+    #[test]
+    fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
+        let prod_cfg = AppConfig::from_lookup(|key| match key {
+            "APP_ENV" => Some(" production ".to_owned()),
+            "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+            "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+            "TEMPORAL_ENABLED" => Some(" true ".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(prod_cfg.app_env, AppEnvironment::Production);
+        assert!(!prod_cfg.enable_line_simulator);
+        assert!(prod_cfg.temporal_enabled);
     }
 
     #[test]
     fn production_config_rejects_default_secrets_and_simulator() {
-        let mut cfg = AppConfig::from_env().unwrap();
+        let mut cfg = default_test_config();
         cfg.app_env = AppEnvironment::Production;
 
         // Default JWT secret rejected
@@ -319,7 +438,7 @@ mod tests {
 
     #[test]
     fn production_config_requires_sidrune_api_key_when_selected() {
-        let mut cfg = AppConfig::from_env().unwrap();
+        let mut cfg = default_test_config();
         cfg.app_env = AppEnvironment::Production;
         cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
         cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
@@ -338,7 +457,7 @@ mod tests {
 
     #[test]
     fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() {
-        let mut cfg = AppConfig::from_env().unwrap();
+        let mut cfg = default_test_config();
         cfg.app_env = AppEnvironment::Development;
         cfg.jwt_secret = SecretString::from("short-key");
         assert!(matches!(

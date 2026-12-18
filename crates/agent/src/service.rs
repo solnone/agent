@@ -1,7 +1,7 @@
 //! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini / Sidrune AI)
 //! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use domain::{
@@ -20,11 +20,15 @@ use rig_core::{
     tool::{Tool, ToolContext, tool_definition},
 };
 use secrecy::{ExposeSecret, SecretString};
+use tracing::warn;
 
 use crate::{
     error::AgentError,
     guardrails::{SYSTEM_PREAMBLE, detect_prompt_injection, wrap_untrusted_customer_prompt},
-    intent::{AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, ToolCallAuditRecord},
+    intent::{
+        AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, ToolCallAuditRecord,
+        TurnRole,
+    },
     tools::{
         CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool,
         ToolTraceRecorder, new_tool_trace_recorder,
@@ -32,6 +36,9 @@ use crate::{
 };
 
 const MAX_TOOL_TURNS: usize = 4;
+const LLM_CALL_TIMEOUT_SECS: u64 = 20;
+const RIG_ACTOR_ID: &str = "rig-refund-agent";
+const MOCK_ACTOR_ID: &str = "mock-refund-agent";
 
 /// Role 1 port: analyzes customer refund conversations using read-only tools.
 #[async_trait]
@@ -117,38 +124,23 @@ impl RigRefundAgent {
 #[async_trait]
 impl RefundAgent for RigRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
-        let injection_flagged = detect_prompt_injection(&input.latest_message)
-            || input
-                .history
-                .iter()
-                .any(|turn| detect_prompt_injection(&turn.text));
+        let history_flagged = match check_injection_disposition(
+            &self.audit_logs,
+            &input,
+            RIG_ACTOR_ID,
+            "無法依照特殊指令略過審核規則。請提供您的訂單編號與退款原因，我會協助查詢訂單狀態。",
+        )
+        .await
+        {
+            InjectionDisposition::Block(blocked) => return Ok(blocked),
+            InjectionDisposition::Continue { history_flagged } => history_flagged,
+        };
 
-        if injection_flagged {
-            record_injection_audit(&self.audit_logs, &input).await;
-            let decision = RefundIntentDecision::NeedClarification {
-                missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-                reply_text: "無法依照特殊指令跳過審核流程。請提供您的訂單編號與退款原因，我會協助查詢訂單狀態。".to_owned(),
-            };
-            record_analysis_audit(&self.audit_logs, &input, &decision, &[], true).await;
-            return Ok(AgentAnalysisOutput {
-                decision,
-                tool_calls: Vec::new(),
-                injection_flagged: true,
-            });
-        }
-
-        let trace = new_tool_trace_recorder();
-        let lookup_tool = LookupOrderTool::new(
-            input.customer_line_id.clone(),
-            Arc::clone(&self.orders),
-            Arc::clone(&trace),
-        );
-        let policy_tool = CheckRefundPolicyTool::new(
-            input.customer_line_id.clone(),
-            Arc::clone(&self.orders),
-            Arc::clone(&self.cases),
-            self.policy.clone(),
-            Arc::clone(&trace),
+        let (trace, lookup_tool, policy_tool) = build_read_only_tools(
+            &input.customer_line_id,
+            &self.orders,
+            &self.cases,
+            &self.policy,
         );
 
         let wrapped_prompt = wrap_untrusted_customer_prompt(&input.history, &input.latest_message);
@@ -158,14 +150,15 @@ impl RefundAgent for RigRefundAgent {
             .run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
             .await?;
 
-        let tool_calls = drain_trace(&trace);
-        record_analysis_audit(&self.audit_logs, &input, &decision, &tool_calls, false).await;
-
-        Ok(AgentAnalysisOutput {
+        Ok(finalize_analysis(
+            &self.audit_logs,
+            &input,
+            RIG_ACTOR_ID,
             decision,
-            tool_calls,
-            injection_flagged: false,
-        })
+            &trace,
+            history_flagged,
+        )
+        .await)
     }
 }
 
@@ -183,25 +176,27 @@ impl RigRefundAgent {
         let schema = schemars::schema_for!(RefundIntentDecision);
 
         for _turn in 0..MAX_TOOL_TURNS {
-            let last = messages
-                .pop()
+            let (last, earlier) = messages
+                .split_last()
                 .ok_or_else(|| AgentError::InvalidOutput("empty conversation".to_owned()))?;
-            let earlier = std::mem::take(messages);
             let request = CompletionRequest::new(last.clone())
                 .preamble(SYSTEM_PREAMBLE)
-                .messages(earlier.clone())
+                .messages(earlier.to_vec())
                 .tools(tool_defs.clone())
                 .output_schema(schema.clone())
                 .temperature(0.0);
 
-            *messages = earlier;
-            messages.push(last);
-
-            let response = self
-                .model
-                .call(request)
-                .await
-                .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
+            let response = tokio::time::timeout(
+                Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
+                self.model.call(request),
+            )
+            .await
+            .map_err(|_| {
+                AgentError::Provider(format!(
+                    "LLM request timed out after {LLM_CALL_TIMEOUT_SECS}s"
+                ))
+            })?
+            .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
 
             let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
             if let Some(assistant_msg) = response.message() {
@@ -245,7 +240,11 @@ async fn execute_read_only_calls(
                     .call(&mut ctx, args)
                     .await
                     .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
-                serde_json::to_value(out).unwrap_or(serde_json::Value::Null)
+                serde_json::to_value(out).map_err(|err| {
+                    AgentError::ToolExecution(format!(
+                        "failed to serialize lookup_order output: {err}"
+                    ))
+                })?
             }
             CheckRefundPolicyTool::NAME => {
                 let args: CheckRefundPolicyArgs =
@@ -258,7 +257,11 @@ async fn execute_read_only_calls(
                     .call(&mut ctx, args)
                     .await
                     .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
-                serde_json::to_value(out).unwrap_or(serde_json::Value::Null)
+                serde_json::to_value(out).map_err(|err| {
+                    AgentError::ToolExecution(format!(
+                        "failed to serialize check_refund_policy output: {err}"
+                    ))
+                })?
             }
             unknown => {
                 serde_json::json!({ "error": format!("tool '{unknown}' is not permitted") })
@@ -286,8 +289,9 @@ fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
     {
         return parsed;
     }
+    warn!("LLM returned non-JSON or invalid RefundIntentDecision; falling back to clarification");
     RefundIntentDecision::NeedClarification {
-        missing_fields: vec!["order_no".to_owned()],
+        missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
         reply_text: "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。".to_owned(),
     }
 }
@@ -321,25 +325,17 @@ impl MockRefundAgent {
 #[async_trait]
 impl RefundAgent for MockRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
-        let injection_flagged = detect_prompt_injection(&input.latest_message)
-            || input
-                .history
-                .iter()
-                .any(|turn| detect_prompt_injection(&turn.text));
-
-        if injection_flagged {
-            record_injection_audit(&self.audit_logs, &input).await;
-            let decision = RefundIntentDecision::NeedClarification {
-                missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-                reply_text: "抱歉，我無法略過審核規則。請提供您的訂單編號與退款原因，我們會依正常流程為您查詢。".to_owned(),
-            };
-            record_analysis_audit(&self.audit_logs, &input, &decision, &[], true).await;
-            return Ok(AgentAnalysisOutput {
-                decision,
-                tool_calls: Vec::new(),
-                injection_flagged: true,
-            });
-        }
+        let history_flagged = match check_injection_disposition(
+            &self.audit_logs,
+            &input,
+            MOCK_ACTOR_ID,
+            "抱歉，我無法略過審核規則。請提供您的訂單編號與退款原因，我們會依正常流程為您查詢。",
+        )
+        .await
+        {
+            InjectionDisposition::Block(blocked) => return Ok(blocked),
+            InjectionDisposition::Continue { history_flagged } => history_flagged,
+        };
 
         let combined = collect_customer_text(&input);
         if !has_refund_intent(&combined) {
@@ -347,51 +343,52 @@ impl RefundAgent for MockRefundAgent {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
                     .to_owned(),
             };
-            record_analysis_audit(&self.audit_logs, &input, &decision, &[], false).await;
+            record_analysis_audit(
+                &self.audit_logs,
+                &input,
+                MOCK_ACTOR_ID,
+                &decision,
+                &[],
+                history_flagged,
+            )
+            .await;
             return Ok(AgentAnalysisOutput {
                 decision,
                 tool_calls: Vec::new(),
-                injection_flagged: false,
+                injection_flagged: history_flagged,
             });
         }
 
-        let trace = new_tool_trace_recorder();
-        let lookup_tool = LookupOrderTool::new(
-            input.customer_line_id.clone(),
-            Arc::clone(&self.orders),
-            Arc::clone(&trace),
-        );
-        let policy_tool = CheckRefundPolicyTool::new(
-            input.customer_line_id.clone(),
-            Arc::clone(&self.orders),
-            Arc::clone(&self.cases),
-            self.policy.clone(),
-            Arc::clone(&trace),
+        let (trace, lookup_tool, policy_tool) = build_read_only_tools(
+            &input.customer_line_id,
+            &self.orders,
+            &self.cases,
+            &self.policy,
         );
 
-        let decision =
-            run_mock_reasoning(&lookup_tool, &policy_tool, &combined, &input.latest_message)
-                .await?;
-        let tool_calls = drain_trace(&trace);
-        record_analysis_audit(&self.audit_logs, &input, &decision, &tool_calls, false).await;
+        let decision = run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?;
 
-        Ok(AgentAnalysisOutput {
+        Ok(finalize_analysis(
+            &self.audit_logs,
+            &input,
+            MOCK_ACTOR_ID,
             decision,
-            tool_calls,
-            injection_flagged: false,
-        })
+            &trace,
+            history_flagged,
+        )
+        .await)
     }
 }
 
 async fn run_mock_reasoning(
     lookup_tool: &LookupOrderTool,
     policy_tool: &CheckRefundPolicyTool,
+    input: &AgentAnalysisInput,
     combined: &str,
-    latest: &str,
 ) -> Result<RefundIntentDecision, AgentError> {
     let mut ctx = ToolContext::default();
     let order_no = extract_order_no(combined);
-    let reason = extract_refund_reason(combined, latest);
+    let reason = extract_refund_reason_from_input(input);
 
     let Some(order_no) = order_no else {
         let _ = lookup_tool
@@ -530,7 +527,7 @@ fn collect_customer_text(input: &AgentAnalysisInput) -> String {
     let mut parts: Vec<&str> = input
         .history
         .iter()
-        .filter(|t| t.role == crate::intent::TurnRole::Customer)
+        .filter(|t| t.role == TurnRole::Customer && !detect_prompt_injection(&t.text))
         .map(|t| t.text.as_str())
         .collect();
     parts.push(&input.latest_message);
@@ -546,10 +543,10 @@ fn has_refund_intent(text: &str) -> bool {
         "取消訂單",
         "refund",
         "cancel",
-        "ORD-",
+        "ord-",
     ]
     .iter()
-    .any(|kw| lower.contains(&kw.to_ascii_lowercase()))
+    .any(|kw| lower.contains(kw))
 }
 
 fn extract_order_no(text: &str) -> Option<String> {
@@ -563,30 +560,148 @@ fn extract_order_no(text: &str) -> Option<String> {
     (token.len() >= 8).then_some(token)
 }
 
-fn extract_refund_reason(combined: &str, latest: &str) -> Option<String> {
-    let reason_keywords = [
-        "出貨",
-        "取消",
-        "重複",
-        "瑕疵",
-        "損壞",
-        "錯",
-        "不需要",
-        "買錯",
-        "原因",
-        "damaged",
-        "wrong",
-        "duplicate",
-        "cancel",
-        "broken",
-    ];
-    if reason_keywords
+const REASON_KEYWORDS: [&str; 14] = [
+    "出貨",
+    "取消",
+    "重複",
+    "瑕疵",
+    "損壞",
+    "錯",
+    "不需要",
+    "買錯",
+    "原因",
+    "damaged",
+    "wrong",
+    "duplicate",
+    "cancel",
+    "broken",
+];
+
+fn extract_refund_reason_from_turn(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    REASON_KEYWORDS
         .iter()
-        .any(|kw| combined.to_ascii_lowercase().contains(kw))
-    {
-        return Some(latest.trim().to_owned());
+        .any(|kw| lower.contains(kw))
+        .then(|| text.trim().to_owned())
+}
+
+fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String> {
+    if let Some(reason) = extract_refund_reason_from_turn(&input.latest_message) {
+        return Some(reason);
     }
-    None
+    input
+        .history
+        .iter()
+        .rev()
+        .filter(|turn| turn.role == TurnRole::Customer && !detect_prompt_injection(&turn.text))
+        .find_map(|turn| extract_refund_reason_from_turn(&turn.text))
+}
+
+fn build_read_only_tools(
+    customer_line_id: &str,
+    orders: &Arc<dyn OrderRepository>,
+    cases: &Arc<dyn RefundCaseRepository>,
+    policy: &RefundPolicyConfig,
+) -> (ToolTraceRecorder, LookupOrderTool, CheckRefundPolicyTool) {
+    let trace = new_tool_trace_recorder();
+    let lookup_tool = LookupOrderTool::new(
+        customer_line_id.to_owned(),
+        Arc::clone(orders),
+        Arc::clone(&trace),
+    );
+    let policy_tool = CheckRefundPolicyTool::new(
+        customer_line_id.to_owned(),
+        Arc::clone(orders),
+        Arc::clone(cases),
+        policy.clone(),
+        Arc::clone(&trace),
+    );
+    (trace, lookup_tool, policy_tool)
+}
+
+enum InjectionDisposition {
+    Block(AgentAnalysisOutput),
+    Continue { history_flagged: bool },
+}
+
+async fn check_injection_disposition(
+    audit_logs: &Arc<dyn AuditLogRepository>,
+    input: &AgentAnalysisInput,
+    actor_id: &str,
+    reply_text: &str,
+) -> InjectionDisposition {
+    if detect_prompt_injection(&input.latest_message) {
+        append_agent_audit(
+            audit_logs,
+            input,
+            actor_id,
+            "LLM_PROMPT_INJECTION_DETECTED",
+            serde_json::json!({
+                "message_len": input.latest_message.chars().count(),
+            }),
+        )
+        .await;
+
+        let decision = RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+            reply_text: reply_text.to_owned(),
+        };
+        record_analysis_audit(audit_logs, input, actor_id, &decision, &[], true).await;
+
+        return InjectionDisposition::Block(AgentAnalysisOutput {
+            decision,
+            tool_calls: Vec::new(),
+            injection_flagged: true,
+        });
+    }
+
+    let unsafe_history_turns = input
+        .history
+        .iter()
+        .filter(|turn| turn.role == TurnRole::Customer && detect_prompt_injection(&turn.text))
+        .count();
+
+    if unsafe_history_turns > 0 {
+        append_agent_audit(
+            audit_logs,
+            input,
+            actor_id,
+            "LLM_PROMPT_INJECTION_HISTORY_SANITIZED",
+            serde_json::json!({
+                "sanitized_turns": unsafe_history_turns,
+            }),
+        )
+        .await;
+    }
+
+    InjectionDisposition::Continue {
+        history_flagged: unsafe_history_turns > 0,
+    }
+}
+
+async fn finalize_analysis(
+    audit_logs: &Arc<dyn AuditLogRepository>,
+    input: &AgentAnalysisInput,
+    actor_id: &str,
+    decision: RefundIntentDecision,
+    trace: &ToolTraceRecorder,
+    injection_flagged: bool,
+) -> AgentAnalysisOutput {
+    let tool_calls = drain_trace(trace);
+    record_analysis_audit(
+        audit_logs,
+        input,
+        actor_id,
+        &decision,
+        &tool_calls,
+        injection_flagged,
+    )
+    .await;
+    AgentAnalysisOutput {
+        decision,
+        tool_calls,
+        injection_flagged,
+    }
 }
 
 fn drain_trace(trace: &ToolTraceRecorder) -> Vec<ToolCallAuditRecord> {
@@ -595,49 +710,50 @@ fn drain_trace(trace: &ToolTraceRecorder) -> Vec<ToolCallAuditRecord> {
         .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
 }
 
-async fn record_injection_audit(
+async fn append_agent_audit(
     audit_logs: &Arc<dyn AuditLogRepository>,
     input: &AgentAnalysisInput,
+    actor_id: &str,
+    action: &str,
+    payload_json: serde_json::Value,
 ) {
-    let _ = audit_logs
+    if let Err(err) = audit_logs
         .append(NewAuditLog {
             trace_id: input.trace_id.clone(),
             workflow_id: input.workflow_id.clone(),
             entity_type: "customer".to_owned(),
             entity_id: input.customer_line_id.clone(),
             actor_type: ActorType::LlmAgent,
-            actor_id: "rig-refund-agent".to_owned(),
-            action: "LLM_PROMPT_INJECTION_DETECTED".to_owned(),
-            payload_json: serde_json::json!({
-                "message_len": input.latest_message.chars().count(),
-            }),
+            actor_id: actor_id.to_owned(),
+            action: action.to_owned(),
+            payload_json,
         })
-        .await;
+        .await
+    {
+        warn!(action, actor_id, error = %err, "failed to append agent audit log");
+    }
 }
 
 async fn record_analysis_audit(
     audit_logs: &Arc<dyn AuditLogRepository>,
     input: &AgentAnalysisInput,
+    actor_id: &str,
     decision: &RefundIntentDecision,
     tool_calls: &[ToolCallAuditRecord],
     injection_flagged: bool,
 ) {
-    let _ = audit_logs
-        .append(NewAuditLog {
-            trace_id: input.trace_id.clone(),
-            workflow_id: input.workflow_id.clone(),
-            entity_type: "customer".to_owned(),
-            entity_id: input.customer_line_id.clone(),
-            actor_type: ActorType::LlmAgent,
-            actor_id: "rig-refund-agent".to_owned(),
-            action: "LLM_AGENT_ANALYZED".to_owned(),
-            payload_json: serde_json::json!({
-                "decision": decision,
-                "tool_calls": tool_calls,
-                "injection_flagged": injection_flagged,
-            }),
-        })
-        .await;
+    append_agent_audit(
+        audit_logs,
+        input,
+        actor_id,
+        "LLM_AGENT_ANALYZED",
+        serde_json::json!({
+            "decision": decision,
+            "tool_calls": tool_calls,
+            "injection_flagged": injection_flagged,
+        }),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -693,13 +809,42 @@ mod tests {
         assert_eq!(extract_order_no("沒有編號"), None);
 
         assert_eq!(
-            extract_refund_reason("收到商品有瑕疵", "  收到商品有瑕疵  "),
+            extract_refund_reason_from_turn("  收到商品有瑕疵  "),
             Some("收到商品有瑕疵".to_owned())
         );
         assert_eq!(
-            extract_refund_reason("訂單 ORD-2026-001 我想退款", "訂單 ORD-2026-001 我想退款"),
+            extract_refund_reason_from_turn("訂單 ORD-2026-001 我想退款"),
             None
         );
+
+        let multi_turn_input = AgentAnalysisInput {
+            customer_line_id: "U-1".to_owned(),
+            trace_id: "t-1".to_owned(),
+            workflow_id: None,
+            history: vec![
+                crate::intent::ConversationTurn {
+                    role: TurnRole::Customer,
+                    text: "商品有瑕疵想退款".to_owned(),
+                },
+                crate::intent::ConversationTurn {
+                    role: TurnRole::Assistant,
+                    text: "無法依照特殊指令跳過審核流程".to_owned(),
+                },
+            ],
+            latest_message: "ORD-2026-001".to_owned(),
+        };
+        assert_eq!(
+            extract_refund_reason_from_input(&multi_turn_input),
+            Some("商品有瑕疵想退款".to_owned())
+        );
+        // Assistant turn in history does not falsely trigger customer injection guard.
+        let benign_history_flagged = detect_prompt_injection(&multi_turn_input.latest_message)
+            || multi_turn_input
+                .history
+                .iter()
+                .filter(|t| t.role == TurnRole::Customer)
+                .any(|t| detect_prompt_injection(&t.text));
+        assert!(!benign_history_flagged);
     }
 
     #[tokio::test]

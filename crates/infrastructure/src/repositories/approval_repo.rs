@@ -14,7 +14,12 @@ use sea_orm::{
 };
 use uuid::Uuid;
 
-use crate::entities::approval_tasks;
+use crate::{entities::approval_tasks, repositories::map_insert_err};
+
+const OPEN_APPROVAL_STATUSES: [&str; 2] = [
+    ApprovalStatus::Pending.as_str(),
+    ApprovalStatus::Escalated.as_str(),
+];
 
 /// `SeaORM`-backed `ApprovalTaskRepository`.
 #[derive(Clone)]
@@ -51,9 +56,10 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             created_at: Set(now),
         };
 
-        let inserted = active.insert(&self.db).await.map_err(|err| {
-            DomainError::Infrastructure(format!("failed to create approval task: {err}"))
-        })?;
+        let inserted = active
+            .insert(&self.db)
+            .await
+            .map_err(|err| map_insert_err("failed to create approval task", &err))?;
 
         model_to_domain(inserted)
     }
@@ -75,11 +81,9 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
     ) -> Result<Option<ApprovalTask>, DomainError> {
         let row = approval_tasks::Entity::find()
             .filter(approval_tasks::Column::CaseId.eq(case_id))
-            .filter(approval_tasks::Column::Status.is_in([
-                ApprovalStatus::Pending.as_str(),
-                ApprovalStatus::Escalated.as_str(),
-            ]))
+            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
             .order_by_desc(approval_tasks::Column::CreatedAt)
+            .order_by_desc(approval_tasks::Column::Id)
             .one(&self.db)
             .await
             .map_err(|err| {
@@ -91,10 +95,7 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
 
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
         let rows = approval_tasks::Entity::find()
-            .filter(approval_tasks::Column::Status.is_in([
-                ApprovalStatus::Pending.as_str(),
-                ApprovalStatus::Escalated.as_str(),
-            ]))
+            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
             .order_by_asc(approval_tasks::Column::SlaDueAt)
             .all(&self.db)
             .await
@@ -170,10 +171,7 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
 
         let existing = model_to_domain(existing_model)?;
-        if !matches!(
-            existing.status,
-            ApprovalStatus::Pending | ApprovalStatus::Escalated
-        ) {
+        if !existing.status.is_open() {
             return Err(DomainError::Conflict(format!(
                 "approval task {id} is already finalized with status {}",
                 existing.status
