@@ -138,7 +138,7 @@ impl AppConfig {
         let openai_api_key = env_non_empty(&get, "OPENAI_API_KEY").map(SecretString::from);
         let openai_model = env_or_default(&get, "OPENAI_MODEL", "gpt-4o-mini");
         let gemini_api_key = env_non_empty(&get, "GEMINI_API_KEY").map(SecretString::from);
-        let gemini_model = env_or_default(&get, "GEMINI_MODEL", "gemini-2.5-flash");
+        let gemini_model = env_or_default(&get, "GEMINI_MODEL", "gemini-3.5-flash-lite");
         let sidrune_api_key = env_non_empty(&get, "SIDRUNE_API_KEY").map(SecretString::from);
         let sidrune_base_url =
             env_or_default(&get, "SIDRUNE_BASE_URL", "https://global.sidrune.ai/v1");

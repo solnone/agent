@@ -31,7 +31,7 @@ PROVIDER_DEFAULTS = {
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash-lite",
     },
     "sidrune": {
         "base_url": "https://global.sidrune.ai/v1",
