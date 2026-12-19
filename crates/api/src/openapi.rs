@@ -9,7 +9,7 @@ use crate::{
     error::{ErrorBody, ErrorEnvelope},
     handlers::{
         approvals::{ApprovalDecisionRequest, ApprovalTaskDto},
-        auth::{LoginRequest, LoginResponse},
+        auth::{LoginRequest, LoginResponse, LogoutResponse},
         cases_audit::{
             AuditLogDto, AuditVerifyResponse, CaseAttachmentDto, RefundCaseDto,
             WorkflowStatusResponse,
@@ -55,6 +55,7 @@ impl Modify for BearerSecurityAddon {
         crate::handlers::health::healthz,
         crate::handlers::health::readyz,
         crate::handlers::auth::login,
+        crate::handlers::auth::logout,
         crate::handlers::orders::list_orders,
         crate::handlers::orders::create_order,
         crate::handlers::orders::get_order,
@@ -80,6 +81,7 @@ impl Modify for BearerSecurityAddon {
         ReadyResponse,
         LoginRequest,
         LoginResponse,
+        LogoutResponse,
         OrderDto,
         CreateOrderRequest,
         EligibilityRequest,

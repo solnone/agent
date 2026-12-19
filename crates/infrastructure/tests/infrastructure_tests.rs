@@ -332,6 +332,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         sub: user_id,
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
+        jti: None,
         iat: now.saturating_sub(120),
         exp: now.saturating_sub(60),
     };
@@ -347,6 +348,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         sub: user_id,
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
+        jti: None,
         iat: now,
         exp: now + 3600,
     };
@@ -362,6 +364,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         sub: user_id,
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
+        jti: None,
         iat: now,
         exp: now + 3600,
     };
@@ -1928,4 +1931,108 @@ async fn windowed_audit_verifier_resumes_across_shards_with_hmac_and_detects_tam
         verify_audit_log_window_with_key(&repo, 5, 5, 2, Some(&wrong_key)).await,
         Err(DomainError::TamperDetected { audit_id: 6, .. })
     ));
+}
+
+#[test]
+fn jwt_service_supports_key_rotation_by_kid_and_rejects_unknown_kid() {
+    use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+    use secrecy::ExposeSecret;
+
+    let s1 = SecretString::from("primary-jwt-secret-v1-at-least-32-bytes-long");
+    let s2 = SecretString::from("rotated-jwt-secret-v2-at-least-32-bytes-long");
+    let s_unknown = SecretString::from("unknown-jwt-secret-v9-at-least-32-bytes-long");
+    let user_id = Uuid::new_v4();
+
+    let v1_svc = JwtService::with_key_rotation("v1", s1.clone(), Vec::new()).unwrap();
+    let v1_tok = v1_svc
+        .issue_token(user_id, "ops@example.com", UserRole::Admin, 3600)
+        .unwrap();
+    let v1_claims = v1_svc.verify_token(&v1_tok).unwrap();
+    assert!(v1_claims.jti.is_some());
+
+    // After rotation to v2, v1 tokens still verify cleanly while new tokens carry kid=v2.
+    let v2_svc =
+        JwtService::with_key_rotation("v2", s2, vec![("v1".to_owned(), s1.clone())]).unwrap();
+    assert_eq!(v2_svc.verify_token(&v1_tok).unwrap().sub, user_id);
+
+    let v2_tok = v2_svc
+        .issue_token(user_id, "ops@example.com", UserRole::Admin, 3600)
+        .unwrap();
+    assert_eq!(
+        jsonwebtoken::decode_header(&v2_tok).unwrap().kid.as_deref(),
+        Some("v2")
+    );
+    assert_eq!(v2_svc.verify_token(&v2_tok).unwrap().sub, user_id);
+
+    // Unknown kid is rejected immediately.
+    let v9_svc = JwtService::with_key_rotation("v9", s_unknown, Vec::new()).unwrap();
+    let v9_tok = v9_svc
+        .issue_token(user_id, "ops@example.com", UserRole::Admin, 3600)
+        .unwrap();
+    assert!(matches!(
+        v2_svc.verify_token(&v9_tok),
+        Err(DomainError::Unauthorized(msg)) if msg.contains("unknown jwt key id 'v9'")
+    ));
+
+    // Legacy token without `kid` header still validates via fallback keys.
+    let now = u64::try_from(Utc::now().timestamp()).unwrap();
+    let legacy_claims = AuthClaims {
+        iss: JWT_ISSUER.to_owned(),
+        aud: JWT_AUDIENCE.to_owned(),
+        sub: user_id,
+        email: "legacy@example.com".to_owned(),
+        role: UserRole::Auditor,
+        jti: None,
+        iat: now,
+        exp: now + 3600,
+    };
+    let legacy_tok = encode(
+        &Header::new(Algorithm::HS256),
+        &legacy_claims,
+        &EncodingKey::from_secret(s1.expose_secret().as_bytes()),
+    )
+    .unwrap();
+    assert_eq!(v2_svc.verify_token(&legacy_tok).unwrap().sub, user_id);
+}
+
+#[tokio::test]
+async fn attachment_storage_delete_is_idempotent_for_local_memory_and_signs_s3_delete() {
+    use domain::AttachmentStorage;
+
+    let key = "refunds/2026/delete-test.png";
+
+    let mem = InMemoryAttachmentStorage::new();
+    assert!(!mem.delete(key).await.unwrap());
+    mem.put(key, "image/png", b"png-bytes".to_vec())
+        .await
+        .unwrap();
+    assert!(mem.delete(key).await.unwrap());
+    assert!(mem.get(key).await.unwrap().is_none());
+    assert!(!mem.delete(key).await.unwrap());
+
+    let temp_dir = std::env::temp_dir().join(format!("refund-storage-del-{}", Uuid::now_v7()));
+    let local = LocalFileAttachmentStorage::new(&temp_dir);
+    assert!(!local.delete(key).await.unwrap());
+    local
+        .put(key, "image/png", b"png-bytes".to_vec())
+        .await
+        .unwrap();
+    assert!(local.delete(key).await.unwrap());
+    assert!(local.get(key).await.unwrap().is_none());
+    assert!(!local.delete(key).await.unwrap());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+
+    let signed_delete = sign_s3_request(&S3SignInput {
+        method: "DELETE",
+        canonical_uri: "/refund-evidence/refunds/2026/delete-test.png",
+        host: "s3.example.com",
+        payload_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        content_type: None,
+        now: DateTime::from_timestamp(1_765_800_000, 0).unwrap(),
+        region: "auto",
+        access_key_id: "AKIAEXAMPLE",
+        secret_access_key: "SECRETEXAMPLE",
+    })
+    .unwrap();
+    assert!(signed_delete.authorization.starts_with("AWS4-HMAC-SHA256 "));
 }

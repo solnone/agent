@@ -6,7 +6,7 @@ use domain::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
     CustomerSessionLock, IdempotencyStore, LineContentFetcher, OrderRepository, PaymentGateway,
     RefundCaseRepository, RefundPolicyConfig, RefundSettlementRepository,
-    RefundTransactionRepository, UserRepository,
+    RefundTransactionRepository, TokenRevocationStore, UserRepository,
 };
 use infrastructure::{
     JwtService, OperationalEndpointsConfig, RefundExecutionService, TrustedProxyCidr,
@@ -35,6 +35,7 @@ pub struct AppState {
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub workflow_dispatcher: Arc<dyn WorkflowDispatcher>,
     pub jwt_service: JwtService,
+    pub token_revocations: Arc<dyn TokenRevocationStore>,
     pub policy: RefundPolicyConfig,
     pub line_channel_secret: SecretString,
     pub enable_line_simulator: bool,
@@ -64,6 +65,7 @@ pub struct InMemoryTestContext {
     pub audit_logs: infrastructure::InMemoryAuditLogRepository,
     pub payment_gateway: infrastructure::MockPaymentGateway,
     pub workflow_dispatcher: crate::workflow_port::RecordingWorkflowDispatcher,
+    pub token_revocations: infrastructure::InMemoryTokenRevocationStore,
 }
 
 impl AppState {
@@ -79,7 +81,8 @@ impl AppState {
             InMemoryCaseAttachmentRepository, InMemoryCustomerSessionLock,
             InMemoryIdempotencyStore, InMemoryOrderRepository, InMemoryRefundCaseRepository,
             InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
-            InMemoryUserRepository, MockLineContentFetcher, MockPaymentGateway,
+            InMemoryTokenRevocationStore, InMemoryUserRepository, MockLineContentFetcher,
+            MockPaymentGateway,
         };
 
         let users = InMemoryUserRepository::new();
@@ -101,6 +104,7 @@ impl AppState {
         .with_audit_logs(audit_logs.clone());
         let payment_gateway = MockPaymentGateway::new();
         let workflow_dispatcher = crate::workflow_port::RecordingWorkflowDispatcher::new();
+        let token_revocations = InMemoryTokenRevocationStore::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
 
         let state = Self {
@@ -120,6 +124,7 @@ impl AppState {
             payment_gateway: Arc::new(payment_gateway.clone()),
             workflow_dispatcher: Arc::new(workflow_dispatcher.clone()),
             jwt_service,
+            token_revocations: Arc::new(token_revocations.clone()),
             policy: RefundPolicyConfig::default(),
             line_channel_secret: SecretString::from(line_channel_secret.to_owned()),
             enable_line_simulator,
@@ -147,6 +152,7 @@ impl AppState {
             audit_logs,
             payment_gateway,
             workflow_dispatcher,
+            token_revocations,
         })
     }
 

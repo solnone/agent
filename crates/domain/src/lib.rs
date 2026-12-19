@@ -29,5 +29,6 @@ pub use ports::{
     GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore, LineContentFetcher,
     LineNotifier, OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SessionLockGuard, SettleRefundCommand,
-    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, UserRepository,
+    SettleRefundOutcome, TokenRevocationStore, TransitionRefundTxCommand,
+    TransitionRefundTxOutcome, UserRepository,
 };

@@ -111,6 +111,18 @@ impl AttachmentStorage for LocalFileAttachmentStorage {
             ))),
         }
     }
+
+    async fn delete(&self, storage_key: &str) -> Result<bool, DomainError> {
+        let path = self.resolve_path(storage_key)?;
+        match fs::remove_file(&path).await {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(DomainError::Infrastructure(format!(
+                "failed to delete attachment '{}': {err}",
+                path.display()
+            ))),
+        }
+    }
 }
 
 /// Thread-safe in-memory [`AttachmentStorage`] for deterministic tests.
@@ -148,6 +160,14 @@ impl AttachmentStorage for InMemoryAttachmentStorage {
             DomainError::Infrastructure(format!("attachment storage lock poisoned: {err}"))
         })?;
         Ok(guard.get(storage_key).cloned())
+    }
+
+    async fn delete(&self, storage_key: &str) -> Result<bool, DomainError> {
+        validate_storage_key(storage_key)?;
+        let mut guard = self.objects.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("attachment storage lock poisoned: {err}"))
+        })?;
+        Ok(guard.remove(storage_key).is_some())
     }
 }
 
@@ -430,6 +450,30 @@ impl AttachmentStorage for S3CompatibleAttachmentStorage {
             DomainError::Infrastructure(format!("S3 GET body read failed: {err}"))
         })?;
         Ok(Some(bytes.to_vec()))
+    }
+
+    async fn delete(&self, storage_key: &str) -> Result<bool, DomainError> {
+        validate_storage_key(storage_key)?;
+        let canonical_uri = self.canonical_uri(storage_key);
+        let resp = self
+            .signed_request(Method::DELETE, &canonical_uri, EMPTY_BODY_SHA256, None)?
+            .send()
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("S3 DELETE request failed: {err}"))
+            })?;
+
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !status.is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(DomainError::Infrastructure(format!(
+                "S3 DELETE failed with HTTP {status}: {err_text}"
+            )));
+        }
+        Ok(true)
     }
 }
 

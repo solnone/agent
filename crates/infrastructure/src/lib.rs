@@ -21,6 +21,7 @@ pub mod seed;
 pub mod session_lock;
 pub mod storage;
 pub mod telemetry;
+pub mod token_revocation;
 
 pub use attachment_ingestion::{
     AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
@@ -35,8 +36,9 @@ pub use audit::{
 };
 pub use audit_pii::redact_pii_string;
 pub use auth::{
-    AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, MIN_METRICS_TOKEN_LEN,
-    PasswordService, compute_line_signature, verify_bearer_secret, verify_line_signature,
+    AuthClaims, DEFAULT_JWT_KEY_ID, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN,
+    MIN_METRICS_TOKEN_LEN, PasswordService, compute_line_signature, verify_bearer_secret,
+    verify_line_signature,
 };
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig,
@@ -80,3 +82,4 @@ pub use storage::{
     validate_storage_key,
 };
 pub use telemetry::init_tracing;
+pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};

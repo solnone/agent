@@ -521,6 +521,15 @@ async fn refund_execute_rejects_idempotency_payload_mismatch() {
     );
 }
 
+async fn assert_get_status(router: &Router, uri: &str, expected: StatusCode) -> TestResult<()> {
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().uri(uri).body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), expected, "unexpected status for GET {uri}");
+    Ok(())
+}
+
 async fn fetch_ops_html(router: &Router) -> TestResult<String> {
     let resp = router
         .clone()
@@ -595,14 +604,29 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
 
     let dev_ops_html = fetch_ops_html(&router).await.unwrap();
     assert!(dev_ops_html.contains("caseDetailCard"));
-    assert!(dev_ops_html.contains("/api/v1/attachments/"));
-    assert!(dev_ops_html.contains("sendSimImage"));
+    assert!(dev_ops_html.contains(r#"src="/ops/assets/ops.js""#));
+    assert!(dev_ops_html.contains(r#"src="/ops/assets/simulator.js""#));
+    assert!(!dev_ops_html.contains("onclick="));
+    assert_get_status(&router, "/ops/assets/ops.js", StatusCode::OK)
+        .await
+        .unwrap();
+    assert_get_status(&router, "/ops/assets/simulator.js", StatusCode::OK)
+        .await
+        .unwrap();
 
     let (_prod_ctx, prod_router) = setup_app(false).unwrap();
     let prod_ops_html = fetch_ops_html(&prod_router).await.unwrap();
     assert!(prod_ops_html.contains("caseDetailCard"));
-    assert!(prod_ops_html.contains("/api/v1/attachments/"));
+    assert!(!prod_ops_html.contains("simulator.js"));
     assert!(!prod_ops_html.contains("Reviewer123!"));
+    assert!(!prod_ops_html.contains("onclick="));
+    assert_get_status(
+        &prod_router,
+        "/ops/assets/simulator.js",
+        StatusCode::NOT_FOUND,
+    )
+    .await
+    .unwrap();
     assert!(!prod_ops_html.contains("Local LINE Simulator"));
     assert!(!prod_ops_html.contains("/dev/line-simulator/"));
 
@@ -2488,6 +2512,9 @@ async fn security_headers_include_hsts_and_path_appropriate_csp() {
         .and_then(|v| v.to_str().ok())
         .unwrap();
     assert!(ops_csp.contains("default-src 'self'"));
+    assert!(ops_csp.contains("script-src 'self'"));
+    assert!(ops_csp.contains("style-src 'self'"));
+    assert!(!ops_csp.contains("'unsafe-inline'"));
     assert!(ops_csp.contains("frame-ancestors 'none'"));
 }
 
@@ -2765,4 +2792,95 @@ async fn audit_logs_and_verify_endpoints_support_windowed_cursor_pagination() {
     assert_eq!(v2_body["valid"], true);
     assert_eq!(v2_body["checked_entries"], 3); // 2 remaining order logs + 1 USER_LOGIN audit log
     assert_eq!(v2_body["has_more"], false);
+}
+
+#[tokio::test]
+async fn auth_logout_revokes_token_and_key_rotation_verifies_previous_kid() {
+    use infrastructure::JwtService;
+
+    let old_secret = SecretString::from("old-api-jwt-secret-v1-at-least-32-bytes-long");
+    let new_secret = SecretString::from("new-api-jwt-secret-v2-at-least-32-bytes-long");
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let mut state = ctx.state.clone();
+    state.jwt_service = JwtService::with_key_rotation(
+        "v2",
+        new_secret,
+        vec![("v1".to_owned(), old_secret.clone())],
+    )
+    .unwrap();
+    let router = build_router(state);
+
+    // Token issued under previous key `v1` continues to authenticate after rotation to `v2`.
+    let admin = ctx
+        .users
+        .find_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    let v1_svc = JwtService::with_key_rotation("v1", old_secret, Vec::new()).unwrap();
+    let v1_tok = v1_svc
+        .issue_token(admin.id, &admin.email, admin.role, 3600)
+        .unwrap();
+
+    let (pre_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders/ORD-2026-001",
+        Some(&v1_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pre_st, StatusCode::OK);
+
+    // Logout immediately revokes the token's jti.
+    let (out_st, out_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/logout",
+        Some(&v1_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_st, StatusCode::OK);
+    assert_eq!(out_body["revoked"], true);
+
+    let (revoked_st, revoked_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders/ORD-2026-001",
+        Some(&v1_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked_st, StatusCode::UNAUTHORIZED);
+    assert!(
+        revoked_body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("revoked")
+    );
+
+    // Fresh login issues a new jti that works normally.
+    let fresh_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let (fresh_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders/ORD-2026-001",
+        Some(&fresh_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(fresh_st, StatusCode::OK);
 }

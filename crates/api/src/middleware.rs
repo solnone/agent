@@ -186,6 +186,16 @@ async fn extract_authenticated_user(
         .verify_token(token)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
+    if let Some(jti) = claims.jti
+        && state
+            .token_revocations
+            .is_revoked(jti)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+    {
+        return Err(ApiError::unauthorized("token has been revoked").with_trace_id(&trace_id));
+    }
+
     let user = state
         .users
         .find_by_id(claims.sub)
@@ -262,7 +272,10 @@ const HSTS_HEADER_VALUE: HeaderValue =
     HeaderValue::from_static("max-age=31536000; includeSubDomains");
 const STRICT_CSP_HEADER_VALUE: HeaderValue =
     HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'");
-const UI_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
+const OPS_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'",
+);
+const SWAGGER_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
     "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'",
 );
 
@@ -274,7 +287,8 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
 
     let raw_path = req.uri().path();
     let is_sensitive_path = raw_path.starts_with("/api/") || raw_path.starts_with("/webhooks/");
-    let is_html_ui_path = raw_path == "/ops" || raw_path.starts_with("/swagger-ui");
+    let is_ops_path = raw_path == "/ops" || raw_path.starts_with("/ops/assets/");
+    let is_swagger_path = raw_path.starts_with("/swagger-ui");
     req.extensions_mut().insert(TraceId(trace_id.clone()));
 
     let mut response = next.run(req).await;
@@ -298,8 +312,10 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
     headers.insert(header::STRICT_TRANSPORT_SECURITY, HSTS_HEADER_VALUE);
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        if is_html_ui_path {
-            UI_CSP_HEADER_VALUE
+        if is_ops_path {
+            OPS_CSP_HEADER_VALUE
+        } else if is_swagger_path {
+            SWAGGER_CSP_HEADER_VALUE
         } else {
             STRICT_CSP_HEADER_VALUE
         },
@@ -426,6 +442,7 @@ mod tests {
             sub: Uuid::new_v4(),
             email: "user@example.com".to_owned(),
             role,
+            jti: None,
             iat: 1,
             exp: 9_999_999_999,
         }

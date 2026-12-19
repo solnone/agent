@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Refund Agent Ops &amp; HITL Dashboard</title>
+  <link rel="stylesheet" href="/ops/assets/ops.css" />
+  <script src="/ops/assets/ops.js" defer></script>
+  __SIMULATOR_SCRIPT_TAG__
+</head>
+<body>
+  <div class="container">
+    <div class="card">
+      <h1>LINE AI Refund Agent — Ops &amp; HITL 審核控制台</h1>
+      <p class="muted">Role 4 Human Reviewer &amp; Auditor Portal · <a href="/swagger-ui" class="accent-link">OpenAPI / Swagger UI</a></p>
+      <div class="row">
+        <input id="email" value="__DEFAULT_EMAIL__" placeholder="Email" />
+        <input id="password" type="password" value="__DEFAULT_PASSWORD__" placeholder="Password" />
+        <button id="loginBtn" type="button">登入取得 JWT</button>
+        <button id="logoutBtn" type="button" class="secondary hidden">登出</button>
+        <span id="authStatus" class="muted">尚未登入</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row space-between">
+        <h2>待審核案件 (Pending Approvals)</h2>
+        <div class="row">
+          <button id="refreshBtn" type="button">重新整理</button>
+          <button id="verifyAuditBtn" type="button">驗證 Audit Hash-Chain</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>案件編號 / 顧客</th>
+            <th>申請金額 / 風險</th>
+            <th>退款原因</th>
+            <th>審核角色 / 狀態 / SLA</th>
+            <th>佐證</th>
+            <th>決策操作</th>
+          </tr>
+        </thead>
+        <tbody id="approvalRows"><tr><td colspan="6" class="muted">請先登入後點擊重新整理</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="card hidden" id="caseDetailCard">
+      <div class="row space-between mb-10">
+        <h2>案件詳情與佐證圖片預覽</h2>
+        <div class="row">
+          <span id="detailQuickActions" class="row"></span>
+          <button id="closeDetailBtn" type="button" class="secondary">關閉</button>
+        </div>
+      </div>
+      <div id="caseDetailMeta" class="detail-grid"></div>
+      <h3>佐證附件 (Evidence Attachments)</h3>
+      <div id="caseAttachments" class="evidence-grid"><span class="muted">載入中...</span></div>
+    </div>
+
+    __SIMULATOR_SECTION__
+
+    <div class="card">
+      <h2>執行結果 / Audit 回應</h2>
+      <pre id="output">Ready.</pre>
+    </div>
+  </div>
+</body>
+</html>

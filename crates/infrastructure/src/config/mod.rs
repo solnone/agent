@@ -14,9 +14,10 @@ use secrecy::SecretString;
 
 use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
-    parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_llm_provider, parse_log_format,
-    parse_operational_endpoints, parse_payment_gateway_provider, parse_refund_policy,
-    parse_u16_env, parse_worker_metrics_bind_addr,
+    parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
+    parse_llm_provider, parse_log_format, parse_operational_endpoints,
+    parse_payment_gateway_provider, parse_refund_policy, parse_u16_env,
+    parse_worker_metrics_bind_addr,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
@@ -39,7 +40,9 @@ pub struct AppConfig {
     pub temporal_target_url: String,
     pub temporal_namespace: String,
     pub temporal_task_queue: String,
+    pub jwt_key_id: String,
     pub jwt_secret: SecretString,
+    pub jwt_previous_secrets: Vec<(String, SecretString)>,
     pub line_channel_secret: SecretString,
     pub line_channel_access_token: SecretString,
     pub llm_provider: LlmProviderKind,
@@ -112,7 +115,9 @@ impl AppConfig {
                 "TEMPORAL_TASK_QUEUE",
                 "refund-workflow-queue",
             ),
+            jwt_key_id: env_or_default(&get, "JWT_KEY_ID", crate::auth::DEFAULT_JWT_KEY_ID),
             jwt_secret: SecretString::from(env_or_default(&get, "JWT_SECRET", DEV_JWT_DEFAULT)),
+            jwt_previous_secrets: parse_jwt_previous_secrets(&get)?,
             line_channel_secret: SecretString::from(env_or_default(
                 &get,
                 "LINE_CHANNEL_SECRET",

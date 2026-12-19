@@ -1,5 +1,6 @@
 //! Security and invariant validation for [`AppConfig`].
 
+use std::collections::HashSet;
 use std::net::SocketAddr;
 
 use domain::RefundPolicyConfig;
@@ -40,11 +41,44 @@ impl AppConfig {
             });
         }
 
+        if self.jwt_key_id.trim().is_empty() {
+            return Err(ConfigError::InvalidValue {
+                key: "JWT_KEY_ID",
+                reason: "must not be empty".to_owned(),
+            });
+        }
+
         if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
             return Err(ConfigError::InsecureConfig {
                 key: "JWT_SECRET",
                 reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
             });
+        }
+
+        let mut seen_kids = HashSet::with_capacity(self.jwt_previous_secrets.len() + 1);
+        seen_kids.insert(self.jwt_key_id.trim());
+        for (kid, secret) in &self.jwt_previous_secrets {
+            let trimmed_kid = kid.trim();
+            if trimmed_kid.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    key: "JWT_PREVIOUS_SECRETS",
+                    reason: "key id must not be empty".to_owned(),
+                });
+            }
+            if !seen_kids.insert(trimmed_kid) {
+                return Err(ConfigError::InvalidValue {
+                    key: "JWT_PREVIOUS_SECRETS",
+                    reason: format!("duplicate jwt key id '{trimmed_kid}'"),
+                });
+            }
+            if secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
+                return Err(ConfigError::InsecureConfig {
+                    key: "JWT_PREVIOUS_SECRETS",
+                    reason: format!(
+                        "secret for key '{trimmed_kid}' must be at least {MIN_JWT_SECRET_LEN} bytes"
+                    ),
+                });
+            }
         }
 
         if let Some(key) = &self.audit_hmac_key
@@ -143,6 +177,16 @@ impl AppConfig {
         if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
             return Err(ConfigError::InsecureConfig {
                 key: "JWT_SECRET",
+                reason: "default development JWT secret is forbidden in production".to_owned(),
+            });
+        }
+        if self
+            .jwt_previous_secrets
+            .iter()
+            .any(|(_, secret)| secret.expose_secret() == DEV_JWT_DEFAULT)
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "JWT_PREVIOUS_SECRETS",
                 reason: "default development JWT secret is forbidden in production".to_owned(),
             });
         }

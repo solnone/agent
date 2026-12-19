@@ -7,6 +7,7 @@ use axum::{
     extract::{ConnectInfo, State},
     http::HeaderMap,
 };
+use chrono::{DateTime, Duration, Utc};
 use domain::NewAuditLog;
 use infrastructure::PasswordService;
 use secrecy::SecretString;
@@ -18,7 +19,7 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     handlers::common::{actor_type_for_role, append_audit_logged},
-    middleware::{TraceId, extract_client_ip},
+    middleware::{AuthenticatedUser, TraceId, extract_client_ip},
     state::AppState,
 };
 
@@ -162,4 +163,62 @@ pub async fn login(
         role: user.role.as_str().to_owned(),
         user_id: user.id,
     }))
+}
+
+/// Response returned after explicitly revoking the caller's active JWT token.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LogoutResponse {
+    pub revoked: bool,
+}
+
+/// Revokes the caller's bearer JWT (`jti`) immediately until its natural expiration.
+#[utoipa::path(
+    post,
+    path = "/api/v1/auth/logout",
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Token revoked", body = LogoutResponse),
+        (status = 401, description = "Missing, invalid, or already revoked token")
+    )
+)]
+pub async fn logout(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    TraceId(trace_id): TraceId,
+) -> Result<Json<LogoutResponse>, ApiError> {
+    let mut revoked = false;
+    if let Some(jti) = claims.jti {
+        let fallback_exp =
+            Utc::now() + Duration::seconds(i64::try_from(TOKEN_TTL_SECS).unwrap_or(3600));
+        let expires_at = i64::try_from(claims.exp)
+            .ok()
+            .and_then(|secs| DateTime::from_timestamp(secs, 0))
+            .unwrap_or(fallback_exp);
+        state
+            .token_revocations
+            .revoke(jti, expires_at)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        revoked = true;
+    }
+
+    append_audit_logged(
+        &state,
+        NewAuditLog {
+            trace_id,
+            workflow_id: None,
+            entity_type: "user".to_owned(),
+            entity_id: claims.sub.to_string(),
+            actor_type: actor_type_for_role(claims.role),
+            actor_id: claims.sub.to_string(),
+            action: "USER_LOGOUT".to_owned(),
+            payload_json: json!({
+                "role": claims.role.as_str(),
+                "revoked": revoked,
+            }),
+        },
+    )
+    .await;
+
+    Ok(Json(LogoutResponse { revoked }))
 }

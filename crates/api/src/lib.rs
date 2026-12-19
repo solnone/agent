@@ -49,6 +49,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(health::readyz))
         .route("/webhooks/line", post(webhooks::line_webhook))
         .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/logout", post(auth::logout))
         .route(
             "/api/v1/orders",
             get(orders::list_orders).post(orders::create_order),
@@ -95,7 +96,13 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     if state.operational_endpoints.ops_dashboard {
-        router = router.route("/ops", get(ops::ops_dashboard));
+        router = router
+            .route("/ops", get(ops::ops_dashboard))
+            .route("/ops/assets/ops.css", get(ops::ops_css))
+            .route("/ops/assets/ops.js", get(ops::ops_js));
+        if state.enable_line_simulator {
+            router = router.route("/ops/assets/simulator.js", get(ops::ops_simulator_js));
+        }
     }
 
     if state.enable_line_simulator {

@@ -8,13 +8,13 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore};
+use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
 use infrastructure::{
     AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
     PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore, PgOrderRepository,
     PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, build_attachment_storage,
-    build_line_content_fetcher, build_payment_gateway, connect_database,
+    PgRefundTransactionRepository, PgTokenRevocationStore, PgUserRepository,
+    build_attachment_storage, build_line_content_fetcher, build_payment_gateway, connect_database,
     connect_session_lock_database, init_tracing, seed_demo_data, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
@@ -46,11 +46,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to run SeaORM database migrations")?;
 
-    let (state, idempotency, rate_limit_store) =
+    let (state, idempotency, rate_limit_store, token_revocations) =
         build_app_state(config.clone(), db, session_lock_db, metrics_handle).await?;
 
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
-    let gc_task = spawn_background_gc_task(idempotency, rate_limit_store, gc_shutdown_rx);
+    let gc_task = spawn_background_gc_task(
+        idempotency,
+        rate_limit_store,
+        token_revocations,
+        gc_shutdown_rx,
+    );
 
     let app = build_router(state);
     let listener = TcpListener::bind(&config.api_bind_addr)
@@ -79,12 +84,19 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+type BuiltAppState = (
+    AppState,
+    Arc<dyn IdempotencyStore>,
+    Arc<dyn RateLimitStore>,
+    Arc<dyn TokenRevocationStore>,
+);
+
 async fn build_app_state(
     config: AppConfig,
     db: infrastructure::DatabaseConnection,
     session_lock_db: infrastructure::DatabaseConnection,
     metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
-) -> anyhow::Result<(AppState, Arc<dyn IdempotencyStore>, Arc<dyn RateLimitStore>)> {
+) -> anyhow::Result<BuiltAppState> {
     let users = Arc::new(PgUserRepository::new(db.clone()));
     let orders = Arc::new(PgOrderRepository::new(db.clone()));
     if config.app_env == AppEnvironment::Development {
@@ -94,8 +106,14 @@ async fn build_app_state(
         info!("development demo users and orders seeded");
     }
 
-    let jwt_service =
-        JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
+    let jwt_service = JwtService::with_key_rotation(
+        config.jwt_key_id.clone(),
+        config.jwt_secret.clone(),
+        config.jwt_previous_secrets.clone(),
+    )
+    .context("invalid JWT secret configuration")?;
+    let token_revocations: Arc<dyn TokenRevocationStore> =
+        Arc::new(PgTokenRevocationStore::new(db.clone()));
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
     let payment_gateway =
         build_payment_gateway(&config).context("failed to initialize payment gateway")?;
@@ -138,6 +156,7 @@ async fn build_app_state(
         payment_gateway,
         workflow_dispatcher,
         jwt_service,
+        token_revocations: Arc::clone(&token_revocations),
         policy: config.refund_policy,
         line_channel_secret: config.line_channel_secret,
         enable_line_simulator: config.enable_line_simulator,
@@ -149,7 +168,7 @@ async fn build_app_state(
         metrics_bearer_token: config.metrics_bearer_token,
     };
 
-    Ok((state, idempotency, rate_limit_store))
+    Ok((state, idempotency, rate_limit_store, token_revocations))
 }
 
 async fn build_workflow_dispatcher(
@@ -185,6 +204,7 @@ async fn build_workflow_dispatcher(
 fn spawn_background_gc_task(
     idempotency: Arc<dyn IdempotencyStore>,
     rate_limits: Arc<dyn RateLimitStore>,
+    token_revocations: Arc<dyn TokenRevocationStore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -212,6 +232,15 @@ fn spawn_background_gc_task(
                         Ok(_) => {}
                         Err(err) => {
                             warn!(error = %err, "rate-limit bucket purge failed");
+                        }
+                    }
+                    match token_revocations.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
+                        Ok(purged) if purged > 0 => {
+                            info!(purged, "purged expired revoked tokens");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "revoked token purge failed");
                         }
                     }
                 }

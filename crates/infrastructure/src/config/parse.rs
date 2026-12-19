@@ -1,6 +1,7 @@
 //! Environment variable parsing helpers for [`super::AppConfig`].
 
 use domain::RefundPolicyConfig;
+use secrecy::SecretString;
 
 use super::types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_WORKER_METRICS_BIND_ADDR,
@@ -244,6 +245,40 @@ where
             _ => Some(raw),
         },
     }
+}
+
+pub(super) fn parse_jwt_previous_secrets<F>(
+    get: &F,
+) -> Result<Vec<(String, SecretString)>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(raw) = env_non_empty(get, "JWT_PREVIOUS_SECRETS") else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((kid, secret)) = trimmed.split_once('=') else {
+            return Err(ConfigError::InvalidValue {
+                key: "JWT_PREVIOUS_SECRETS",
+                reason: "entries must be formatted as 'kid=secret'".to_owned(),
+            });
+        };
+        let kid = kid.trim();
+        let secret = secret.trim();
+        if kid.is_empty() || secret.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                key: "JWT_PREVIOUS_SECRETS",
+                reason: "both kid and secret must be non-empty".to_owned(),
+            });
+        }
+        entries.push((kid.to_owned(), SecretString::from(secret.to_owned())));
+    }
+    Ok(entries)
 }
 
 pub(super) fn parse_operational_endpoints<F>(

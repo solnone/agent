@@ -419,6 +419,20 @@ pub trait AttachmentStorage: Send + Sync {
         bytes: Vec<u8>,
     ) -> Result<(), DomainError>;
     async fn get(&self, storage_key: &str) -> Result<Option<Vec<u8>>, DomainError>;
+    /// Deletes `storage_key` idempotently; returns `Ok(true)` if removed or `Ok(false)` if absent.
+    async fn delete(&self, storage_key: &str) -> Result<bool, DomainError>;
+}
+
+/// Distributed/DB-backed store tracking explicitly revoked JWT IDs (`jti`) until expiration.
+#[async_trait]
+pub trait TokenRevocationStore: Send + Sync {
+    /// Records `jti` as revoked until `expires_at` (idempotent).
+    async fn revoke(&self, jti: Uuid, expires_at: DateTime<Utc>) -> Result<(), DomainError>;
+    /// Returns `true` when `jti` is currently revoked and not yet expired.
+    async fn is_revoked(&self, jti: Uuid) -> Result<bool, DomainError>;
+    /// Deletes up to `batch_limit` expired revocation entries (`expires_at <= now`).
+    async fn purge_expired(&self, now: DateTime<Utc>, batch_limit: u64)
+    -> Result<u64, DomainError>;
 }
 
 /// Pluggable distributed rate-limit store (`PostgreSQL` for multi-replica, in-memory for tests).

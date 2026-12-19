@@ -601,3 +601,71 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
     });
     assert!(prod_ok.is_ok());
 }
+
+#[test]
+fn jwt_rotation_config_parses_and_validates_previous_secrets() {
+    let valid = AppConfig::from_lookup(|key| match key {
+        "JWT_KEY_ID" => Some("v2".to_owned()),
+        "JWT_SECRET" => Some("prod-jwt-secret-v2-at-least-32-bytes-long".to_owned()),
+        "JWT_PREVIOUS_SECRETS" => {
+            Some("v1=prev-jwt-secret-v1-at-least-32-bytes-long, v0=prev-jwt-secret-v0-at-least-32-bytes-long".to_owned())
+        }
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(valid.jwt_key_id, "v2");
+    assert_eq!(valid.jwt_previous_secrets.len(), 2);
+    assert_eq!(valid.jwt_previous_secrets[0].0, "v1");
+    assert_eq!(valid.jwt_previous_secrets[1].0, "v0");
+
+    let dup_kid = AppConfig::from_lookup(|key| match key {
+        "JWT_KEY_ID" => Some("v2".to_owned()),
+        "JWT_SECRET" => Some("prod-jwt-secret-v2-at-least-32-bytes-long".to_owned()),
+        "JWT_PREVIOUS_SECRETS" => Some("v2=prev-jwt-secret-v1-at-least-32-bytes-long".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        dup_kid,
+        Err(ConfigError::InvalidValue {
+            key: "JWT_PREVIOUS_SECRETS",
+            ..
+        })
+    ));
+
+    let short_prev = AppConfig::from_lookup(|key| match key {
+        "JWT_KEY_ID" => Some("v2".to_owned()),
+        "JWT_SECRET" => Some("prod-jwt-secret-v2-at-least-32-bytes-long".to_owned()),
+        "JWT_PREVIOUS_SECRETS" => Some("v1=too-short".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        short_prev,
+        Err(ConfigError::InsecureConfig {
+            key: "JWT_PREVIOUS_SECRETS",
+            ..
+        })
+    ));
+
+    let prod_default_prev = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "JWT_KEY_ID" => Some("v2".to_owned()),
+        "JWT_SECRET" => Some("prod-jwt-secret-v2-at-least-32-bytes-long".to_owned()),
+        "JWT_PREVIOUS_SECRETS" => Some(format!("v1={DEV_JWT_DEFAULT}")),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "TEMPORAL_ENABLED" => Some("true".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        prod_default_prev,
+        Err(ConfigError::InsecureConfig {
+            key: "JWT_PREVIOUS_SECRETS",
+            ..
+        })
+    ));
+}
