@@ -9,12 +9,15 @@ use std::{
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{ActorType, AuditLogEntry, AuditLogRepository, DomainError, NewAuditLog};
+use hmac::{Hmac, Mac};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
     DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 use crate::entities::audit_logs;
 
@@ -23,6 +26,42 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 
 /// Maximum supported number of independent hash-chain shards.
 pub const MAX_AUDIT_CHAIN_SHARDS: u16 = 64;
+
+/// Minimum required length (in bytes) for `AUDIT_HMAC_KEY` when configured.
+pub const MIN_AUDIT_HMAC_KEY_LEN: usize = 32;
+
+enum AuditHasher {
+    Sha256(Sha256),
+    HmacSha256(Box<Hmac<Sha256>>),
+}
+
+impl AuditHasher {
+    fn new(hmac_key: Option<&SecretString>) -> Result<Self, DomainError> {
+        match hmac_key {
+            Some(key) => {
+                let mac = Hmac::<Sha256>::new_from_slice(key.expose_secret().as_bytes()).map_err(
+                    |err| DomainError::Infrastructure(format!("invalid audit HMAC key: {err}")),
+                )?;
+                Ok(Self::HmacSha256(Box::new(mac)))
+            }
+            None => Ok(Self::Sha256(Sha256::new())),
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(data),
+            Self::HmacSha256(m) => m.update(data),
+        }
+    }
+
+    fn finalize_hex(self) -> String {
+        match self {
+            Self::Sha256(h) => hex::encode(h.finalize()),
+            Self::HmacSha256(m) => hex::encode(m.finalize().into_bytes()),
+        }
+    }
+}
 
 const ADVISORY_LOCK_KEY: i64 = 8_472_910_421;
 
@@ -162,10 +201,20 @@ pub fn compute_entry_hash_for_shard(
     input: &AuditHashInput<'_>,
     shard_id: i16,
 ) -> Result<String, DomainError> {
+    compute_entry_hash_for_shard_with_key(input, shard_id, None)
+}
+
+/// Computes the deterministic hash (HMAC-SHA256 when `hmac_key` is provided, otherwise plain SHA-256)
+/// linking an audit record to `prev_hash` within `shard_id`.
+pub fn compute_entry_hash_for_shard_with_key(
+    input: &AuditHashInput<'_>,
+    shard_id: i16,
+    hmac_key: Option<&SecretString>,
+) -> Result<String, DomainError> {
     let canonical_payload = canonicalize_json(input.payload_json)?;
     let ts_millis = input.created_at.timestamp_millis().to_string();
 
-    let mut hasher = Sha256::new();
+    let mut hasher = AuditHasher::new(hmac_key)?;
     for part in [
         input.prev_hash,
         input.trace_id,
@@ -179,20 +228,28 @@ pub fn compute_entry_hash_for_shard(
         &ts_millis,
     ] {
         hasher.update(part.as_bytes());
-        hasher.update([0x1f]);
+        hasher.update(&[0x1f]);
     }
     if shard_id != 0 {
         hasher.update(shard_id.to_string().as_bytes());
-        hasher.update([0x1f]);
+        hasher.update(&[0x1f]);
     }
 
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hasher.finalize_hex())
 }
 
 /// Verifies cryptographic continuity of an ordered slice of audit entries (supporting sharded chains).
 pub fn verify_audit_chain(entries: &[AuditLogEntry]) -> Result<(), DomainError> {
+    verify_audit_chain_with_key(entries, None)
+}
+
+/// Verifies cryptographic continuity of an ordered slice of audit entries using an optional HMAC key.
+pub fn verify_audit_chain_with_key(
+    entries: &[AuditLogEntry],
+    hmac_key: Option<&SecretString>,
+) -> Result<(), DomainError> {
     let mut expected_prev_by_shard: HashMap<i16, String> = HashMap::new();
-    verify_audit_batch_sharded(entries, &mut expected_prev_by_shard)
+    verify_audit_batch_sharded(entries, &mut expected_prev_by_shard, hmac_key)
 }
 
 /// Verifies cryptographic continuity of a contiguous single-chain slice starting from `initial_prev_hash`.
@@ -200,9 +257,18 @@ pub fn verify_audit_chain_from(
     entries: &[AuditLogEntry],
     initial_prev_hash: &str,
 ) -> Result<(), DomainError> {
+    verify_audit_chain_from_with_key(entries, initial_prev_hash, None)
+}
+
+/// Verifies cryptographic continuity of a contiguous single-chain slice using an optional HMAC key.
+pub fn verify_audit_chain_from_with_key(
+    entries: &[AuditLogEntry],
+    initial_prev_hash: &str,
+    hmac_key: Option<&SecretString>,
+) -> Result<(), DomainError> {
     let mut expected_prev = initial_prev_hash;
     for entry in entries {
-        verify_single_entry(entry, expected_prev)?;
+        verify_single_entry(entry, expected_prev, hmac_key)?;
         expected_prev = &entry.entry_hash;
     }
     Ok(())
@@ -211,18 +277,23 @@ pub fn verify_audit_chain_from(
 fn verify_audit_batch_sharded(
     entries: &[AuditLogEntry],
     expected_prev_by_shard: &mut HashMap<i16, String>,
+    hmac_key: Option<&SecretString>,
 ) -> Result<(), DomainError> {
     for entry in entries {
         let expected_prev = expected_prev_by_shard
             .get(&entry.shard_id)
             .map_or(GENESIS_HASH, String::as_str);
-        verify_single_entry(entry, expected_prev)?;
+        verify_single_entry(entry, expected_prev, hmac_key)?;
         expected_prev_by_shard.insert(entry.shard_id, entry.entry_hash.clone());
     }
     Ok(())
 }
 
-fn verify_single_entry(entry: &AuditLogEntry, expected_prev: &str) -> Result<(), DomainError> {
+fn verify_single_entry(
+    entry: &AuditLogEntry,
+    expected_prev: &str,
+    hmac_key: Option<&SecretString>,
+) -> Result<(), DomainError> {
     if entry.prev_hash != expected_prev {
         return Err(DomainError::TamperDetected {
             audit_id: entry.id,
@@ -233,7 +304,7 @@ fn verify_single_entry(entry: &AuditLogEntry, expected_prev: &str) -> Result<(),
         });
     }
 
-    let recomputed = compute_entry_hash_for_shard(
+    let recomputed = compute_entry_hash_for_shard_with_key(
         &AuditHashInput {
             prev_hash: &entry.prev_hash,
             trace_id: &entry.trace_id,
@@ -247,9 +318,10 @@ fn verify_single_entry(entry: &AuditLogEntry, expected_prev: &str) -> Result<(),
             created_at: entry.created_at,
         },
         entry.shard_id,
+        hmac_key,
     )?;
 
-    if entry.entry_hash != recomputed {
+    if !bool::from(entry.entry_hash.as_bytes().ct_eq(recomputed.as_bytes())) {
         return Err(DomainError::TamperDetected {
             audit_id: entry.id,
             reason: "entry_hash mismatch: payload or metadata tampered".to_owned(),
@@ -263,6 +335,15 @@ pub async fn verify_audit_log_stream(
     repo: &dyn AuditLogRepository,
     batch_size: u64,
 ) -> Result<usize, DomainError> {
+    verify_audit_log_stream_with_key(repo, batch_size, None).await
+}
+
+/// Verifies cryptographic continuity of an entire audit log repository using an optional HMAC key.
+pub async fn verify_audit_log_stream_with_key(
+    repo: &dyn AuditLogRepository,
+    batch_size: u64,
+    hmac_key: Option<&SecretString>,
+) -> Result<usize, DomainError> {
     let page_size = batch_size.max(1);
     let mut after_id = 0_i64;
     let mut expected_prev_by_shard: HashMap<i16, String> = HashMap::new();
@@ -273,7 +354,7 @@ pub async fn verify_audit_log_stream(
         if batch.is_empty() {
             break;
         }
-        verify_audit_batch_sharded(&batch, &mut expected_prev_by_shard)?;
+        verify_audit_batch_sharded(&batch, &mut expected_prev_by_shard, hmac_key)?;
         total_checked += batch.len();
         if let Some(last) = batch.last() {
             after_id = last.id;
@@ -291,12 +372,17 @@ pub async fn verify_audit_log_stream(
 pub struct PgAuditLogRepository {
     db: DatabaseConnection,
     shard_count: u16,
+    hmac_key: Option<SecretString>,
 }
 
 impl PgAuditLogRepository {
     /// Creates a new repository using a single global chain (`shard_count = 1`).
     pub const fn new(db: DatabaseConnection) -> Self {
-        Self { db, shard_count: 1 }
+        Self {
+            db,
+            shard_count: 1,
+            hmac_key: None,
+        }
     }
 
     /// Creates a new repository distributing writes across `shard_count` independent chains (`1..=64`).
@@ -304,13 +390,22 @@ impl PgAuditLogRepository {
         Self {
             db,
             shard_count: shard_count.clamp(1, MAX_AUDIT_CHAIN_SHARDS),
+            hmac_key: None,
         }
+    }
+
+    /// Configures an optional HMAC-SHA256 key protecting the audit hash chain against DB rewrites.
+    #[must_use]
+    pub fn with_hmac_key(mut self, hmac_key: Option<SecretString>) -> Self {
+        self.hmac_key = hmac_key;
+        self
     }
 }
 
 pub(crate) async fn append_audit_in_tx(
     tx: &DatabaseTransaction,
     shard_count: u16,
+    hmac_key: Option<&SecretString>,
     entry: NewAuditLog,
 ) -> Result<AuditLogEntry, DomainError> {
     let shard_id = compute_audit_shard_id(&entry.entity_type, &entry.entity_id, shard_count);
@@ -332,7 +427,8 @@ pub(crate) async fn append_audit_in_tx(
         .map_err(|err| DomainError::Infrastructure(format!("audit query failed: {err}")))?
         .map_or_else(|| GENESIS_HASH.to_owned(), |row| row.entry_hash);
 
-    let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry, shard_id)?;
+    let (now_millis, redacted, entry_hash) =
+        prepare_audit_entry(&prev_hash, &entry, shard_id, hmac_key)?;
 
     let active = audit_logs::ActiveModel {
         id: sea_orm::ActiveValue::NotSet,
@@ -366,7 +462,8 @@ impl AuditLogRepository for PgAuditLogRepository {
                 DomainError::Infrastructure(format!("audit tx begin failed: {err}"))
             })?;
 
-        let record = append_audit_in_tx(&tx, self.shard_count, entry).await?;
+        let record =
+            append_audit_in_tx(&tx, self.shard_count, self.hmac_key.as_ref(), entry).await?;
 
         tx.commit()
             .await
@@ -425,13 +522,14 @@ pub(crate) fn prepare_audit_entry(
     prev_hash: &str,
     entry: &NewAuditLog,
     shard_id: i16,
+    hmac_key: Option<&SecretString>,
 ) -> Result<(DateTime<Utc>, Value, String), DomainError> {
     let now = Utc::now();
     // Normalize timestamp to millisecond precision so DB round-trip matches hash calculation.
     let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
         .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
     let redacted = redact_pii(&entry.payload_json);
-    let entry_hash = compute_entry_hash_for_shard(
+    let entry_hash = compute_entry_hash_for_shard_with_key(
         &AuditHashInput {
             prev_hash,
             trace_id: &entry.trace_id,
@@ -445,6 +543,7 @@ pub(crate) fn prepare_audit_entry(
             created_at: now_millis,
         },
         shard_id,
+        hmac_key,
     )?;
     Ok((now_millis, redacted, entry_hash))
 }

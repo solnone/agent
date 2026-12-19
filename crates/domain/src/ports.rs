@@ -131,6 +131,8 @@ pub struct CreateRefundCase {
 pub trait RefundCaseRepository: Send + Sync {
     async fn create(&self, input: CreateRefundCase) -> Result<RefundCase, DomainError>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError>;
+    /// Batch-loads refund cases matching `ids` (missing IDs are omitted).
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<RefundCase>, DomainError>;
     async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError>;
     async fn find_by_workflow_id(
         &self,
@@ -231,6 +233,26 @@ pub struct SettleRefundOutcome {
     pub already_settled: bool,
 }
 
+/// Command for atomically updating a refund transaction, its parent case status, and an audit entry.
+#[derive(Debug, Clone)]
+pub struct TransitionRefundTxCommand {
+    pub tx_id: Uuid,
+    pub case_id: Uuid,
+    pub next_tx_status: RefundTxStatus,
+    pub failure_reason: Option<String>,
+    pub increment_attempt: bool,
+    pub reconciled_at: Option<DateTime<Utc>>,
+    pub next_case_status: RefundCaseStatus,
+    pub audit_entry: Option<NewAuditLog>,
+}
+
+/// Result of atomically transitioning a refund transaction and its parent case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionRefundTxOutcome {
+    pub tx: RefundTransaction,
+    pub case: RefundCase,
+}
+
 /// Atomic multi-table persistence port preventing partial-refund double-deduction on retries.
 #[async_trait]
 pub trait RefundSettlementRepository: Send + Sync {
@@ -241,6 +263,13 @@ pub trait RefundSettlementRepository: Send + Sync {
         &self,
         cmd: SettleRefundCommand,
     ) -> Result<SettleRefundOutcome, DomainError>;
+
+    /// Atomically transitions `tx_id` and `case_id` (enforcing both state machines) and appends
+    /// `audit_entry` within a single transaction boundary.
+    async fn transition_tx_and_case(
+        &self,
+        cmd: TransitionRefundTxCommand,
+    ) -> Result<TransitionRefundTxOutcome, DomainError>;
 }
 
 /// Distributed/DB-backed idempotency store port.
@@ -340,9 +369,19 @@ pub trait CaseAttachmentRepository: Send + Sync {
         &self,
         case_id: Uuid,
     ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
+    /// Batch-loads attachments linked to any of `case_ids`.
+    async fn list_by_case_ids(
+        &self,
+        case_ids: &[Uuid],
+    ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
     async fn list_by_workflow(
         &self,
         workflow_id: &str,
+    ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
+    /// Batch-loads attachments associated with any of `workflow_ids`.
+    async fn list_by_workflow_ids(
+        &self,
+        workflow_ids: &[String],
     ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
     async fn link_workflow_attachments_to_case(
         &self,

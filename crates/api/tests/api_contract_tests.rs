@@ -2276,3 +2276,174 @@ async fn login_returns_503_fail_closed_when_rate_limit_store_fails() {
     assert!(headers.get("retry-after").is_some());
     assert!(!body.to_string().contains("db down"));
 }
+
+#[tokio::test]
+async fn verify_audit_logs_endpoint_enforces_hmac_key() {
+    use domain::{ActorType, AuditLogRepository, NewAuditLog};
+    use infrastructure::InMemoryAuditLogRepository;
+
+    let matching_key = SecretString::from("contract-audit-hmac-key-at-least-32-bytes");
+    let wrong_key = SecretString::from("mismatched-audit-hmac-key-at-least-32-bytes");
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let keyed_audit = InMemoryAuditLogRepository::new().with_hmac_key(Some(matching_key.clone()));
+    keyed_audit
+        .append(NewAuditLog {
+            trace_id: "trace-hmac-api".to_owned(),
+            workflow_id: None,
+            entity_type: "system".to_owned(),
+            entity_id: "boot".to_owned(),
+            actor_type: ActorType::System,
+            actor_id: "test".to_owned(),
+            action: "HMAC_BOOT".to_owned(),
+            payload_json: json!({ "ok": true }),
+        })
+        .await
+        .unwrap();
+
+    let mut matching_state = ctx.state.clone();
+    matching_state.audit_logs = Arc::new(keyed_audit.clone());
+    matching_state.audit_hmac_key = Some(matching_key);
+    let matching_router = build_router(matching_state);
+
+    let auditor_tok = login_as(&matching_router, "auditor@example.com", "Auditor123!")
+        .await
+        .unwrap();
+    let (ok_st, ok_body, _) = send_json(
+        &matching_router,
+        Method::GET,
+        "/api/v1/audit-logs/verify",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_st, StatusCode::OK);
+    assert_eq!(ok_body["valid"], true);
+    assert!(ok_body["checked_entries"].as_u64().unwrap() >= 1);
+
+    let mut wrong_state = ctx.state.clone();
+    wrong_state.audit_logs = Arc::new(keyed_audit);
+    wrong_state.audit_hmac_key = Some(wrong_key);
+    let wrong_router = build_router(wrong_state);
+
+    let (bad_st, bad_body, _) = send_json(
+        &wrong_router,
+        Method::GET,
+        "/api/v1/audit-logs/verify",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(bad_body["error"]["code"], "AUDIT_TAMPER_DETECTED");
+}
+
+#[tokio::test]
+async fn approval_queue_batch_enrichment_isolates_attachments_per_case() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let shared_wf = "wf-batch-shared";
+
+    let case_a = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: "CASE-BATCH-A".to_owned(),
+            order_id: None,
+            workflow_id: shared_wf.to_owned(),
+            customer_line_id: "U-BATCH".to_owned(),
+            requested_amount: None,
+            reason: Some("reason a".to_owned()),
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::Medium,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let case_b = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: "CASE-BATCH-B".to_owned(),
+            order_id: None,
+            workflow_id: shared_wf.to_owned(),
+            customer_line_id: "U-BATCH".to_owned(),
+            requested_amount: None,
+            reason: Some("reason b".to_owned()),
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+
+    ctx.approvals
+        .create(
+            case_a.id,
+            UserRole::RefundReviewer,
+            Utc::now() + Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    ctx.approvals
+        .create(
+            case_b.id,
+            UserRole::RefundReviewer,
+            Utc::now() + Duration::hours(2),
+        )
+        .await
+        .unwrap();
+
+    // Case A has 1 bound attachment; Case B has 2 bound attachments; workflow has 1 unlinked attachment.
+    for (msg_id, cid) in [
+        ("msg-batch-a-1", Some(case_a.id)),
+        ("msg-batch-b-1", Some(case_b.id)),
+        ("msg-batch-b-2", Some(case_b.id)),
+        ("msg-batch-unlinked", None),
+    ] {
+        ctx.attachments
+            .create(domain::CreateCaseAttachment {
+                case_id: cid,
+                workflow_id: shared_wf.to_owned(),
+                customer_line_id: "U-BATCH".to_owned(),
+                line_message_id: msg_id.to_owned(),
+                content_type: "image/png".to_owned(),
+                size_bytes: 100,
+                sha256: msg_id.to_owned(),
+                storage_key: format!("evidence/U-BATCH/{msg_id}.png"),
+            })
+            .await
+            .unwrap();
+    }
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (st, body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let by_case_no: std::collections::HashMap<&str, u64> = items
+        .iter()
+        .map(|i| {
+            (
+                i["case_no"].as_str().unwrap(),
+                i["attachment_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(by_case_no.get("CASE-BATCH-A"), Some(&2)); // 1 bound + 1 unlinked
+    assert_eq!(by_case_no.get("CASE-BATCH-B"), Some(&3)); // 2 bound + 1 unlinked
+}

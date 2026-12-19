@@ -88,6 +88,26 @@ impl CaseAttachmentRepository for PgCaseAttachmentRepository {
         Ok(rows.into_iter().map(model_to_domain).collect())
     }
 
+    async fn list_by_case_ids(
+        &self,
+        case_ids: &[Uuid],
+    ) -> Result<Vec<CaseAttachment>, DomainError> {
+        if case_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = case_attachments::Entity::find()
+            .filter(case_attachments::Column::CaseId.is_in(case_ids.iter().copied()))
+            .order_by_asc(case_attachments::Column::CreatedAt)
+            .order_by_asc(case_attachments::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("case attachment batch list failed: {err}"))
+            })?;
+
+        Ok(rows.into_iter().map(model_to_domain).collect())
+    }
+
     async fn list_by_workflow(
         &self,
         workflow_id: &str,
@@ -100,6 +120,26 @@ impl CaseAttachmentRepository for PgCaseAttachmentRepository {
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("workflow attachment list failed: {err}"))
+            })?;
+
+        Ok(rows.into_iter().map(model_to_domain).collect())
+    }
+
+    async fn list_by_workflow_ids(
+        &self,
+        workflow_ids: &[String],
+    ) -> Result<Vec<CaseAttachment>, DomainError> {
+        if workflow_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = case_attachments::Entity::find()
+            .filter(case_attachments::Column::WorkflowId.is_in(workflow_ids.iter().cloned()))
+            .order_by_asc(case_attachments::Column::CreatedAt)
+            .order_by_asc(case_attachments::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("workflow attachment batch list failed: {err}"))
             })?;
 
         Ok(rows.into_iter().map(model_to_domain).collect())

@@ -210,6 +210,7 @@ pub struct AppConfig {
     pub payment_gateway_api_key: Option<SecretString>,
     pub attachment_storage_dir: String,
     pub audit_chain_shards: u16,
+    pub audit_hmac_key: Option<SecretString>,
     pub enable_line_simulator: bool,
     pub allow_prod_mocks: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
@@ -274,6 +275,7 @@ impl AppConfig {
         let attachment_storage_dir =
             env_or_default(&get, "ATTACHMENT_STORAGE_DIR", "./data/attachments");
         let audit_chain_shards = parse_u16_env(&get, "AUDIT_CHAIN_SHARDS", 1)?;
+        let audit_hmac_key = env_non_empty(&get, "AUDIT_HMAC_KEY").map(SecretString::from);
 
         let enable_line_simulator = parse_bool_env(
             &get,
@@ -322,6 +324,7 @@ impl AppConfig {
             payment_gateway_api_key,
             attachment_storage_dir,
             audit_chain_shards,
+            audit_hmac_key,
             enable_line_simulator,
             allow_prod_mocks,
             operational_endpoints,
@@ -353,6 +356,18 @@ impl AppConfig {
             return Err(ConfigError::InsecureConfig {
                 key: "JWT_SECRET",
                 reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
+            });
+        }
+
+        if let Some(key) = &self.audit_hmac_key
+            && key.expose_secret().len() < crate::audit::MIN_AUDIT_HMAC_KEY_LEN
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "AUDIT_HMAC_KEY",
+                reason: format!(
+                    "must be at least {} bytes",
+                    crate::audit::MIN_AUDIT_HMAC_KEY_LEN
+                ),
             });
         }
 
@@ -1033,5 +1048,27 @@ mod tests {
                 "expected invalid CIDR error for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn audit_hmac_key_validates_minimum_length() {
+        let too_short = AppConfig::from_lookup(|key| match key {
+            "AUDIT_HMAC_KEY" => Some("short-key".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            too_short,
+            Err(ConfigError::InsecureConfig {
+                key: "AUDIT_HMAC_KEY",
+                ..
+            })
+        ));
+
+        let valid = AppConfig::from_lookup(|key| match key {
+            "AUDIT_HMAC_KEY" => Some("audit-hmac-secret-key-at-least-32-bytes-long".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(valid.audit_hmac_key.is_some());
     }
 }

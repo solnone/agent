@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     DomainError, Order, RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus,
-    SettleRefundCommand, SettleRefundOutcome,
+    SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
 };
 use sea_orm::{
     ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QuerySelect, Set,
     TransactionTrait,
 };
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::{
@@ -23,6 +24,7 @@ use crate::{
 pub struct PgRefundSettlementRepository {
     db: DatabaseConnection,
     audit_shard_count: u16,
+    audit_hmac_key: Option<SecretString>,
 }
 
 impl PgRefundSettlementRepository {
@@ -31,6 +33,7 @@ impl PgRefundSettlementRepository {
         Self {
             db,
             audit_shard_count: 1,
+            audit_hmac_key: None,
         }
     }
 
@@ -39,7 +42,15 @@ impl PgRefundSettlementRepository {
         Self {
             db,
             audit_shard_count: audit_shard_count.clamp(1, MAX_AUDIT_CHAIN_SHARDS),
+            audit_hmac_key: None,
         }
+    }
+
+    /// Configures an optional HMAC-SHA256 key for audit entries appended inside settlement transactions.
+    #[must_use]
+    pub fn with_audit_hmac_key(mut self, audit_hmac_key: Option<SecretString>) -> Self {
+        self.audit_hmac_key = audit_hmac_key;
+        self
     }
 }
 
@@ -55,33 +66,11 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             DomainError::Infrastructure(format!("settlement tx begin failed: {err}"))
         })?;
 
-        let tx_model = refund_transactions::Entity::find_by_id(tx_id)
-            .lock_exclusive()
-            .one(&db_tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("tx lock query failed: {err}")))?
-            .ok_or_else(|| {
-                DomainError::NotFound(format!("refund transaction {tx_id} not found"))
-            })?;
-        let domain_tx = refund_tx_repo::model_to_domain(tx_model)?;
-
-        if domain_tx.case_id != case_id {
-            return Err(DomainError::Conflict(format!(
-                "refund transaction {tx_id} belongs to case {}, expected {case_id}",
-                domain_tx.case_id
-            )));
-        }
-
-        let case_model = refund_cases::Entity::find_by_id(case_id)
-            .lock_exclusive()
-            .one(&db_tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("case lock query failed: {err}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
-        let domain_case = refund_case_repo::model_to_domain(case_model)?;
+        let (domain_tx, domain_case) = lock_tx_and_case(&db_tx, tx_id, case_id).await?;
 
         if domain_tx.status == RefundTxStatus::Succeeded {
-            let final_case = mark_case_refunded_in_tx(&db_tx, domain_case).await?;
+            let final_case =
+                update_case_status_in_tx(&db_tx, domain_case, RefundCaseStatus::Refunded).await?;
             let order = load_optional_order(&db_tx, final_case.order_id, false).await?;
             db_tx.commit().await.map_err(|err| {
                 DomainError::Infrastructure(format!("settlement tx commit failed: {err}"))
@@ -95,6 +84,13 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         }
 
         let next_tx_status = domain_tx.status.transition_to(RefundTxStatus::Succeeded)?;
+        // Enforce case state transition strictly BEFORE deducting order balance or mutating tx.
+        if domain_case.status != RefundCaseStatus::Refunded {
+            domain_case
+                .status
+                .transition_to(RefundCaseStatus::Refunded)?;
+        }
+
         let updated_order = apply_order_refund_in_tx(&db_tx, &domain_case, &domain_tx).await?;
         let updated_tx = mark_tx_succeeded_in_tx(
             &db_tx,
@@ -104,12 +100,19 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             cmd.reconciled_at,
         )
         .await?;
-        let final_case = mark_case_refunded_in_tx(&db_tx, domain_case).await?;
+        let final_case =
+            update_case_status_in_tx(&db_tx, domain_case, RefundCaseStatus::Refunded).await?;
 
         // Acquire the audit advisory lock strictly AFTER row locks on tx, case, and order
         // to preserve a consistent global lock order and prevent deadlocks.
         if let Some(audit_entry) = cmd.audit_entry {
-            append_audit_in_tx(&db_tx, self.audit_shard_count, audit_entry).await?;
+            append_audit_in_tx(
+                &db_tx,
+                self.audit_shard_count,
+                self.audit_hmac_key.as_ref(),
+                audit_entry,
+            )
+            .await?;
         }
 
         db_tx.commit().await.map_err(|err| {
@@ -123,6 +126,112 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             already_settled: false,
         })
     }
+
+    async fn transition_tx_and_case(
+        &self,
+        cmd: TransitionRefundTxCommand,
+    ) -> Result<TransitionRefundTxOutcome, DomainError> {
+        let db_tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("transition tx begin failed: {err}"))
+        })?;
+
+        let (domain_tx, domain_case) = lock_tx_and_case(&db_tx, cmd.tx_id, cmd.case_id).await?;
+
+        let next_tx_status = domain_tx.status.transition_to(cmd.next_tx_status)?;
+        if domain_case.status != cmd.next_case_status {
+            domain_case.status.transition_to(cmd.next_case_status)?;
+        }
+
+        let updated_tx = update_tx_in_tx(&db_tx, &domain_tx, next_tx_status, &cmd).await?;
+        let updated_case =
+            update_case_status_in_tx(&db_tx, domain_case, cmd.next_case_status).await?;
+
+        // Acquire the audit advisory lock strictly AFTER row locks on tx and case.
+        if let Some(audit_entry) = cmd.audit_entry {
+            append_audit_in_tx(
+                &db_tx,
+                self.audit_shard_count,
+                self.audit_hmac_key.as_ref(),
+                audit_entry,
+            )
+            .await?;
+        }
+
+        db_tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("transition tx commit failed: {err}"))
+        })?;
+
+        Ok(TransitionRefundTxOutcome {
+            tx: updated_tx,
+            case: updated_case,
+        })
+    }
+}
+
+async fn lock_tx_and_case(
+    db_tx: &DatabaseTransaction,
+    tx_id: Uuid,
+    case_id: Uuid,
+) -> Result<(domain::RefundTransaction, RefundCase), DomainError> {
+    let tx_model = refund_transactions::Entity::find_by_id(tx_id)
+        .lock_exclusive()
+        .one(db_tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("tx lock query failed: {err}")))?
+        .ok_or_else(|| DomainError::NotFound(format!("refund transaction {tx_id} not found")))?;
+    let domain_tx = refund_tx_repo::model_to_domain(tx_model)?;
+
+    if domain_tx.case_id != case_id {
+        return Err(DomainError::Conflict(format!(
+            "refund transaction {tx_id} belongs to case {}, expected {case_id}",
+            domain_tx.case_id
+        )));
+    }
+
+    let case_model = refund_cases::Entity::find_by_id(case_id)
+        .lock_exclusive()
+        .one(db_tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("case lock query failed: {err}")))?
+        .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
+    let domain_case = refund_case_repo::model_to_domain(case_model)?;
+    Ok((domain_tx, domain_case))
+}
+
+async fn update_tx_in_tx(
+    db_tx: &DatabaseTransaction,
+    current: &domain::RefundTransaction,
+    next_status: RefundTxStatus,
+    cmd: &TransitionRefundTxCommand,
+) -> Result<domain::RefundTransaction, DomainError> {
+    let attempt_count = if cmd.increment_attempt {
+        current.attempt_count.saturating_add(1)
+    } else {
+        current.attempt_count
+    };
+    let mut active = refund_transactions::ActiveModel {
+        id: Set(current.id),
+        status: Set(next_status.as_str().to_owned()),
+        attempt_count: Set(attempt_count),
+        updated_at: Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    };
+    if let Some(reason) = &cmd.failure_reason {
+        active.failure_reason = Set(Some(reason.clone()));
+    } else if matches!(
+        next_status,
+        RefundTxStatus::Succeeded | RefundTxStatus::Pending
+    ) {
+        active.failure_reason = Set(None);
+    }
+    if let Some(ts) = cmd.reconciled_at {
+        active.last_reconciled_at = Set(Some(ts.fixed_offset()));
+    }
+    let updated = active
+        .update(db_tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("refund tx update failed: {err}")))?;
+    refund_tx_repo::model_to_domain(updated)
 }
 
 async fn load_optional_order(
@@ -193,22 +302,22 @@ async fn mark_tx_succeeded_in_tx(
     refund_tx_repo::model_to_domain(updated)
 }
 
-async fn mark_case_refunded_in_tx(
+async fn update_case_status_in_tx(
     db_tx: &DatabaseTransaction,
     case: RefundCase,
+    next_status: RefundCaseStatus,
 ) -> Result<RefundCase, DomainError> {
-    if case.status == RefundCaseStatus::Refunded
-        || !case.status.can_transition_to(RefundCaseStatus::Refunded)
-    {
+    if case.status == next_status {
         return Ok(case);
     }
+    let validated_status = case.status.transition_to(next_status)?;
     let next_version = case
         .version
         .checked_add(1)
         .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
     let active = refund_cases::ActiveModel {
         id: Set(case.id),
-        status: Set(RefundCaseStatus::Refunded.as_str().to_owned()),
+        status: Set(validated_status.as_str().to_owned()),
         version: Set(next_version),
         updated_at: Set(Utc::now().fixed_offset()),
         ..Default::default()

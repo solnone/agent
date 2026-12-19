@@ -29,7 +29,7 @@ pub use ports::{
     GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore, LineContentFetcher,
     LineNotifier, OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SettleRefundCommand,
-    SettleRefundOutcome, UserRepository,
+    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, UserRepository,
 };
 
 #[cfg(test)]

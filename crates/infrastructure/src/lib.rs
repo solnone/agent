@@ -22,9 +22,11 @@ pub use attachment_ingestion::{
     AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
 };
 pub use audit::{
-    AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, PgAuditLogRepository, canonicalize_json,
-    compute_audit_shard_id, compute_entry_hash, compute_entry_hash_for_shard, redact_pii,
-    verify_audit_chain, verify_audit_chain_from, verify_audit_log_stream,
+    AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, MIN_AUDIT_HMAC_KEY_LEN,
+    PgAuditLogRepository, canonicalize_json, compute_audit_shard_id, compute_entry_hash,
+    compute_entry_hash_for_shard, compute_entry_hash_for_shard_with_key, redact_pii,
+    verify_audit_chain, verify_audit_chain_from, verify_audit_chain_from_with_key,
+    verify_audit_chain_with_key, verify_audit_log_stream, verify_audit_log_stream_with_key,
 };
 pub use auth::{
     AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, PasswordService,
@@ -72,7 +74,8 @@ mod tests {
         GatewayQueryResult, GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore,
         LineNotifier, Money, NewAuditLog, OrderRepository, OrderStatus, PaymentGateway,
         RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-        RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand, UserRole,
+        RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand,
+        TransitionRefundTxCommand, UserRole,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use secrecy::SecretString;
@@ -1398,5 +1401,287 @@ mod tests {
 
         let future = Utc::now() + Duration::seconds(120);
         assert_eq!(store.purge_expired(future, 10).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn hmac_audit_chain_verifies_with_matching_key_and_rejects_wrong_or_missing_key() {
+        let key = SecretString::from("audit-hmac-secret-key-at-least-32-bytes-long");
+        let wrong_key = SecretString::from("different-audit-hmac-secret-key-32-bytes-min");
+        let repo = InMemoryAuditLogRepository::with_shards(4).with_hmac_key(Some(key.clone()));
+
+        for idx in 0..8 {
+            repo.append(NewAuditLog {
+                trace_id: format!("trace-hmac-{idx}"),
+                workflow_id: Some(format!("wf-hmac-{idx}")),
+                entity_type: "refund_case".to_owned(),
+                entity_id: format!("hmac-case-{idx}"),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "HMAC_TEST".to_owned(),
+                payload_json: json!({ "idx": idx }),
+            })
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            verify_audit_log_stream_with_key(&repo, 3, Some(&key))
+                .await
+                .unwrap(),
+            8
+        );
+        let all = repo.list_all_ordered(20).await.unwrap();
+        verify_audit_chain_with_key(&all, Some(&key)).unwrap();
+
+        assert!(matches!(
+            verify_audit_chain_with_key(&all, None),
+            Err(DomainError::TamperDetected { .. })
+        ));
+        assert!(matches!(
+            verify_audit_chain_with_key(&all, Some(&wrong_key)),
+            Err(DomainError::TamperDetected { .. })
+        ));
+
+        let mut tampered = all;
+        tampered[2].action = "TAMPERED".to_owned();
+        assert!(matches!(
+            verify_audit_chain_with_key(&tampered, Some(&key)),
+            Err(DomainError::TamperDetected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn settlement_rejects_disallowed_case_status_without_deducting_order() {
+        let orders = InMemoryOrderRepository::new();
+        let order = orders
+            .create(
+                "ORD-GUARD-1",
+                "U-GUARD-1",
+                Money::new(1_000, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await
+            .unwrap();
+        let cases = InMemoryRefundCaseRepository::new();
+        let case = cases
+            .create(CreateRefundCase {
+                case_no: "CASE-GUARD-1".to_owned(),
+                order_id: Some(order.id),
+                workflow_id: "wf-guard-1".to_owned(),
+                customer_line_id: "U-GUARD-1".to_owned(),
+                requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+                reason: Some("test".to_owned()),
+                status: RefundCaseStatus::FailedManualReview,
+                risk_level: RiskLevel::High,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+        let txs = InMemoryRefundTransactionRepository::new();
+        let tx = txs
+            .create_pending(
+                case.id,
+                "refund-case-guard-1",
+                Money::new(500, Currency::Twd).unwrap(),
+            )
+            .await
+            .unwrap();
+        let audit_logs = InMemoryAuditLogRepository::new();
+        let settlement =
+            InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone())
+                .with_audit_logs(audit_logs.clone());
+
+        let err = settlement
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                provider_tx_id: "pgw-guard-1".to_owned(),
+                reconciled_at: None,
+                audit_entry: Some(NewAuditLog {
+                    trace_id: "t-guard".to_owned(),
+                    workflow_id: Some(case.workflow_id.clone()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: case.id.to_string(),
+                    actor_type: ActorType::System,
+                    actor_id: "test".to_owned(),
+                    action: "SHOULD_NOT_WRITE".to_owned(),
+                    payload_json: json!({}),
+                }),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DomainError::InvalidStateTransition { .. }));
+
+        let fresh_order = orders
+            .find_by_order_no("ORD-GUARD-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_order.refunded.minor(), 0);
+        assert_eq!(fresh_order.status, OrderStatus::Paid);
+        let fresh_tx = txs.find_by_id(tx.id).await.unwrap().unwrap();
+        assert_eq!(fresh_tx.status, RefundTxStatus::Pending);
+        assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn transition_tx_and_case_is_atomic_and_enforces_state_machines() {
+        let orders = InMemoryOrderRepository::new();
+        let cases = InMemoryRefundCaseRepository::new();
+        let txs = InMemoryRefundTransactionRepository::new();
+        let audit_logs = InMemoryAuditLogRepository::new();
+        let settlement =
+            InMemoryRefundSettlementRepository::new(orders, cases.clone(), txs.clone())
+                .with_audit_logs(audit_logs.clone());
+
+        let case = cases
+            .create(CreateRefundCase {
+                case_no: "CASE-ATOM-1".to_owned(),
+                order_id: None,
+                workflow_id: "wf-atom-1".to_owned(),
+                customer_line_id: "U-ATOM-1".to_owned(),
+                requested_amount: Some(Money::new(800, Currency::Twd).unwrap()),
+                reason: Some("test".to_owned()),
+                status: RefundCaseStatus::RefundExecuting,
+                risk_level: RiskLevel::Low,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+        let tx = txs
+            .create_pending(
+                case.id,
+                "refund-case-atom-1",
+                Money::new(800, Currency::Twd).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let ok = settlement
+            .transition_tx_and_case(TransitionRefundTxCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                next_tx_status: RefundTxStatus::UnknownTimeout,
+                failure_reason: Some("timeout".to_owned()),
+                increment_attempt: false,
+                reconciled_at: None,
+                next_case_status: RefundCaseStatus::Reconciling,
+                audit_entry: Some(NewAuditLog {
+                    trace_id: "t-atom-1".to_owned(),
+                    workflow_id: Some(case.workflow_id.clone()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: case.id.to_string(),
+                    actor_type: ActorType::System,
+                    actor_id: "sys".to_owned(),
+                    action: "ATOMIC_TIMEOUT".to_owned(),
+                    payload_json: json!({ "tx_id": tx.id }),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok.tx.status, RefundTxStatus::UnknownTimeout);
+        assert_eq!(ok.case.status, RefundCaseStatus::Reconciling);
+        assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 1);
+
+        // Invalid case transition must leave tx untouched.
+        let invalid = settlement
+            .transition_tx_and_case(TransitionRefundTxCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                next_tx_status: RefundTxStatus::Failed,
+                failure_reason: Some("fail".to_owned()),
+                increment_attempt: false,
+                reconciled_at: None,
+                next_case_status: RefundCaseStatus::AutoRejected,
+                audit_entry: Some(NewAuditLog {
+                    trace_id: "t-atom-2".to_owned(),
+                    workflow_id: Some(case.workflow_id.clone()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: case.id.to_string(),
+                    actor_type: ActorType::System,
+                    actor_id: "sys".to_owned(),
+                    action: "SHOULD_NOT_WRITE".to_owned(),
+                    payload_json: json!({}),
+                }),
+            })
+            .await;
+        assert!(matches!(
+            invalid,
+            Err(DomainError::InvalidStateTransition { .. })
+        ));
+        assert_eq!(
+            txs.find_by_id(tx.id).await.unwrap().unwrap().status,
+            RefundTxStatus::UnknownTimeout
+        );
+        assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn refund_execution_rejects_disallowed_case_status_without_calling_gateway() {
+        let orders = std::sync::Arc::new(InMemoryOrderRepository::new());
+        let order = orders
+            .create(
+                "ORD-EXEC-GUARD",
+                "U-EXEC-GUARD",
+                Money::new(1_000, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await
+            .unwrap();
+        let cases = std::sync::Arc::new(InMemoryRefundCaseRepository::new());
+        let case = cases
+            .create(CreateRefundCase {
+                case_no: "CASE-EXEC-GUARD".to_owned(),
+                order_id: Some(order.id),
+                workflow_id: "wf-exec-guard".to_owned(),
+                customer_line_id: "U-EXEC-GUARD".to_owned(),
+                requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+                reason: Some("test".to_owned()),
+                status: RefundCaseStatus::FailedManualReview,
+                risk_level: RiskLevel::High,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+        let txs = std::sync::Arc::new(InMemoryRefundTransactionRepository::new());
+        let audit_logs = std::sync::Arc::new(InMemoryAuditLogRepository::new());
+        let settlement = std::sync::Arc::new(
+            InMemoryRefundSettlementRepository::new(
+                orders.as_ref().clone(),
+                cases.as_ref().clone(),
+                txs.as_ref().clone(),
+            )
+            .with_audit_logs(audit_logs.as_ref().clone()),
+        );
+        let gateway = std::sync::Arc::new(MockPaymentGateway::new());
+        let executor = RefundExecutionService::new(
+            orders,
+            cases,
+            txs,
+            settlement,
+            audit_logs,
+            gateway.clone(),
+        );
+
+        let err = executor
+            .execute_refund(ExecuteRefundCommand {
+                trace_id: "t-exec-guard".to_owned(),
+                case_id: case.id,
+                order_no: "ORD-EXEC-GUARD".to_owned(),
+                amount: Money::new(500, Currency::Twd).unwrap(),
+                reason: "should reject".to_owned(),
+                provider_idempotency_key: None,
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            RefundExecutionError::Domain(DomainError::InvalidStateTransition { .. })
+        ));
+        assert_eq!(gateway.committed_refund_count(), 0);
     }
 }

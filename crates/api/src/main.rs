@@ -73,6 +73,10 @@ async fn main() -> anyhow::Result<()> {
         gc_shutdown_rx,
     );
 
+    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
+        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
+    }
+
     let state = AppState {
         users,
         orders,
@@ -82,15 +86,16 @@ async fn main() -> anyhow::Result<()> {
         line_content_fetcher,
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
-        settlement: Arc::new(PgRefundSettlementRepository::with_audit_shards(
-            db.clone(),
-            config.audit_chain_shards,
-        )),
+        settlement: Arc::new(
+            PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
+                .with_audit_hmac_key(config.audit_hmac_key.clone()),
+        ),
         idempotency,
-        audit_logs: Arc::new(PgAuditLogRepository::with_shards(
-            db,
-            config.audit_chain_shards,
-        )),
+        audit_logs: Arc::new(
+            PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
+                .with_hmac_key(config.audit_hmac_key.clone()),
+        ),
+        audit_hmac_key: config.audit_hmac_key,
         payment_gateway,
         workflow_dispatcher,
         jwt_service,

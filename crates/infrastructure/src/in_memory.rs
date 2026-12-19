@@ -1,7 +1,7 @@
 //! Thread-safe in-memory repository implementations for fast deterministic tests.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -12,8 +12,10 @@ use domain::{
     AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
     OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand,
-    SettleRefundOutcome, User, UserRepository, UserRole,
+    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, User,
+    UserRepository, UserRole,
 };
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::audit::GENESIS_HASH;
@@ -221,6 +223,23 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
     async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundCase>, DomainError> {
         let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
         Ok(guard.get(&id).cloned())
+    }
+
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<RefundCase>, DomainError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let mut seen = HashSet::with_capacity(ids.len());
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(*id)
+                && let Some(case) = guard.get(id)
+            {
+                out.push(case.clone());
+            }
+        }
+        Ok(out)
     }
 
     async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError> {
@@ -527,6 +546,7 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
 pub struct InMemoryAuditLogRepository {
     entries: Arc<Mutex<Vec<AuditLogEntry>>>,
     shard_count: u16,
+    hmac_key: Option<SecretString>,
 }
 
 impl Default for InMemoryAuditLogRepository {
@@ -541,6 +561,7 @@ impl InMemoryAuditLogRepository {
         Self {
             entries: Arc::new(Mutex::new(Vec::new())),
             shard_count: 1,
+            hmac_key: None,
         }
     }
 
@@ -549,7 +570,15 @@ impl InMemoryAuditLogRepository {
         Self {
             entries: Arc::new(Mutex::new(Vec::new())),
             shard_count: shard_count.clamp(1, crate::audit::MAX_AUDIT_CHAIN_SHARDS),
+            hmac_key: None,
         }
+    }
+
+    /// Configures an optional HMAC-SHA256 key protecting the audit hash chain.
+    #[must_use]
+    pub fn with_hmac_key(mut self, hmac_key: Option<SecretString>) -> Self {
+        self.hmac_key = hmac_key;
+        self
     }
 
     pub(crate) fn append_sync(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
@@ -566,8 +595,12 @@ impl InMemoryAuditLogRepository {
             .map_or_else(|| GENESIS_HASH.to_owned(), |last| last.entry_hash.clone());
         let id = i64::try_from(guard.len() + 1)
             .map_err(|err| DomainError::Infrastructure(format!("audit id overflow: {err}")))?;
-        let (now_millis, redacted, entry_hash) =
-            crate::audit::prepare_audit_entry(&prev_hash, &entry, shard_id)?;
+        let (now_millis, redacted, entry_hash) = crate::audit::prepare_audit_entry(
+            &prev_hash,
+            &entry,
+            shard_id,
+            self.hmac_key.as_ref(),
+        )?;
 
         let record = AuditLogEntry {
             id,
@@ -664,6 +697,23 @@ impl InMemoryRefundSettlementRepository {
     }
 }
 
+fn apply_case_status(
+    case: &mut RefundCase,
+    next_status: RefundCaseStatus,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    if case.status == next_status {
+        return Ok(());
+    }
+    case.status = case.status.transition_to(next_status)?;
+    case.version = case
+        .version
+        .checked_add(1)
+        .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+    case.updated_at = now;
+    Ok(())
+}
+
 #[async_trait]
 impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
     async fn settle_succeeded_refund(
@@ -692,15 +742,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
 
         if tx.status == RefundTxStatus::Succeeded {
-            if case.status != RefundCaseStatus::Refunded
-                && case.status.can_transition_to(RefundCaseStatus::Refunded)
-            {
-                case.status = case.status.transition_to(RefundCaseStatus::Refunded)?;
-                case.version = case.version.checked_add(1).ok_or_else(|| {
-                    DomainError::Conflict("refund case version overflow".to_owned())
-                })?;
-                case.updated_at = Utc::now();
-            }
+            apply_case_status(case, RefundCaseStatus::Refunded, Utc::now())?;
             let order = case
                 .order_id
                 .and_then(|oid| orders_guard.get(&oid).cloned());
@@ -713,6 +755,11 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         }
 
         let next_tx_status = tx.status.transition_to(RefundTxStatus::Succeeded)?;
+        // Enforce case state transition strictly BEFORE mutating order balance or tx.
+        if case.status != RefundCaseStatus::Refunded {
+            case.status.transition_to(RefundCaseStatus::Refunded)?;
+        }
+
         let updated_order = match case.order_id {
             Some(oid) => {
                 let order = orders_guard
@@ -736,16 +783,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         }
         tx.updated_at = now;
 
-        if case.status != RefundCaseStatus::Refunded
-            && case.status.can_transition_to(RefundCaseStatus::Refunded)
-        {
-            case.status = case.status.transition_to(RefundCaseStatus::Refunded)?;
-            case.version = case
-                .version
-                .checked_add(1)
-                .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
-            case.updated_at = now;
-        }
+        apply_case_status(case, RefundCaseStatus::Refunded, now)?;
 
         if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
             audit_repo.append_sync(audit_entry)?;
@@ -756,6 +794,63 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             order: updated_order,
             case: case.clone(),
             already_settled: false,
+        })
+    }
+
+    async fn transition_tx_and_case(
+        &self,
+        cmd: TransitionRefundTxCommand,
+    ) -> Result<TransitionRefundTxOutcome, DomainError> {
+        let _guard = self.settlement_lock.lock().map_err(|e| lock_err(&e))?;
+        let mut txs_guard = self.refund_txs.txs.lock().map_err(|e| lock_err(&e))?;
+        let mut cases_guard = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
+
+        let tx = txs_guard.get_mut(&cmd.tx_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund transaction {} not found", cmd.tx_id))
+        })?;
+        if tx.case_id != cmd.case_id {
+            return Err(DomainError::Conflict(format!(
+                "refund transaction {} belongs to case {}, expected {}",
+                cmd.tx_id, tx.case_id, cmd.case_id
+            )));
+        }
+
+        let case = cases_guard.get_mut(&cmd.case_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
+        })?;
+
+        let next_tx_status = tx.status.transition_to(cmd.next_tx_status)?;
+        if case.status != cmd.next_case_status {
+            case.status.transition_to(cmd.next_case_status)?;
+        }
+
+        let now = Utc::now();
+        tx.status = next_tx_status;
+        if cmd.increment_attempt {
+            tx.attempt_count = tx.attempt_count.saturating_add(1);
+        }
+        if let Some(reason) = cmd.failure_reason {
+            tx.failure_reason = Some(reason);
+        } else if matches!(
+            next_tx_status,
+            RefundTxStatus::Succeeded | RefundTxStatus::Pending
+        ) {
+            tx.failure_reason = None;
+        }
+        if let Some(ts) = cmd.reconciled_at {
+            tx.last_reconciled_at = Some(ts);
+        }
+        tx.updated_at = now;
+
+        apply_case_status(case, cmd.next_case_status, now)?;
+
+        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
+            audit_repo.append_sync(audit_entry)?;
+        }
+
+        Ok(TransitionRefundTxOutcome {
+            tx: tx.clone(),
+            case: case.clone(),
         })
     }
 }
@@ -841,6 +936,24 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
         Ok(items)
     }
 
+    async fn list_by_case_ids(
+        &self,
+        case_ids: &[Uuid],
+    ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
+        if case_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let id_set: HashSet<Uuid> = case_ids.iter().copied().collect();
+        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<domain::CaseAttachment> = guard
+            .values()
+            .filter(|a| a.case_id.is_some_and(|cid| id_set.contains(&cid)))
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| (a.created_at, a.id));
+        Ok(items)
+    }
+
     async fn list_by_workflow(
         &self,
         workflow_id: &str,
@@ -849,6 +962,24 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
         let mut items: Vec<domain::CaseAttachment> = guard
             .values()
             .filter(|a| a.workflow_id == workflow_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| (a.created_at, a.id));
+        Ok(items)
+    }
+
+    async fn list_by_workflow_ids(
+        &self,
+        workflow_ids: &[String],
+    ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
+        if workflow_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wf_set: HashSet<&str> = workflow_ids.iter().map(String::as_str).collect();
+        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<domain::CaseAttachment> = guard
+            .values()
+            .filter(|a| wf_set.contains(a.workflow_id.as_str()))
             .cloned()
             .collect();
         items.sort_by_key(|a| (a.created_at, a.id));

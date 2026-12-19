@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use domain::{AuditLogEntry, CaseAttachment, RefundCase};
-use infrastructure::verify_audit_log_stream;
+use infrastructure::verify_audit_log_stream_with_key;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -276,10 +276,13 @@ pub async fn verify_audit_logs(
 ) -> Result<Json<AuditVerifyResponse>, ApiError> {
     require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
-    let checked_entries =
-        verify_audit_log_stream(state.audit_logs.as_ref(), AUDIT_VERIFY_BATCH_SIZE)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let checked_entries = verify_audit_log_stream_with_key(
+        state.audit_logs.as_ref(),
+        AUDIT_VERIFY_BATCH_SIZE,
+        state.audit_hmac_key.as_ref(),
+    )
+    .await
+    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     Ok(Json(AuditVerifyResponse {
         valid: true,

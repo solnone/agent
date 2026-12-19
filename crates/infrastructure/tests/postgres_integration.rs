@@ -14,10 +14,11 @@ use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore,
     PgOrderRepository, PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
     PgRefundTransactionRepository, PgUserRepository, connect_database_url, sha256_hex,
-    verify_audit_chain, verify_audit_log_stream,
+    verify_audit_chain, verify_audit_chain_from_with_key, verify_audit_log_stream,
 };
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
+use secrecy::SecretString;
 use serde_json::json;
 use uuid::Uuid;
 
@@ -42,8 +43,12 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_case_attachments(&db, case_id).await.unwrap();
     verify_refund_transactions(&db, case_id).await.unwrap();
     verify_atomic_partial_settlement(&db).await.unwrap();
+    verify_phase2_settlement_guard(&db).await.unwrap();
+    verify_phase2_atomic_transition(&db).await.unwrap();
+    verify_phase2_batch_queries(&db).await.unwrap();
     verify_immutable_audit_chain(&db, order.id).await.unwrap();
     verify_sharded_audit_chain(&db).await.unwrap();
+    verify_keyed_hmac_audit_chain(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -655,5 +660,215 @@ async fn verify_sharded_audit_chain(db: &DatabaseConnection) -> TestResult {
     assert!(seen_shards.len() >= 2);
     let streamed = verify_audit_log_stream(&sharded_repo, 3).await?;
     assert!(streamed >= 8);
+    Ok(())
+}
+
+async fn verify_phase2_settlement_guard(db: &DatabaseConnection) -> TestResult {
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+
+    let order = order_repo
+        .create(
+            &format!("ORD-IT-P2-{}", Uuid::new_v4()),
+            "U-IT-P2",
+            Money::new(1_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let blocked_case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-IT-P2-{}", Uuid::new_v4()),
+            order_id: Some(order.id),
+            workflow_id: format!("wf-it-p2-{}", Uuid::new_v4()),
+            customer_line_id: "U-IT-P2".to_owned(),
+            requested_amount: Some(Money::new(400, Currency::Twd)?),
+            reason: Some("guard check".to_owned()),
+            status: RefundCaseStatus::FailedManualReview,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await?;
+    let blocked_tx = tx_repo
+        .create_pending(
+            blocked_case.id,
+            &format!("idem-p2-{}", Uuid::new_v4()),
+            Money::new(400, Currency::Twd)?,
+        )
+        .await?;
+
+    let err = settlement_repo
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: blocked_tx.id,
+            case_id: blocked_case.id,
+            provider_tx_id: "pgw-blocked".to_owned(),
+            reconciled_at: None,
+            audit_entry: None,
+        })
+        .await;
+    assert!(matches!(
+        err,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+    let fresh_order = order_repo
+        .find_by_order_no(&order.order_no)
+        .await?
+        .ok_or("missing order")?;
+    assert_eq!(fresh_order.refunded.minor(), 0);
+    assert_eq!(
+        tx_repo
+            .find_by_id(blocked_tx.id)
+            .await?
+            .ok_or("missing tx")?
+            .status,
+        RefundTxStatus::Pending
+    );
+    Ok(())
+}
+
+async fn verify_phase2_atomic_transition(db: &DatabaseConnection) -> TestResult {
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+
+    let exec_case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-IT-TR-{}", Uuid::new_v4()),
+            order_id: None,
+            workflow_id: format!("wf-it-tr-{}", Uuid::new_v4()),
+            customer_line_id: "U-IT-P2".to_owned(),
+            requested_amount: Some(Money::new(400, Currency::Twd)?),
+            reason: Some("atomic transition".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    let exec_tx = tx_repo
+        .create_pending(
+            exec_case.id,
+            &format!("idem-tr-{}", Uuid::new_v4()),
+            Money::new(400, Currency::Twd)?,
+        )
+        .await?;
+
+    let transitioned = settlement_repo
+        .transition_tx_and_case(domain::TransitionRefundTxCommand {
+            tx_id: exec_tx.id,
+            case_id: exec_case.id,
+            next_tx_status: RefundTxStatus::UnknownTimeout,
+            failure_reason: Some("pg timeout".to_owned()),
+            increment_attempt: false,
+            reconciled_at: None,
+            next_case_status: RefundCaseStatus::Reconciling,
+            audit_entry: Some(NewAuditLog {
+                trace_id: "trace-it-tr".to_owned(),
+                workflow_id: Some(exec_case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: exec_case.id.to_string(),
+                actor_type: ActorType::System,
+                actor_id: "integration-test".to_owned(),
+                action: "IT_ATOMIC_TIMEOUT".to_owned(),
+                payload_json: json!({ "tx_id": exec_tx.id }),
+            }),
+        })
+        .await?;
+    assert_eq!(transitioned.tx.status, RefundTxStatus::UnknownTimeout);
+    assert_eq!(transitioned.case.status, RefundCaseStatus::Reconciling);
+    Ok(())
+}
+
+async fn verify_phase2_batch_queries(db: &DatabaseConnection) -> TestResult {
+    use domain::CaseAttachmentRepository;
+
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let att_repo = PgCaseAttachmentRepository::new(db.clone());
+    let wf = format!("wf-it-batch-{}", Uuid::new_v4());
+    let c1 = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-IT-B1-{}", Uuid::new_v4()),
+            order_id: None,
+            workflow_id: wf.clone(),
+            customer_line_id: "U-IT-B".to_owned(),
+            requested_amount: None,
+            reason: None,
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    let c2 = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-IT-B2-{}", Uuid::new_v4()),
+            order_id: None,
+            workflow_id: wf.clone(),
+            customer_line_id: "U-IT-B".to_owned(),
+            requested_amount: None,
+            reason: None,
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+
+    let found = case_repo
+        .find_by_ids(&[c1.id, c2.id, Uuid::new_v4()])
+        .await?;
+    assert_eq!(found.len(), 2);
+
+    let m1 = format!("msg-it-b1-{}", Uuid::new_v4());
+    let m2 = format!("msg-it-b2-{}", Uuid::new_v4());
+    att_repo
+        .create(domain::CreateCaseAttachment {
+            case_id: Some(c1.id),
+            workflow_id: wf.clone(),
+            customer_line_id: "U-IT-B".to_owned(),
+            line_message_id: m1.clone(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 10,
+            sha256: "sha1".to_owned(),
+            storage_key: format!("evidence/U-IT-B/{m1}.png"),
+        })
+        .await?;
+    att_repo
+        .create(domain::CreateCaseAttachment {
+            case_id: None,
+            workflow_id: wf.clone(),
+            customer_line_id: "U-IT-B".to_owned(),
+            line_message_id: m2.clone(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 10,
+            sha256: "sha2".to_owned(),
+            storage_key: format!("evidence/U-IT-B/{m2}.png"),
+        })
+        .await?;
+
+    assert_eq!(att_repo.list_by_case_ids(&[c1.id, c2.id]).await?.len(), 1);
+    assert_eq!(att_repo.list_by_workflow_ids(&[wf]).await?.len(), 2);
+    Ok(())
+}
+
+async fn verify_keyed_hmac_audit_chain(db: &DatabaseConnection) -> TestResult {
+    let key = SecretString::from("pg-it-audit-hmac-key-at-least-32-bytes-long");
+    let repo = PgAuditLogRepository::new(db.clone()).with_hmac_key(Some(key.clone()));
+    let entry = repo
+        .append(NewAuditLog {
+            trace_id: "trace-it-hmac".to_owned(),
+            workflow_id: None,
+            entity_type: "system".to_owned(),
+            entity_id: format!("hmac-{}", Uuid::new_v4()),
+            actor_type: ActorType::System,
+            actor_id: "integration-test".to_owned(),
+            action: "HMAC_AUDIT_TEST".to_owned(),
+            payload_json: json!({"ok": true}),
+        })
+        .await?;
+    verify_audit_chain_from_with_key(std::slice::from_ref(&entry), &entry.prev_hash, Some(&key))?;
+    assert!(matches!(
+        verify_audit_chain_from_with_key(std::slice::from_ref(&entry), &entry.prev_hash, None),
+        Err(DomainError::TamperDetected { .. })
+    ));
     Ok(())
 }

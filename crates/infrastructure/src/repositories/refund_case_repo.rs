@@ -79,6 +79,21 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         row.map(model_to_domain).transpose()
     }
 
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<RefundCase>, DomainError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = refund_cases::Entity::find()
+            .filter(refund_cases::Column::Id.is_in(ids.iter().copied()))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case batch query failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
     async fn find_by_case_no(&self, case_no: &str) -> Result<Option<RefundCase>, DomainError> {
         let row = refund_cases::Entity::find()
             .filter(refund_cases::Column::CaseNo.eq(case_no))

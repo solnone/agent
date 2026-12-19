@@ -23,76 +23,7 @@ async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("failed to load worker configuration")?;
     init_tracing(config.log_format);
 
-    let db = connect_database(&config)
-        .await
-        .context("failed to connect worker to PostgreSQL")?;
-
-    run_locked_migrations(&db)
-        .await
-        .context("failed to run SeaORM database migrations")?;
-
-    let orders = Arc::new(PgOrderRepository::new(db.clone()));
-    if config.app_env == AppEnvironment::Development {
-        let users = PgUserRepository::new(db.clone());
-        seed_demo_data(&users, orders.as_ref())
-            .await
-            .context("failed to seed development demo data")?;
-        info!("development demo users and orders seeded for worker");
-    }
-
-    let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
-    let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
-    let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
-    let settlement = Arc::new(PgRefundSettlementRepository::with_audit_shards(
-        db.clone(),
-        config.audit_chain_shards,
-    ));
-    let attachments = Arc::new(PgCaseAttachmentRepository::new(db.clone()));
-    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
-        &config.attachment_storage_dir,
-    ));
-    let audit_logs = Arc::new(PgAuditLogRepository::with_shards(
-        db,
-        config.audit_chain_shards,
-    ));
-    let policy = config.refund_policy.clone();
-
-    let agent = build_refund_agent(
-        &config,
-        orders.clone(),
-        cases.clone(),
-        audit_logs.clone(),
-        policy.clone(),
-    )
-    .context("failed to initialize LLM RefundAgent")?;
-
-    let line_notifier = build_line_notifier(&config)?;
-    let line_content_fetcher =
-        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
-
-    if config.app_env == AppEnvironment::Production
-        && config.payment_gateway_provider == PaymentGatewayKind::Mock
-    {
-        warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
-    }
-    let payment_gateway =
-        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
-
-    let activities = RefundActivities {
-        agent,
-        orders,
-        cases,
-        approvals,
-        refund_txs,
-        settlement,
-        audit_logs,
-        attachments,
-        attachment_storage,
-        line_content_fetcher,
-        payment_gateway,
-        line_notifier,
-        policy,
-    };
+    let activities = init_activities(&config).await?;
 
     let runtime = Runtime::from_current_tokio(RuntimeOptions::default())
         .context("failed to initialize Temporal worker runtime")?;
@@ -134,6 +65,83 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities> {
+    let db = connect_database(config)
+        .await
+        .context("failed to connect worker to PostgreSQL")?;
+
+    run_locked_migrations(&db)
+        .await
+        .context("failed to run SeaORM database migrations")?;
+
+    let orders = Arc::new(PgOrderRepository::new(db.clone()));
+    if config.app_env == AppEnvironment::Development {
+        let users = PgUserRepository::new(db.clone());
+        seed_demo_data(&users, orders.as_ref())
+            .await
+            .context("failed to seed development demo data")?;
+        info!("development demo users and orders seeded for worker");
+    }
+
+    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
+        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
+    }
+
+    let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
+    let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
+    let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
+    let settlement = Arc::new(
+        PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
+            .with_audit_hmac_key(config.audit_hmac_key.clone()),
+    );
+    let attachments = Arc::new(PgCaseAttachmentRepository::new(db.clone()));
+    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
+        &config.attachment_storage_dir,
+    ));
+    let audit_logs = Arc::new(
+        PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
+            .with_hmac_key(config.audit_hmac_key.clone()),
+    );
+    let policy = config.refund_policy.clone();
+
+    let agent = build_refund_agent(
+        config,
+        orders.clone(),
+        cases.clone(),
+        audit_logs.clone(),
+        policy.clone(),
+    )
+    .context("failed to initialize LLM RefundAgent")?;
+
+    let line_notifier = build_line_notifier(config)?;
+    let line_content_fetcher =
+        build_line_content_fetcher(config).context("failed to initialize LINE content fetcher")?;
+
+    if config.app_env == AppEnvironment::Production
+        && config.payment_gateway_provider == PaymentGatewayKind::Mock
+    {
+        warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
+    }
+    let payment_gateway =
+        build_payment_gateway(config).context("failed to initialize payment gateway")?;
+
+    Ok(RefundActivities {
+        agent,
+        orders,
+        cases,
+        approvals,
+        refund_txs,
+        settlement,
+        audit_logs,
+        attachments,
+        attachment_storage,
+        line_content_fetcher,
+        payment_gateway,
+        line_notifier,
+        policy,
+    })
 }
 
 fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifier>> {

@@ -11,7 +11,7 @@ use domain::{
     GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog, Order, OrderRepository,
     PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, SettleRefundCommand,
-    canonical_provider_idempotency_key,
+    TransitionRefundTxCommand, canonical_provider_idempotency_key,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -104,6 +104,7 @@ enum TxSlot {
 
 struct TxCaseTransition<'a> {
     trace_id: &'a str,
+    workflow_id: &'a str,
     actor_type: ActorType,
     actor_id: &'a str,
     case_id: Uuid,
@@ -353,7 +354,7 @@ impl RefundExecutionService {
                         .into());
                     }
                     order.apply_refund(existing.amount)?;
-                    transition_case_if_allowed(&self.cases, case, RefundCaseStatus::RefundExecuting)
+                    ensure_case_transition(&self.cases, case, RefundCaseStatus::RefundExecuting)
                         .await?;
                     Ok(TxSlot::Ready(existing))
                 }
@@ -361,7 +362,7 @@ impl RefundExecutionService {
         }
 
         order.apply_refund(cmd.amount)?;
-        transition_case_if_allowed(&self.cases, case, RefundCaseStatus::RefundExecuting).await?;
+        ensure_case_transition(&self.cases, case, RefundCaseStatus::RefundExecuting).await?;
         let tx = self
             .refund_txs
             .create_pending(case.id, provider_key, cmd.amount)
@@ -414,31 +415,30 @@ impl RefundExecutionService {
         &self,
         transition: TxCaseTransition<'_>,
     ) -> Result<RefundTransaction, DomainError> {
-        let updated_tx = self
-            .refund_txs
-            .update_status(
-                transition.tx_id,
-                transition.next_tx_status,
-                None,
-                transition.failure_reason,
-                transition.increment_attempt,
-                transition.reconciled_at,
-            )
+        let outcome = self
+            .settlement
+            .transition_tx_and_case(TransitionRefundTxCommand {
+                tx_id: transition.tx_id,
+                case_id: transition.case_id,
+                next_tx_status: transition.next_tx_status,
+                failure_reason: transition.failure_reason,
+                increment_attempt: transition.increment_attempt,
+                reconciled_at: transition.reconciled_at,
+                next_case_status: transition.next_case_status,
+                audit_entry: Some(NewAuditLog {
+                    trace_id: transition.trace_id.to_owned(),
+                    workflow_id: Some(transition.workflow_id.to_owned()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: transition.case_id.to_string(),
+                    actor_type: transition.actor_type,
+                    actor_id: transition.actor_id.to_owned(),
+                    action: transition.audit_action.to_owned(),
+                    payload_json: transition.audit_payload,
+                }),
+            })
             .await?;
-        let fresh_case = load_case(&self.cases, transition.case_id).await?;
-        transition_case_if_allowed(&self.cases, &fresh_case, transition.next_case_status).await?;
 
-        self.append_audit(
-            transition.trace_id,
-            &fresh_case,
-            transition.actor_type,
-            transition.actor_id,
-            transition.audit_action,
-            transition.audit_payload,
-        )
-        .await;
-
-        Ok(updated_tx)
+        Ok(outcome.tx)
     }
 
     async fn on_gateway_timeout(
@@ -451,6 +451,7 @@ impl RefundExecutionService {
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
+                workflow_id: &case.workflow_id,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
                 case_id: case.id,
@@ -485,6 +486,7 @@ impl RefundExecutionService {
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
+                workflow_id: &case.workflow_id,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
                 case_id: case.id,
@@ -556,6 +558,7 @@ impl RefundExecutionService {
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
+                workflow_id: &case.workflow_id,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
                 case_id: case.id,
@@ -589,6 +592,7 @@ impl RefundExecutionService {
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
+                workflow_id: &case.workflow_id,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
                 case_id: case.id,
@@ -665,7 +669,7 @@ async fn load_order_by_no(
         .ok_or_else(|| DomainError::NotFound(format!("order '{order_no}' not found")))
 }
 
-async fn transition_case_if_allowed(
+async fn ensure_case_transition(
     cases: &Arc<dyn RefundCaseRepository>,
     case: &RefundCase,
     next: RefundCaseStatus,
@@ -673,17 +677,9 @@ async fn transition_case_if_allowed(
     if case.status == next {
         return Ok(());
     }
-    if case.status.can_transition_to(next) {
-        cases
-            .update_status_optimistic(case.id, case.version, next, None)
-            .await?;
-    } else {
-        warn!(
-            case_id = %case.id,
-            from = %case.status,
-            to = %next,
-            "skipping disallowed refund case state transition"
-        );
-    }
+    case.status.transition_to(next)?;
+    cases
+        .update_status_optimistic(case.id, case.version, next, None)
+        .await?;
     Ok(())
 }

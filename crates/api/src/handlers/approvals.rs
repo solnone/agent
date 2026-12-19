@@ -1,5 +1,7 @@
 //! Role 4 endpoints: Human-in-the-Loop approval queue and decision submission.
 
+use std::collections::{HashMap, HashSet};
+
 use axum::{
     Json,
     extract::{Path, State},
@@ -7,7 +9,10 @@ use axum::{
     response::Response,
 };
 use chrono::{DateTime, Utc};
-use domain::{ActorType, ApprovalDecisionKind, ApprovalTask, NewAuditLog, validate_human_decision};
+use domain::{
+    ActorType, ApprovalDecisionKind, ApprovalTask, CaseAttachment, NewAuditLog, RefundCase,
+    validate_human_decision,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -15,9 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    handlers::{
-        cases_audit::collect_case_attachments,
-        common::{APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case},
+    handlers::common::{
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case,
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -110,30 +114,104 @@ pub async fn list_pending_approvals(
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    let mut dtos = Vec::with_capacity(tasks.len());
-    for task in tasks {
-        let mut dto = ApprovalTaskDto::from(task);
-        if let Some(case) = state
-            .cases
-            .find_by_id(dto.case_id)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
-        {
-            let attachments = collect_case_attachments(&state, &case, &trace_id).await?;
-            dto.case_no = Some(case.case_no);
-            dto.customer_line_id = Some(case.customer_line_id);
-            dto.requested_minor = case.requested_amount.map(domain::Money::minor);
-            dto.currency = case
-                .requested_amount
-                .map(|m| m.currency().as_str().to_owned());
-            dto.reason = case.reason;
-            dto.risk_level = Some(case.risk_level.as_str().to_owned());
-            dto.attachment_count = attachments.len();
-        }
-        dtos.push(dto);
+    if tasks.is_empty() {
+        return Ok(Json(Vec::new()));
     }
 
+    let mut seen_case_ids = HashSet::with_capacity(tasks.len());
+    let case_ids: Vec<Uuid> = tasks
+        .iter()
+        .filter_map(|t| seen_case_ids.insert(t.case_id).then_some(t.case_id))
+        .collect();
+
+    let loaded_cases = state
+        .cases
+        .find_by_ids(&case_ids)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let cases_by_id: HashMap<Uuid, RefundCase> =
+        loaded_cases.into_iter().map(|c| (c.id, c)).collect();
+
+    let loaded_case_ids: Vec<Uuid> = cases_by_id.keys().copied().collect();
+    let mut seen_wf_ids = HashSet::with_capacity(cases_by_id.len());
+    let workflow_ids: Vec<String> = cases_by_id
+        .values()
+        .filter(|c| seen_wf_ids.insert(c.workflow_id.as_str()))
+        .map(|c| c.workflow_id.clone())
+        .collect();
+
+    let (case_attachments, workflow_attachments) = tokio::try_join!(
+        state.attachments.list_by_case_ids(&loaded_case_ids),
+        state.attachments.list_by_workflow_ids(&workflow_ids),
+    )
+    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    let attachment_counts =
+        count_attachments_by_case(&cases_by_id, &case_attachments, &workflow_attachments);
+
+    let dtos = tasks
+        .into_iter()
+        .map(|task| {
+            let case = cases_by_id.get(&task.case_id);
+            let count = attachment_counts.get(&task.case_id).copied().unwrap_or(0);
+            enrich_approval_dto(task, case, count)
+        })
+        .collect();
+
     Ok(Json(dtos))
+}
+
+fn count_attachments_by_case(
+    cases_by_id: &HashMap<Uuid, RefundCase>,
+    case_attachments: &[CaseAttachment],
+    workflow_attachments: &[CaseAttachment],
+) -> HashMap<Uuid, usize> {
+    let mut unlinked_by_workflow: HashMap<&str, Vec<Uuid>> = HashMap::new();
+    for att in workflow_attachments {
+        if att.case_id.is_none() {
+            unlinked_by_workflow
+                .entry(att.workflow_id.as_str())
+                .or_default()
+                .push(att.id);
+        }
+    }
+
+    let mut bound_by_case: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
+    for att in case_attachments {
+        if let Some(cid) = att.case_id {
+            bound_by_case.entry(cid).or_default().insert(att.id);
+        }
+    }
+
+    let mut counts = HashMap::with_capacity(cases_by_id.len());
+    for (case_id, case) in cases_by_id {
+        let mut seen: HashSet<Uuid> = bound_by_case.remove(case_id).unwrap_or_default();
+        if let Some(unlinked_ids) = unlinked_by_workflow.get(case.workflow_id.as_str()) {
+            seen.extend(unlinked_ids.iter().copied());
+        }
+        counts.insert(*case_id, seen.len());
+    }
+    counts
+}
+
+fn enrich_approval_dto(
+    task: ApprovalTask,
+    case: Option<&RefundCase>,
+    attachment_count: usize,
+) -> ApprovalTaskDto {
+    let mut dto = ApprovalTaskDto::from(task);
+    if let Some(case) = case {
+        dto.case_no = Some(case.case_no.clone());
+        dto.customer_line_id = Some(case.customer_line_id.clone());
+        dto.requested_minor = case.requested_amount.map(domain::Money::minor);
+        dto.currency = case
+            .requested_amount
+            .map(|m| m.currency().as_str().to_owned());
+        dto.reason.clone_from(&case.reason);
+        dto.risk_level = Some(case.risk_level.as_str().to_owned());
+        dto.attachment_count = attachment_count;
+    }
+    dto
 }
 
 /// Submits a human approval decision (`APPROVE`, `REJECT`, `REQUEST_INFO`) with RBAC, Maker-Checker, and idempotency.
