@@ -479,3 +479,50 @@ async fn read_only_tools_enforce_truncation_idor_and_policy_previews() {
             .is_err()
     );
 }
+
+#[tokio::test]
+#[ignore = "live LLM provider connectivity check; run with --ignored --nocapture"]
+async fn live_llm_provider_connectivity_smoke_test() {
+    let h = setup_harness().await.unwrap();
+    let config = AppConfig::from_env().expect("failed to load AppConfig from environment/.env");
+
+    println!("Testing LLM_PROVIDER = {:?}", config.llm_provider);
+    if config.llm_provider == LlmProviderKind::Mock {
+        println!(
+            "Note: LLM_PROVIDER is currently 'mock'. Set LLM_PROVIDER=openai|gemini|sidrune and the corresponding API key in .env to test a live provider."
+        );
+    }
+
+    let agent = build_refund_agent(
+        &config,
+        h.orders,
+        h.cases,
+        h.audit_logs,
+        RefundPolicyConfig::default(),
+    )
+    .expect("failed to build refund agent from current LLM configuration");
+
+    let out = agent
+        .analyze(AgentAnalysisInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-live-llm-smoke".to_owned(),
+            workflow_id: None,
+            history: Vec::new(),
+            latest_message: "訂單 ORD-2026-002 買錯尺寸想要申請全額退款".to_owned(),
+        })
+        .await
+        .expect("live LLM provider request failed");
+
+    println!("Decision: {:?}", out.decision);
+    println!("Tool calls: {:?}", out.tool_calls);
+    assert!(!out.injection_flagged);
+    assert!(
+        out.tool_calls
+            .iter()
+            .any(|t| t.tool_name == "lookup_order" && t.succeeded)
+    );
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::ReadyForEvaluation { ref order_no, .. } if order_no == "ORD-2026-002"
+    ));
+}
