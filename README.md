@@ -5,6 +5,7 @@
 - 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
 - LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
 - 端對端演示腳本（跨平台 Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)
+- LLM Provider 模型列表查詢腳本（跨平台 Windows / macOS / Linux）：[scripts/list_llm_models.py](scripts/list_llm_models.py)
 
 ## 四大角色與 Workspace 結構
 
@@ -40,6 +41,24 @@ cargo bench -p infrastructure --bench critical_paths -- --quick
 docker build -t refund-agent:latest .
 # 啟動 API: docker run --rm -p 3000:3000 --env-file .env refund-agent:latest
 # 啟動 Worker: docker run --rm --env-file .env refund-agent:latest /usr/local/bin/refund-worker
+```
+
+### 查詢 LLM Provider 設定與可用模型
+
+使用 [scripts/list_llm_models.py](scripts/list_llm_models.py)（僅需 Python 3 標準函式庫）檢查 `.env` / 環境變數設定並向對應 provider 查詢可用模型列表：
+
+```bash
+# 顯示目前設定並查詢啟用中的 LLM_PROVIDER 可用模型
+python scripts/list_llm_models.py
+
+# 僅顯示本地設定（不發出 API 請求，API key 會自動遮罩）
+python scripts/list_llm_models.py --config-only
+
+# 查詢所有已設定 API key 的 provider，並依關鍵字過濾模型
+python scripts/list_llm_models.py --all --filter flash
+
+# 指定單一 provider 並以 JSON 格式輸出
+python scripts/list_llm_models.py --provider openai --json
 ```
 
 ## 生產環境設定與硬化設計重點
