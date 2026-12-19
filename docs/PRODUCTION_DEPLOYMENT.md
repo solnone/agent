@@ -40,7 +40,11 @@ flowchart LR
 使用 [init_prod_env.py](file:///d:/sol/zeamtechz/agent/scripts/init_prod_env.py)（僅需 Python 3 標準函式庫）從 [.env.prod.example](file:///d:/sol/zeamtechz/agent/.env.prod.example) 自動生成高強度 URL-safe Hex 金鑰：
 
 ```bash
+# 預設使用 S3 相容物件儲存（多主機 HA 推薦）
 python3 scripts/init_prod_env.py
+
+# 單機部署或已掛載共享 HA NAS/NFS 時，可一鍵切為 local volume 模式
+python3 scripts/init_prod_env.py --storage local
 ```
 
 腳本會自動填入 `POSTGRES_PASSWORD`、`TEMPORAL_POSTGRES_PASSWORD`、`JWT_SECRET`、`AUDIT_HMAC_KEY`、`METRICS_BEARER_TOKEN`，並在 POSIX 系統自動將檔案權限設為 `0600`。
@@ -53,8 +57,8 @@ python3 scripts/init_prod_env.py
 - **LLM Provider**：設定 `LLM_PROVIDER`（`openai` / `gemini` / `sidrune`）與對應 `*_API_KEY`
 - **Payment Gateway**：`PAYMENT_GATEWAY_BASE_URL`（須為 `https://`）、`PAYMENT_GATEWAY_API_KEY`
 - **附件儲存**：
-  - 多主機高可用推薦 `ATTACHMENT_STORAGE_PROVIDER=s3`，並填入 `ATTACHMENT_S3_ENDPOINT`、`ATTACHMENT_S3_BUCKET`、`ATTACHMENT_S3_ACCESS_KEY_ID`、`ATTACHMENT_S3_SECRET_ACCESS_KEY`
-  - 單機部署可改為 `ATTACHMENT_STORAGE_PROVIDER=local`（沿用共享 `attachments_data` volume）
+  - 多主機高可用推薦預設的 `ATTACHMENT_STORAGE_PROVIDER=s3`，並填入 `ATTACHMENT_S3_ENDPOINT`、`ATTACHMENT_S3_BUCKET`、`ATTACHMENT_S3_ACCESS_KEY_ID`、`ATTACHMENT_S3_SECRET_ACCESS_KEY`
+  - 單機部署或共享 HA NAS/NFS 可使用 `python3 scripts/init_prod_env.py --storage local`（或手動改為 `ATTACHMENT_STORAGE_PROVIDER=local`，沿用共享 `attachments_data` volume 並做好定期備份）
 - **反向代理與跨域**：若部署於非本機 Nginx / LB 後方，調整 `TRUSTED_PROXY_CIDRS` 與 `CORS_ALLOWED_ORIGINS`
 
 > [!TIP]

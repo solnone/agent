@@ -87,6 +87,7 @@ python3 scripts/list_llm_models.py --provider openai --json
 
 ```bash
 # 使用獨立的生產環境 Docker Compose 堆疊（詳細說明見 docs/PRODUCTION_DEPLOYMENT.md）
+# 預設為 S3 附件儲存；單機或共享 NAS 部署可加 --storage local
 python3 scripts/init_prod_env.py
 # 編輯 .env.prod 填入 LINE / LLM / 金流 / S3 憑證後驗證與啟動
 docker compose -f docker-compose.prod.yml --env-file .env.prod config
