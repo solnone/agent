@@ -88,7 +88,7 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
         Err(DomainError::IdempotencyPayloadMismatch { .. })
     ));
     idem_store
-        .complete(scope, &key, 200, json!({"ok": true}))
+        .complete(scope, &key, 200, json!({"ok": true}), 300)
         .await?;
     assert_eq!(
         idem_store.begin(scope, &key, &h1, 300).await?,
@@ -143,6 +143,72 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
         idem_store.begin("it-gc", &live_key, &h1, 600).await,
         Err(DomainError::IdempotencyInProgress { .. })
     ));
+
+    verify_idempotency_lease_recovery(&idem_store, &h1).await
+}
+
+async fn verify_idempotency_lease_recovery(
+    idem_store: &PgIdempotencyStore,
+    request_hash: &str,
+) -> TestResult {
+    // Expired InProgress lease allows retry recovery, and complete promotes expires_at to full TTL.
+    let crash_key = format!("crash-{}", Uuid::new_v4());
+    assert_eq!(
+        idem_store
+            .begin("it-lease", &crash_key, request_hash, 0)
+            .await?,
+        IdempotencyBeginResult::Acquired
+    );
+    assert_eq!(
+        idem_store
+            .begin("it-lease", &crash_key, request_hash, 60)
+            .await?,
+        IdempotencyBeginResult::Acquired
+    );
+    idem_store
+        .complete(
+            "it-lease",
+            &crash_key,
+            200,
+            json!({"recovered": true}),
+            86_400,
+        )
+        .await?;
+    assert_eq!(
+        idem_store
+            .begin("it-lease", &crash_key, request_hash, 60)
+            .await?,
+        IdempotencyBeginResult::Replay {
+            response_status: 200,
+            response_body: json!({"recovered": true}),
+        }
+    );
+
+    let promote_key = format!("promote-{}", Uuid::new_v4());
+    assert_eq!(
+        idem_store
+            .begin("it-lease", &promote_key, request_hash, 0)
+            .await?,
+        IdempotencyBeginResult::Acquired
+    );
+    idem_store
+        .complete(
+            "it-lease",
+            &promote_key,
+            200,
+            json!({"promoted": true}),
+            86_400,
+        )
+        .await?;
+    assert_eq!(
+        idem_store
+            .begin("it-lease", &promote_key, request_hash, 60)
+            .await?,
+        IdempotencyBeginResult::Replay {
+            response_status: 200,
+            response_body: json!({"promoted": true}),
+        }
+    );
     Ok(())
 }
 

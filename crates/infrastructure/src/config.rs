@@ -356,79 +356,99 @@ impl AppConfig {
             });
         }
 
-        if self.payment_gateway_provider == PaymentGatewayKind::Http {
-            match self.payment_gateway_base_url.as_deref() {
-                Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
-                Some(_) => {
-                    return Err(ConfigError::InvalidValue {
-                        key: "PAYMENT_GATEWAY_BASE_URL",
-                        reason: "must start with http:// or https://".to_owned(),
-                    });
-                }
-                None => return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL")),
-            }
-            if self.payment_gateway_api_key.is_none() {
-                return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
-            }
-        }
+        self.validate_payment_gateway()?;
 
         if self.app_env == AppEnvironment::Production {
-            if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
-                return Err(ConfigError::InsecureConfig {
-                    key: "JWT_SECRET",
-                    reason: "default development JWT secret is forbidden in production".to_owned(),
-                });
-            }
-            let line_secret = self.line_channel_secret.expose_secret();
-            if line_secret.trim().is_empty() || line_secret == DEV_LINE_SECRET_DEFAULT {
-                return Err(ConfigError::InsecureConfig {
-                    key: "LINE_CHANNEL_SECRET",
-                    reason: "non-default LINE_CHANNEL_SECRET is required in production".to_owned(),
-                });
-            }
-            if self.enable_line_simulator {
-                return Err(ConfigError::InsecureConfig {
-                    key: "ENABLE_LINE_SIMULATOR",
-                    reason: "LINE simulator endpoint must be disabled in production".to_owned(),
-                });
-            }
-            if !self.allow_prod_mocks {
-                if self.llm_provider == LlmProviderKind::Mock {
-                    return Err(ConfigError::InsecureConfig {
-                        key: "LLM_PROVIDER",
-                        reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                    });
-                }
-                if self.payment_gateway_provider == PaymentGatewayKind::Mock {
-                    return Err(ConfigError::InsecureConfig {
-                        key: "PAYMENT_GATEWAY_PROVIDER",
-                        reason: "mock payment gateway is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                    });
-                }
-                if self
-                    .line_channel_access_token
-                    .expose_secret()
-                    .trim()
-                    .is_empty()
-                {
-                    return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
-                }
-            }
-            match self.llm_provider {
-                LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
-                    return Err(ConfigError::MissingEnv("OPENAI_API_KEY"));
-                }
-                LlmProviderKind::Gemini if self.gemini_api_key.is_none() => {
-                    return Err(ConfigError::MissingEnv("GEMINI_API_KEY"));
-                }
-                LlmProviderKind::Sidrune if self.sidrune_api_key.is_none() => {
-                    return Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"));
-                }
-                _ => {}
-            }
+            self.validate_production()?;
         }
 
         Ok(())
+    }
+
+    fn validate_payment_gateway(&self) -> Result<(), ConfigError> {
+        if self.payment_gateway_provider != PaymentGatewayKind::Http {
+            return Ok(());
+        }
+        match self.payment_gateway_base_url.as_deref() {
+            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
+            Some(_) => {
+                return Err(ConfigError::InvalidValue {
+                    key: "PAYMENT_GATEWAY_BASE_URL",
+                    reason: "must start with http:// or https://".to_owned(),
+                });
+            }
+            None => return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL")),
+        }
+        if self.payment_gateway_api_key.is_none() {
+            return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
+        }
+        Ok(())
+    }
+
+    fn validate_production(&self) -> Result<(), ConfigError> {
+        if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
+            return Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                reason: "default development JWT secret is forbidden in production".to_owned(),
+            });
+        }
+        let line_secret = self.line_channel_secret.expose_secret();
+        if line_secret.trim().is_empty() || line_secret == DEV_LINE_SECRET_DEFAULT {
+            return Err(ConfigError::InsecureConfig {
+                key: "LINE_CHANNEL_SECRET",
+                reason: "non-default LINE_CHANNEL_SECRET is required in production".to_owned(),
+            });
+        }
+        if self.enable_line_simulator {
+            return Err(ConfigError::InsecureConfig {
+                key: "ENABLE_LINE_SIMULATOR",
+                reason: "LINE simulator endpoint must be disabled in production".to_owned(),
+            });
+        }
+        if !self.allow_prod_mocks {
+            if !self.temporal_enabled {
+                return Err(ConfigError::InsecureConfig {
+                    key: "TEMPORAL_ENABLED",
+                    reason: "TEMPORAL_ENABLED must be true in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self.llm_provider == LlmProviderKind::Mock {
+                return Err(ConfigError::InsecureConfig {
+                    key: "LLM_PROVIDER",
+                    reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self.payment_gateway_provider == PaymentGatewayKind::Mock {
+                return Err(ConfigError::InsecureConfig {
+                    key: "PAYMENT_GATEWAY_PROVIDER",
+                    reason: "mock payment gateway is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self
+                .line_channel_access_token
+                .expose_secret()
+                .trim()
+                .is_empty()
+            {
+                return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
+            }
+        }
+        self.validate_production_llm_credentials()
+    }
+
+    fn validate_production_llm_credentials(&self) -> Result<(), ConfigError> {
+        match self.llm_provider {
+            LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("OPENAI_API_KEY"))
+            }
+            LlmProviderKind::Gemini if self.gemini_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("GEMINI_API_KEY"))
+            }
+            LlmProviderKind::Sidrune if self.sidrune_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"))
+            }
+            _ => Ok(()),
+        }
     }
 }
 
@@ -752,8 +772,17 @@ mod tests {
         cfg.enable_line_simulator = false;
         assert!(cfg.validate().is_ok());
 
-        // Without ALLOW_PROD_MOCKS, production rejects mock LLM, mock payment gateway, and empty LINE token
+        // Without ALLOW_PROD_MOCKS, production rejects disabled Temporal, mock LLM, mock payment gateway, and empty LINE token
         cfg.allow_prod_mocks = false;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "TEMPORAL_ENABLED",
+                ..
+            })
+        ));
+
+        cfg.temporal_enabled = true;
         assert!(matches!(
             cfg.validate(),
             Err(ConfigError::InsecureConfig {
@@ -782,6 +811,40 @@ mod tests {
 
         cfg.line_channel_access_token = SecretString::from("real-line-access-token");
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn production_config_rejects_temporal_disabled_unless_prod_mocks_allowed() {
+        let base_lookup = |allow_prod_mocks: Option<&str>| {
+            let allow = allow_prod_mocks.map(str::to_owned);
+            AppConfig::from_lookup(move |key| match key {
+                "APP_ENV" => Some("production".to_owned()),
+                "JWT_SECRET" => {
+                    Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned())
+                }
+                "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+                "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+                "LLM_PROVIDER" => Some("openai".to_owned()),
+                "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+                "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+                "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+                "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+                "TEMPORAL_ENABLED" => Some("false".to_owned()),
+                "ALLOW_PROD_MOCKS" => allow.clone(),
+                _ => None,
+            })
+        };
+
+        assert!(matches!(
+            base_lookup(None),
+            Err(ConfigError::InsecureConfig {
+                key: "TEMPORAL_ENABLED",
+                ..
+            })
+        ));
+        let overridden = base_lookup(Some("true")).unwrap();
+        assert!(!overridden.temporal_enabled);
+        assert!(overridden.allow_prod_mocks);
     }
 
     #[test]

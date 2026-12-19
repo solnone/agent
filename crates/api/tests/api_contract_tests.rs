@@ -2149,3 +2149,130 @@ async fn approvals_list_includes_case_context_and_attachment_count() {
     assert_eq!(item["risk_level"], "HIGH");
     assert_eq!(item["attachment_count"], 1);
 }
+
+#[tokio::test]
+async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
+    use domain::IdempotencyStore;
+    use infrastructure::sha256_hex;
+
+    let (ctx, router) = setup_app(false).unwrap();
+    let event_id = "evt-crash-lease-001";
+    let customer = "U-DEMO-CUSTOMER";
+    let text = "我要退款 ORD-2026-001";
+    let fingerprint = sha256_hex(format!("{event_id}:{customer}:{text}").as_bytes());
+
+    // Simulate a crashed process that left an InProgress row whose lease has expired.
+    ctx.idempotency
+        .begin("line:webhook", event_id, &fingerprint, 0)
+        .await
+        .unwrap();
+
+    let payload = serde_json::to_vec(&json!({
+        "events": [{
+            "type": "message",
+            "webhookEventId": event_id,
+            "replyToken": "reply-crash-recovery",
+            "source": { "userId": customer },
+            "message": { "type": "text", "text": text }
+        }]
+    }))
+    .unwrap();
+    let sig =
+        compute_line_signature(&SecretString::from(TEST_LINE_SECRET.to_owned()), &payload).unwrap();
+
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/line")
+                .header("content-type", "application/json")
+                .header("x-line-signature", &sig)
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(body["processed"], 1);
+    assert_eq!(body["deduplicated"], 0);
+    assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 1);
+
+    // Subsequent retry hits the promoted full-TTL Completed replay record.
+    let replay_resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/webhooks/line")
+                .header("content-type", "application/json")
+                .header("x-line-signature", sig)
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_resp.status(), StatusCode::OK);
+    let replay_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(replay_resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay_body["processed"], 0);
+    assert_eq!(replay_body["deduplicated"], 1);
+    assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 1);
+}
+
+#[tokio::test]
+async fn login_returns_503_fail_closed_when_rate_limit_store_fails() {
+    use api::middleware::LoginRateLimiter;
+    use domain::{RateLimitDecision, RateLimitStore};
+
+    struct FailingRateLimitStore;
+
+    #[async_trait]
+    impl RateLimitStore for FailingRateLimitStore {
+        async fn check_and_record_many(
+            &self,
+            _buckets: &[(&str, u32)],
+            _window_secs: u64,
+        ) -> Result<RateLimitDecision, DomainError> {
+            Err(DomainError::Infrastructure("db down".to_owned()))
+        }
+
+        async fn purge_expired(
+            &self,
+            _now: chrono::DateTime<Utc>,
+            _batch_limit: u64,
+        ) -> Result<u64, DomainError> {
+            Ok(0)
+        }
+    }
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    let mut state = ctx.state.clone();
+    state.login_rate_limiter =
+        LoginRateLimiter::with_default_limits(Arc::new(FailingRateLimitStore));
+    let router = build_router(state);
+
+    let (status, body, headers) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": "admin@example.com", "password": "any" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "RATE_LIMIT_UNAVAILABLE");
+    assert!(headers.get("retry-after").is_some());
+    assert!(!body.to_string().contains("db down"));
+}

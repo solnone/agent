@@ -2,7 +2,13 @@
 
 mod common;
 
-use domain::{AuditLogRepository, OrderRepository, OrderStatus, RefundCaseStatus};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use domain::{
+    AuditLogRepository, DomainError, LineNotifier, OrderRepository, OrderStatus,
+    RefundCaseRepository, RefundCaseStatus,
+};
 use infrastructure::{FaultMode, verify_audit_chain};
 use temporalio_client::WorkflowGetResultOptions;
 use temporalio_sdk::testing::ActivityEnvironment;
@@ -178,6 +184,116 @@ async fn live_temporal_cascading_faults_503_before_commit_and_after_commit() {
 
         let logs = ctx.harness.audit_logs.list_all_ordered(1_000).await?;
         verify_audit_chain(&logs)?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running Temporal server (docker compose up -d temporal)"]
+async fn live_temporal_payment_activity_exhausted_escalates_case_to_failed_manual_review() {
+    common::run_with_live_worker("refund-pay-exhaust", |ctx| async move {
+        // Exhaust all 3 retry attempts of execute_refund_payment with Transient503.
+        for _ in 0..3 {
+            ctx.harness.gateway.enqueue_fault(FaultMode::Transient503);
+        }
+
+        let workflow_id = format!("refund-pay-exhaust-wf-{}", Uuid::new_v4());
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-pay-exhaust".to_owned(),
+            timings: RefundWorkflowTimings::fast_for_test(),
+        };
+
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-pay-exhaust-1",
+            "我要退款訂單 ORD-2026-002，買錯規格了",
+            None,
+        )
+        .await?;
+
+        let handle = ctx
+            .client
+            .get_workflow_handle::<RefundWorkflow>(&workflow_id);
+        let output = handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+
+        assert_eq!(output.final_status, RefundCaseStatus::FailedManualReview);
+        let case_id = output.case_id.ok_or("missing case_id")?;
+        let case = ctx
+            .harness
+            .cases
+            .find_by_id(case_id)
+            .await?
+            .ok_or("missing persisted case")?;
+        assert_eq!(case.status, RefundCaseStatus::FailedManualReview);
+        assert_eq!(ctx.harness.gateway.committed_refund_count(), 0);
+        Ok(())
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires running Temporal server (docker compose up -d temporal)"]
+async fn live_temporal_notification_failure_does_not_fail_completed_refund_workflow() {
+    struct AlwaysFailingLineNotifier;
+
+    #[async_trait]
+    impl LineNotifier for AlwaysFailingLineNotifier {
+        async fn reply_text(&self, _reply_token: &str, _text: &str) -> Result<(), DomainError> {
+            Err(DomainError::Infrastructure("LINE reply outage".to_owned()))
+        }
+
+        async fn push_text(&self, _customer_line_id: &str, _text: &str) -> Result<(), DomainError> {
+            Err(DomainError::Infrastructure("LINE push outage".to_owned()))
+        }
+    }
+
+    let mut harness = common::setup_harness().await.unwrap();
+    harness.activities.line_notifier = Arc::new(AlwaysFailingLineNotifier);
+
+    common::run_with_live_worker_harness("refund-notify-fail", harness, |ctx| async move {
+        let workflow_id = format!("refund-notify-fail-wf-{}", Uuid::new_v4());
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-notify-fail".to_owned(),
+            timings: RefundWorkflowTimings::fast_for_test(),
+        };
+
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-notify-fail-1",
+            "我要退款訂單 ORD-2026-002，買錯規格了",
+            Some("reply-notify-fail"),
+        )
+        .await?;
+
+        let handle = ctx
+            .client
+            .get_workflow_handle::<RefundWorkflow>(&workflow_id);
+        let output = handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+
+        assert_eq!(output.final_status, RefundCaseStatus::Refunded);
+        assert!(output.provider_tx_id.is_some());
+        let order = ctx
+            .harness
+            .orders
+            .find_by_order_no("ORD-2026-002")
+            .await?
+            .ok_or("ORD-2026-002 missing")?;
+        assert_eq!(order.status, OrderStatus::Refunded);
         Ok(())
     })
     .await

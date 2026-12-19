@@ -13,7 +13,8 @@ use serde::Serialize;
 
 use crate::error::ApiError;
 
-const DEFAULT_IDEMPOTENCY_TTL_SECS: i64 = 86_400;
+const DEFAULT_IN_PROGRESS_LEASE_SECS: i64 = 60;
+const DEFAULT_COMPLETED_TTL_SECS: i64 = 86_400;
 
 /// Extracts an optional non-empty `Idempotency-Key` header.
 pub fn extract_optional_idempotency_key(headers: &HeaderMap) -> Option<String> {
@@ -77,7 +78,7 @@ where
         response_status,
         response_body,
     } = store
-        .begin(scope, key, &req_hash, DEFAULT_IDEMPOTENCY_TTL_SECS)
+        .begin(scope, key, &req_hash, DEFAULT_IN_PROGRESS_LEASE_SECS)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
     {
@@ -88,7 +89,10 @@ where
         Ok(payload) => {
             match serde_json::to_value(&payload) {
                 Ok(json_val) => {
-                    if let Err(err) = store.complete(scope, key, 200, json_val).await {
+                    if let Err(err) = store
+                        .complete(scope, key, 200, json_val, DEFAULT_COMPLETED_TTL_SECS)
+                        .await
+                    {
                         tracing::warn!(
                             scope,
                             key,

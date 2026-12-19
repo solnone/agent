@@ -112,12 +112,24 @@ where
     F: FnOnce(LiveTemporalContext) -> Fut,
     Fut: Future<Output = TestResult>,
 {
+    let harness = setup_harness().await?;
+    run_with_live_worker_harness(queue_prefix, harness, test_fn).await
+}
+
+pub async fn run_with_live_worker_harness<F, Fut>(
+    queue_prefix: &str,
+    harness: WorkflowTestHarness,
+    test_fn: F,
+) -> TestResult
+where
+    F: FnOnce(LiveTemporalContext) -> Fut,
+    Fut: Future<Output = TestResult>,
+{
     let target_url =
         std::env::var("TEMPORAL_TARGET_URL").unwrap_or_else(|_| "http://localhost:7233".to_owned());
     let namespace = std::env::var("TEMPORAL_NAMESPACE").unwrap_or_else(|_| "default".to_owned());
     let task_queue = format!("{queue_prefix}-{}", Uuid::new_v4());
 
-    let harness = setup_harness().await?;
     let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
     let client = connect_temporal_client(&target_url, &namespace).await?;
 

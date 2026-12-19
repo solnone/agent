@@ -5,7 +5,7 @@ use std::{fmt, net::SocketAddr, sync::OnceLock};
 use axum::{
     Extension, Json,
     extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
 };
 use domain::NewAuditLog;
 use infrastructure::PasswordService;
@@ -73,7 +73,8 @@ fn dummy_password_hash() -> &'static str {
     responses(
         (status = 200, description = "JWT issued", body = LoginResponse),
         (status = 401, description = "Invalid credentials"),
-        (status = 429, description = "Too many login attempts")
+        (status = 429, description = "Too many login attempts"),
+        (status = 503, description = "Authentication rate-limiter unavailable")
     )
 )]
 pub async fn login(
@@ -89,18 +90,12 @@ pub async fn login(
         connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
         &state.trusted_proxy_cidrs,
     );
-    if let Err(retry_after) = state
+    if let Err(rate_err) = state
         .login_rate_limiter
         .check_and_record_login(&client_ip, &normalized_email)
         .await
     {
-        return Err(ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "RATE_LIMITED",
-            "too many login attempts; please retry later",
-        )
-        .with_trace_id(&trace_id)
-        .with_retry_after(retry_after));
+        return Err(rate_err.into_api_error(&trace_id));
     }
 
     let maybe_user = state

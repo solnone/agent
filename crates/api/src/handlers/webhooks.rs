@@ -19,7 +19,8 @@ use crate::{
 };
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
-const IDEMPOTENCY_TTL_SECS: i64 = 86_400;
+const WEBHOOK_IN_PROGRESS_LEASE_SECS: i64 = 60;
+const WEBHOOK_COMPLETED_TTL_SECS: i64 = 86_400;
 
 #[derive(Debug, Deserialize)]
 struct LineWebhookPayload {
@@ -386,24 +387,17 @@ async fn ingest_line_image_event(
         )
         .as_bytes(),
     );
-    if let Some(dedup) =
-        begin_webhook_idempotency(state, trace_id, input.event_id, &fingerprint).await?
-    {
-        return Ok(dedup);
-    }
-
-    let res = process_acquired_image_event(state, trace_id, input).await;
-    if res.is_err() {
-        release_webhook_idempotency(state, trace_id, input.event_id).await;
-    }
-    res
+    run_webhook_idempotent(state, trace_id, input.event_id, &fingerprint, || {
+        process_acquired_image_event(state, trace_id, input)
+    })
+    .await
 }
 
 async fn process_acquired_image_event(
     state: &AppState,
     trace_id: &str,
     input: &ImageEventInput<'_>,
-) -> Result<IngestedEvent, ApiError> {
+) -> Result<(IngestedEvent, serde_json::Value), ApiError> {
     let workflow_id = crate::session_router::resolve_workflow_id(state, input.customer_line_id, "")
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
@@ -424,18 +418,14 @@ async fn process_acquired_image_event(
             .await
             .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-        complete_webhook_idempotency(
-            state,
-            trace_id,
-            input.event_id,
-            json!({ "workflow_id": dispatched_workflow_id }),
-        )
-        .await;
-
-        return Ok(IngestedEvent::Processed {
-            workflow_id: dispatched_workflow_id,
-            attachment_id: None,
-        });
+        let replay_body = json!({ "workflow_id": dispatched_workflow_id });
+        return Ok((
+            IngestedEvent::Processed {
+                workflow_id: dispatched_workflow_id,
+                attachment_id: None,
+            },
+            replay_body,
+        ));
     }
 
     let downloaded = match input.inline_content.clone() {
@@ -486,21 +476,17 @@ async fn process_acquired_image_event(
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-    complete_webhook_idempotency(
-        state,
-        trace_id,
-        input.event_id,
-        json!({
-            "workflow_id": dispatched_workflow_id,
-            "attachment_id": attachment.id,
-        }),
-    )
-    .await;
-
-    Ok(IngestedEvent::Processed {
-        workflow_id: dispatched_workflow_id,
-        attachment_id: Some(attachment.id),
-    })
+    let replay_body = json!({
+        "workflow_id": dispatched_workflow_id,
+        "attachment_id": attachment.id,
+    });
+    Ok((
+        IngestedEvent::Processed {
+            workflow_id: dispatched_workflow_id,
+            attachment_id: Some(attachment.id),
+        },
+        replay_body,
+    ))
 }
 
 async fn ingest_line_text_event(
@@ -512,58 +498,70 @@ async fn ingest_line_text_event(
     reply_token: Option<&str>,
 ) -> Result<IngestedEvent, ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:{text}").as_bytes());
-    if let Some(dedup) = begin_webhook_idempotency(state, trace_id, event_id, &fingerprint).await? {
+    run_webhook_idempotent(state, trace_id, event_id, &fingerprint, || async {
+        let workflow_id = crate::session_router::resolve_workflow_id(state, customer_line_id, text)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+        let dispatched_workflow_id = state
+            .workflow_dispatcher
+            .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+        append_audit_logged(
+            state,
+            NewAuditLog {
+                trace_id: trace_id.to_owned(),
+                workflow_id: Some(dispatched_workflow_id.clone()),
+                entity_type: "line_event".to_owned(),
+                entity_id: event_id.to_owned(),
+                actor_type: ActorType::Customer,
+                actor_id: customer_line_id.to_owned(),
+                action: "LINE_MESSAGE_RECEIVED".to_owned(),
+                payload_json: json!({
+                    "event_id": event_id,
+                    "text_length": text.chars().count(),
+                }),
+            },
+        )
+        .await;
+
+        let replay_body = json!({ "workflow_id": dispatched_workflow_id });
+        Ok((
+            IngestedEvent::Processed {
+                workflow_id: dispatched_workflow_id,
+                attachment_id: None,
+            },
+            replay_body,
+        ))
+    })
+    .await
+}
+
+async fn run_webhook_idempotent<F, Fut>(
+    state: &AppState,
+    trace_id: &str,
+    event_id: &str,
+    fingerprint: &str,
+    op: F,
+) -> Result<IngestedEvent, ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(IngestedEvent, serde_json::Value), ApiError>>,
+{
+    if let Some(dedup) = begin_webhook_idempotency(state, trace_id, event_id, fingerprint).await? {
         return Ok(dedup);
     }
 
-    let workflow_id =
-        match crate::session_router::resolve_workflow_id(state, customer_line_id, text).await {
-            Ok(wf_id) => wf_id,
-            Err(err) => {
-                release_webhook_idempotency(state, trace_id, event_id).await;
-                return Err(ApiError::from(err).with_trace_id(trace_id));
-            }
-        };
-
-    let dispatch_res = state
-        .workflow_dispatcher
-        .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
-        .await;
-
-    match dispatch_res {
-        Ok(dispatched_workflow_id) => {
-            append_audit_logged(
-                state,
-                NewAuditLog {
-                    trace_id: trace_id.to_owned(),
-                    workflow_id: Some(dispatched_workflow_id.clone()),
-                    entity_type: "line_event".to_owned(),
-                    entity_id: event_id.to_owned(),
-                    actor_type: ActorType::Customer,
-                    actor_id: customer_line_id.to_owned(),
-                    action: "LINE_MESSAGE_RECEIVED".to_owned(),
-                    payload_json: json!({
-                        "event_id": event_id,
-                        "text_length": text.chars().count(),
-                    }),
-                },
-            )
-            .await;
-            complete_webhook_idempotency(
-                state,
-                trace_id,
-                event_id,
-                json!({ "workflow_id": dispatched_workflow_id }),
-            )
-            .await;
-            Ok(IngestedEvent::Processed {
-                workflow_id: dispatched_workflow_id,
-                attachment_id: None,
-            })
+    match op().await {
+        Ok((event, replay_body)) => {
+            complete_webhook_idempotency(state, trace_id, event_id, replay_body).await;
+            Ok(event)
         }
         Err(err) => {
             release_webhook_idempotency(state, trace_id, event_id).await;
-            Err(ApiError::from(err).with_trace_id(trace_id))
+            Err(err)
         }
     }
 }
@@ -580,7 +578,7 @@ async fn begin_webhook_idempotency(
             LINE_WEBHOOK_SCOPE,
             event_id,
             fingerprint,
-            IDEMPOTENCY_TTL_SECS,
+            WEBHOOK_IN_PROGRESS_LEASE_SECS,
         )
         .await
     {
@@ -606,7 +604,13 @@ async fn complete_webhook_idempotency(
 ) {
     if let Err(err) = state
         .idempotency
-        .complete(LINE_WEBHOOK_SCOPE, event_id, 200, body)
+        .complete(
+            LINE_WEBHOOK_SCOPE,
+            event_id,
+            200,
+            body,
+            WEBHOOK_COMPLETED_TTL_SECS,
+        )
         .await
     {
         tracing::warn!(event_id, trace_id, error = %err, "failed to complete webhook idempotency record");

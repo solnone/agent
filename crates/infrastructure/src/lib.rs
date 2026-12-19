@@ -298,7 +298,7 @@ mod tests {
 
         // Complete -> replay cached response
         store
-            .complete("refund", "key-1", 200, json!({"refunded": true}))
+            .complete("refund", "key-1", 200, json!({"refunded": true}), 300)
             .await
             .unwrap();
         assert_eq!(
@@ -567,6 +567,74 @@ mod tests {
                 .await
                 .unwrap(),
             IdempotencyBeginResult::Acquired
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotency_expired_in_progress_lease_allows_reacquire_and_complete_extends_ttl() {
+        let store = InMemoryIdempotencyStore::new();
+        let hash = sha256_hex(br#"{"event":"evt-crash"}"#);
+
+        // Simulate a crashed worker whose short InProgress lease expired immediately.
+        assert_eq!(
+            store.begin("webhook", "evt-crash", &hash, 0).await.unwrap(),
+            IdempotencyBeginResult::Acquired
+        );
+        assert_eq!(
+            store
+                .begin("webhook", "evt-crash", &hash, 60)
+                .await
+                .unwrap(),
+            IdempotencyBeginResult::Acquired
+        );
+        store
+            .complete(
+                "webhook",
+                "evt-crash",
+                200,
+                json!({"workflow_id": "wf-1"}),
+                86_400,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .begin("webhook", "evt-crash", &hash, 60)
+                .await
+                .unwrap(),
+            IdempotencyBeginResult::Replay {
+                response_status: 200,
+                response_body: json!({"workflow_id": "wf-1"}),
+            }
+        );
+
+        // Completing a key acquired with an expired lease promotes expires_at to the full TTL.
+        assert_eq!(
+            store
+                .begin("webhook", "evt-promote", &hash, 0)
+                .await
+                .unwrap(),
+            IdempotencyBeginResult::Acquired
+        );
+        store
+            .complete(
+                "webhook",
+                "evt-promote",
+                200,
+                json!({"workflow_id": "wf-2"}),
+                86_400,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .begin("webhook", "evt-promote", &hash, 60)
+                .await
+                .unwrap(),
+            IdempotencyBeginResult::Replay {
+                response_status: 200,
+                response_body: json!({"workflow_id": "wf-2"}),
+            }
         );
     }
 

@@ -27,6 +27,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn expires_after(now: DateTime<Utc>, secs: i64) -> chrono::DateTime<chrono::FixedOffset> {
+    (now + Duration::seconds(secs)).fixed_offset()
+}
+
 /// `PostgreSQL`-backed idempotency store supporting concurrency locking and cached response replay.
 #[derive(Clone)]
 pub struct PgIdempotencyStore {
@@ -47,11 +51,11 @@ impl IdempotencyStore for PgIdempotencyStore {
         scope: &str,
         key: &str,
         request_hash: &str,
-        ttl_secs: i64,
+        lease_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError> {
         for _attempt in 0..2 {
             let now = Utc::now();
-            let expires_at = now + Duration::seconds(ttl_secs);
+            let expires_at = expires_after(now, lease_secs);
             let tx = self.db.begin().await.map_err(|err| {
                 DomainError::Infrastructure(format!("idempotency tx begin failed: {err}"))
             })?;
@@ -69,7 +73,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                         key.into(),
                         request_hash.into(),
                         IdempotencyStatus::InProgress.as_str().into(),
-                        expires_at.fixed_offset().into(),
+                        expires_at.into(),
                     ],
                 ))
                 .await
@@ -106,7 +110,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                     status: Set(IdempotencyStatus::InProgress.as_str().to_owned()),
                     response_status: Set(None),
                     response_body: Set(None),
-                    expires_at: Set(expires_at.fixed_offset()),
+                    expires_at: Set(expires_at),
                 };
                 active.update(&tx).await.map_err(|err| {
                     DomainError::Infrastructure(format!("idempotency expired reset failed: {err}"))
@@ -157,6 +161,7 @@ impl IdempotencyStore for PgIdempotencyStore {
         key: &str,
         response_status: i16,
         response_body: Value,
+        ttl_secs: i64,
     ) -> Result<(), DomainError> {
         let model = idempotency_keys::ActiveModel {
             scope: Set(scope.to_owned()),
@@ -164,6 +169,7 @@ impl IdempotencyStore for PgIdempotencyStore {
             status: Set(IdempotencyStatus::Completed.as_str().to_owned()),
             response_status: Set(Some(response_status)),
             response_body: Set(Some(response_body)),
+            expires_at: Set(expires_after(Utc::now(), ttl_secs)),
             ..Default::default()
         };
 
@@ -234,7 +240,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         scope: &str,
         key: &str,
         request_hash: &str,
-        ttl_secs: i64,
+        lease_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError> {
         let now = Utc::now();
         let mut guard = self.inner.lock().map_err(|err| {
@@ -275,7 +281,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 status: IdempotencyStatus::InProgress,
                 response_status: None,
                 response_body: None,
-                expires_at: now + Duration::seconds(ttl_secs),
+                expires_at: now + Duration::seconds(lease_secs),
             },
         );
         Ok(IdempotencyBeginResult::Acquired)
@@ -287,6 +293,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         key: &str,
         response_status: i16,
         response_body: Value,
+        ttl_secs: i64,
     ) -> Result<(), DomainError> {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
@@ -295,6 +302,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             entry.status = IdempotencyStatus::Completed;
             entry.response_status = Some(response_status);
             entry.response_body = Some(response_body);
+            entry.expires_at = Utc::now() + Duration::seconds(ttl_secs);
         }
         Ok(())
     }

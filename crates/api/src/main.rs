@@ -145,7 +145,13 @@ async fn build_workflow_dispatcher(
             config.temporal_task_queue.clone(),
         )))
     } else {
-        info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
+        if config.app_env == infrastructure::AppEnvironment::Production {
+            warn!(
+                "TEMPORAL_ENABLED=false in production via ALLOW_PROD_MOCKS override; using RecordingWorkflowDispatcher"
+            );
+        } else {
+            info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
+        }
         Ok(Arc::new(RecordingWorkflowDispatcher::new()))
     }
 }

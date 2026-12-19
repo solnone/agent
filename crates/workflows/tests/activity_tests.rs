@@ -19,8 +19,8 @@ use workflows::{
     types::{
         ApplyHumanDecisionInput, EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput,
         ExecuteRefundActivityInput, ExecuteRefundActivityOutput, IngestLineImageInput,
-        IngestLineImageOutput, NotifyCustomerInput, ReconcileRefundActivityInput,
-        ReconcileRefundActivityOutput,
+        IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
+        ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
     },
 };
 
@@ -1026,4 +1026,82 @@ async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn mark_case_terminal_escalates_executing_and_reconciling_cases() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    // Case 1: RefundExecuting -> FailedManualReview
+    let eval_exec = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("term-exec", "ORD-2026-002", 400),
+        )
+        .await
+        .unwrap();
+    env.run(
+        RefundActivities::mark_case_terminal,
+        MarkCaseTerminalInput {
+            trace_id: "trace-term-exec".to_owned(),
+            case_id: eval_exec.case_id,
+            target_status: RefundCaseStatus::FailedManualReview,
+            reason: "payment activity exhausted".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let case_exec = harness
+        .cases
+        .find_by_id(eval_exec.case_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(case_exec.status, RefundCaseStatus::FailedManualReview);
+
+    // Case 2: Reconciling -> FailedManualReview
+    let eval_rec = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("term-rec", "ORD-2026-002", 300),
+        )
+        .await
+        .unwrap();
+    let rec_case = harness
+        .cases
+        .find_by_id(eval_rec.case_id)
+        .await
+        .unwrap()
+        .unwrap();
+    harness
+        .cases
+        .update_status_optimistic(
+            rec_case.id,
+            rec_case.version,
+            RefundCaseStatus::Reconciling,
+            None,
+        )
+        .await
+        .unwrap();
+    env.run(
+        RefundActivities::mark_case_terminal,
+        MarkCaseTerminalInput {
+            trace_id: "trace-term-rec".to_owned(),
+            case_id: eval_rec.case_id,
+            target_status: RefundCaseStatus::FailedManualReview,
+            reason: "reconcile activity exhausted".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    let updated_rec = harness
+        .cases
+        .find_by_id(eval_rec.case_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_rec.status, RefundCaseStatus::FailedManualReview);
 }

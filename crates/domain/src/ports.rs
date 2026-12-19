@@ -246,20 +246,24 @@ pub trait RefundSettlementRepository: Send + Sync {
 /// Distributed/DB-backed idempotency store port.
 #[async_trait]
 pub trait IdempotencyStore: Send + Sync {
+    /// Reserves `(scope, key)` in `InProgress` state with a short `lease_secs` duration
+    /// so crashed workers cannot lock out retries for the full completed cache TTL.
     async fn begin(
         &self,
         scope: &str,
         key: &str,
         request_hash: &str,
-        ttl_secs: i64,
+        lease_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError>;
 
+    /// Marks `(scope, key)` as `Completed` and promotes its expiration to `ttl_secs` from now.
     async fn complete(
         &self,
         scope: &str,
         key: &str,
         response_status: i16,
         response_body: serde_json::Value,
+        ttl_secs: i64,
     ) -> Result<(), DomainError>;
 
     async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError>;
