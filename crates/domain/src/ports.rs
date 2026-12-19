@@ -136,6 +136,11 @@ pub trait RefundCaseRepository: Send + Sync {
         &self,
         workflow_id: &str,
     ) -> Result<Option<RefundCase>, DomainError>;
+    /// Lists all non-terminal refund cases for `customer_line_id`, ordered most recently updated first.
+    async fn list_active_by_customer(
+        &self,
+        customer_line_id: &str,
+    ) -> Result<Vec<RefundCase>, DomainError>;
     async fn update_status_optimistic(
         &self,
         id: Uuid,

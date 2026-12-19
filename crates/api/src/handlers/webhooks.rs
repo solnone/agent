@@ -134,7 +134,7 @@ pub async fn line_webhook(
             continue;
         };
 
-        let wf = ingest_line_text_event(
+        match ingest_line_text_event(
             &state,
             &trace_id,
             webhook_event_id,
@@ -142,14 +142,13 @@ pub async fn line_webhook(
             text,
             event.reply_token.as_deref(),
         )
-        .await?;
-
-        match wf {
-            Some(workflow_id) => {
+        .await?
+        {
+            IngestedEvent::Processed { workflow_id } => {
                 processed += 1;
                 workflow_ids.push(workflow_id);
             }
-            None => {
+            IngestedEvent::Deduplicated { .. } => {
                 deduplicated += 1;
             }
         }
@@ -177,7 +176,9 @@ pub async fn line_simulator_send(
     TraceId(trace_id): TraceId,
     Json(req): Json<LineSimulatorRequest>,
 ) -> Result<Json<LineSimulatorResponse>, ApiError> {
-    if req.customer_line_id.trim().is_empty() || req.text.trim().is_empty() {
+    let customer_line_id = req.customer_line_id.trim();
+    let text = req.text.trim();
+    if customer_line_id.is_empty() || text.is_empty() {
         return Err(
             ApiError::bad_request("customer_line_id and text must not be empty")
                 .with_trace_id(&trace_id),
@@ -191,30 +192,29 @@ pub async fn line_simulator_send(
         .filter(|id| !id.is_empty())
         .map_or_else(|| format!("sim-{}", Uuid::new_v4()), str::to_owned);
 
-    match ingest_line_text_event(
-        &state,
-        &trace_id,
-        &event_id,
-        req.customer_line_id.trim(),
-        req.text.trim(),
-        None,
-    )
-    .await?
+    match ingest_line_text_event(&state, &trace_id, &event_id, customer_line_id, text, None).await?
     {
-        Some(workflow_id) => Ok(Json(LineSimulatorResponse {
+        IngestedEvent::Processed { workflow_id } => Ok(Json(LineSimulatorResponse {
             event_id,
             workflow_id,
             deduplicated: false,
         })),
-        None => Ok(Json(LineSimulatorResponse {
+        IngestedEvent::Deduplicated { workflow_id } => Ok(Json(LineSimulatorResponse {
             event_id,
-            workflow_id: workflows::deterministic_refund_workflow_id(
-                req.customer_line_id.trim(),
-                "active",
-            ),
+            workflow_id: workflow_id.unwrap_or_else(|| {
+                workflows::deterministic_refund_workflow_id(
+                    customer_line_id,
+                    workflows::DEFAULT_REFUND_SESSION_KEY,
+                )
+            }),
             deduplicated: true,
         })),
     }
+}
+
+enum IngestedEvent {
+    Processed { workflow_id: String },
+    Deduplicated { workflow_id: Option<String> },
 }
 
 async fn ingest_line_text_event(
@@ -224,7 +224,7 @@ async fn ingest_line_text_event(
     customer_line_id: &str,
     text: &str,
     reply_token: Option<&str>,
-) -> Result<Option<String>, ApiError> {
+) -> Result<IngestedEvent, ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:{text}").as_bytes());
     match state
         .idempotency
@@ -236,26 +236,41 @@ async fn ingest_line_text_event(
         )
         .await
     {
-        Ok(IdempotencyBeginResult::Replay { .. })
-        | Err(domain::DomainError::IdempotencyInProgress { .. }) => {
-            return Ok(None);
+        Ok(IdempotencyBeginResult::Replay { response_body, .. }) => {
+            let workflow_id = response_body
+                .get("workflow_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            return Ok(IngestedEvent::Deduplicated { workflow_id });
+        }
+        Err(domain::DomainError::IdempotencyInProgress { .. }) => {
+            return Ok(IngestedEvent::Deduplicated { workflow_id: None });
         }
         Ok(IdempotencyBeginResult::Acquired) => {}
         Err(err) => return Err(ApiError::from(err).with_trace_id(trace_id)),
     }
 
+    let workflow_id =
+        match crate::session_router::resolve_workflow_id(state, customer_line_id, text).await {
+            Ok(wf_id) => wf_id,
+            Err(err) => {
+                release_webhook_idempotency(state, trace_id, event_id).await;
+                return Err(ApiError::from(err).with_trace_id(trace_id));
+            }
+        };
+
     let dispatch_res = state
         .workflow_dispatcher
-        .dispatch_line_message(event_id, customer_line_id, text, reply_token)
+        .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
         .await;
 
     match dispatch_res {
-        Ok(workflow_id) => {
+        Ok(dispatched_workflow_id) => {
             append_audit_logged(
                 state,
                 NewAuditLog {
                     trace_id: trace_id.to_owned(),
-                    workflow_id: Some(workflow_id.clone()),
+                    workflow_id: Some(dispatched_workflow_id.clone()),
                     entity_type: "line_event".to_owned(),
                     entity_id: event_id.to_owned(),
                     actor_type: ActorType::Customer,
@@ -274,23 +289,29 @@ async fn ingest_line_text_event(
                     LINE_WEBHOOK_SCOPE,
                     event_id,
                     200,
-                    json!({ "workflow_id": workflow_id }),
+                    json!({ "workflow_id": dispatched_workflow_id }),
                 )
                 .await
             {
                 tracing::warn!(event_id, trace_id, error = %err, "failed to complete webhook idempotency record");
             }
-            Ok(Some(workflow_id))
+            Ok(IngestedEvent::Processed {
+                workflow_id: dispatched_workflow_id,
+            })
         }
         Err(err) => {
-            if let Err(rel_err) = state
-                .idempotency
-                .release(LINE_WEBHOOK_SCOPE, event_id)
-                .await
-            {
-                tracing::warn!(event_id, trace_id, error = %rel_err, "failed to release webhook idempotency key");
-            }
+            release_webhook_idempotency(state, trace_id, event_id).await;
             Err(ApiError::from(err).with_trace_id(trace_id))
         }
+    }
+}
+
+async fn release_webhook_idempotency(state: &AppState, trace_id: &str, event_id: &str) {
+    if let Err(rel_err) = state
+        .idempotency
+        .release(LINE_WEBHOOK_SCOPE, event_id)
+        .await
+    {
+        tracing::warn!(event_id, trace_id, error = %rel_err, "failed to release webhook idempotency key");
     }
 }

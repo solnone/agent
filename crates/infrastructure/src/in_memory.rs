@@ -240,6 +240,20 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
             .cloned())
     }
 
+    async fn list_active_by_customer(
+        &self,
+        customer_line_id: &str,
+    ) -> Result<Vec<RefundCase>, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let mut active: Vec<RefundCase> = guard
+            .values()
+            .filter(|c| c.customer_line_id == customer_line_id && !c.status.is_terminal())
+            .cloned()
+            .collect();
+        active.sort_by_key(|c| std::cmp::Reverse((c.updated_at, c.id)));
+        Ok(active)
+    }
+
     async fn update_status_optimistic(
         &self,
         id: Uuid,

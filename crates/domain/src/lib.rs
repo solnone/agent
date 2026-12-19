@@ -15,7 +15,7 @@ pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry,
     IdempotencyRecord, IdempotencyStatus, NewAuditLog, Order, OrderStatus, RefundCase,
     RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
-    canonical_provider_idempotency_key,
+    canonical_provider_idempotency_key, extract_order_no,
 };
 pub use money::{Currency, Money};
 pub use policy::{
@@ -904,5 +904,32 @@ mod tests {
             IneligibilityCode::RefundWindowExpired.as_str(),
             "REFUND_WINDOW_EXPIRED"
         );
+    }
+
+    #[test]
+    fn extract_order_no_normalizes_case_and_rejects_short_tokens() {
+        assert_eq!(
+            extract_order_no("請幫我退貨 ord-2026-001"),
+            Some("ORD-2026-001".to_owned())
+        );
+        assert_eq!(
+            extract_order_no("訂單ORD-2026-002瑕疵"),
+            Some("ORD-2026-002".to_owned())
+        );
+        assert_eq!(extract_order_no("ORD-12"), None);
+        assert_eq!(extract_order_no("沒有訂單編號"), None);
+        assert_eq!(extract_order_no("RECORD-2026-001"), None);
+        assert_eq!(extract_order_no("PASSWORD-123456"), None);
+        assert_eq!(
+            extract_order_no("RECORD-2026-999 ORD-12 請退 ord-2026-003---"),
+            Some("ORD-2026-003".to_owned())
+        );
+        assert_eq!(extract_order_no(&format!("ORD-{}", "1".repeat(80))), None);
+        assert_eq!(extract_order_no("ORD-ABCDEFGH"), None);
+
+        assert!(RefundCaseStatus::Analyzing.is_awaiting_customer_input());
+        assert!(RefundCaseStatus::WaitingCustomerInfo.is_awaiting_customer_input());
+        assert!(!RefundCaseStatus::PendingHumanApproval.is_awaiting_customer_input());
+        assert!(!RefundCaseStatus::Refunded.is_awaiting_customer_input());
     }
 }

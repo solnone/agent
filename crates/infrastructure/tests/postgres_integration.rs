@@ -143,6 +143,37 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
     Ok(())
 }
 
+async fn verify_active_cases_query(
+    case_repo: &PgRefundCaseRepository,
+    order_id: Uuid,
+    first_active_id: Uuid,
+    second_active_id: Uuid,
+) -> TestResult {
+    let terminal_case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-{}", Uuid::new_v4()),
+            order_id: Some(order_id),
+            workflow_id: format!("wf-terminal-{}", Uuid::new_v4()),
+            customer_line_id: "U-IT-001".to_owned(),
+            requested_amount: Some(Money::new(100, Currency::Twd)?),
+            reason: Some("expired".to_owned()),
+            status: RefundCaseStatus::AutoRejected,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    let active_ids: Vec<Uuid> = case_repo
+        .list_active_by_customer("U-IT-001")
+        .await?
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert!(active_ids.contains(&first_active_id));
+    assert!(active_ids.contains(&second_active_id));
+    assert!(!active_ids.contains(&terminal_case.id));
+    Ok(())
+}
+
 async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> TestResult<Uuid> {
     let user_repo = PgUserRepository::new(db.clone());
     let reviewer = user_repo
@@ -196,6 +227,8 @@ async fn verify_case_and_approval(db: &DatabaseConnection, order_id: Uuid) -> Te
             .map(|c| c.id),
         Some(second_case.id)
     );
+
+    verify_active_cases_query(&case_repo, order_id, case.id, second_case.id).await?;
 
     let updated_case = case_repo
         .update_status_optimistic(

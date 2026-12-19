@@ -1,6 +1,7 @@
 //! Workflow engine dispatch port decoupling HTTP ingress from `Temporal` implementation.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -15,15 +16,16 @@ use temporalio_client::{
 use uuid::Uuid;
 use workflows::{
     CustomerMessageSignal, HumanDecisionUpdate, RefundWorkflow, RefundWorkflowInput,
-    RefundWorkflowTimings, WorkflowStatusSnapshot, deterministic_refund_workflow_id,
+    RefundWorkflowTimings, WorkflowStatusSnapshot,
 };
 
 /// Port used by HTTP handlers to start/signal/query workflows and submit human decisions.
 #[async_trait]
 pub trait WorkflowDispatcher: Send + Sync {
-    /// Starts (or signals) a customer refund workflow with an incoming LINE message.
+    /// Starts (or signals) the target customer refund workflow with an incoming LINE message.
     async fn dispatch_line_message(
         &self,
+        workflow_id: &str,
         event_id: &str,
         customer_line_id: &str,
         text: &str,
@@ -75,13 +77,13 @@ impl TemporalWorkflowDispatcher {
 impl WorkflowDispatcher for TemporalWorkflowDispatcher {
     async fn dispatch_line_message(
         &self,
+        workflow_id: &str,
         event_id: &str,
         customer_line_id: &str,
         text: &str,
         reply_token: Option<&str>,
     ) -> Result<String, DomainError> {
-        let workflow_id = deterministic_refund_workflow_id(customer_line_id, "active");
-        let start_opts = WorkflowStartOptions::new(self.task_queue.clone(), workflow_id.clone())
+        let start_opts = WorkflowStartOptions::new(self.task_queue.clone(), workflow_id.to_owned())
             .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
             .build();
 
@@ -111,7 +113,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
                 ))
             })?;
 
-        Ok(workflow_id)
+        Ok(workflow_id.to_owned())
     }
 
     async fn dispatch_human_decision(
@@ -225,6 +227,7 @@ pub struct RecordingWorkflowDispatcher {
     messages: Arc<Mutex<Vec<DispatchedLineMessage>>>,
     decisions: Arc<Mutex<Vec<DispatchedHumanDecision>>>,
     health_error: Arc<Mutex<Option<String>>>,
+    status_snapshots: Arc<Mutex<HashMap<String, WorkflowStatusSnapshot>>>,
 }
 
 impl RecordingWorkflowDispatcher {
@@ -237,6 +240,24 @@ impl RecordingWorkflowDispatcher {
     pub fn set_health_error(&self, err: Option<String>) {
         if let Ok(mut guard) = self.health_error.lock() {
             *guard = err;
+        }
+    }
+
+    /// Injects a synthetic workflow status snapshot returned by `query_status`.
+    pub fn set_status_snapshot(
+        &self,
+        workflow_id: impl Into<String>,
+        snapshot: WorkflowStatusSnapshot,
+    ) {
+        if let Ok(mut guard) = self.status_snapshots.lock() {
+            guard.insert(workflow_id.into(), snapshot);
+        }
+    }
+
+    /// Removes a previously injected workflow status snapshot.
+    pub fn clear_status_snapshot(&self, workflow_id: &str) {
+        if let Ok(mut guard) = self.status_snapshots.lock() {
+            guard.remove(workflow_id);
         }
     }
 
@@ -259,23 +280,23 @@ impl RecordingWorkflowDispatcher {
 impl WorkflowDispatcher for RecordingWorkflowDispatcher {
     async fn dispatch_line_message(
         &self,
+        workflow_id: &str,
         event_id: &str,
         customer_line_id: &str,
         text: &str,
         reply_token: Option<&str>,
     ) -> Result<String, DomainError> {
-        let workflow_id = deterministic_refund_workflow_id(customer_line_id, "active");
         let mut guard = self.messages.lock().map_err(|err| {
             DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
         })?;
         guard.push(DispatchedLineMessage {
-            workflow_id: workflow_id.clone(),
+            workflow_id: workflow_id.to_owned(),
             event_id: event_id.to_owned(),
             customer_line_id: customer_line_id.to_owned(),
             text: text.to_owned(),
             reply_token: reply_token.map(str::to_owned),
         });
-        Ok(workflow_id)
+        Ok(workflow_id.to_owned())
     }
 
     async fn dispatch_human_decision(
@@ -301,9 +322,12 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
 
     async fn query_status(
         &self,
-        _workflow_id: &str,
+        workflow_id: &str,
     ) -> Result<Option<WorkflowStatusSnapshot>, DomainError> {
-        Ok(None)
+        let guard = self.status_snapshots.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
+        })?;
+        Ok(guard.get(workflow_id).cloned())
     }
 
     async fn check_health(&self) -> Result<(), DomainError> {

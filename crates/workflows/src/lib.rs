@@ -19,6 +19,9 @@ pub use types::{
 /// Default `Temporal` task queue name for refund workflows and activities.
 pub const REFUND_TASK_QUEUE: &str = "refund-workflow-queue";
 
+/// Default session key for unassigned customer refund intake workflows.
+pub const DEFAULT_REFUND_SESSION_KEY: &str = "active";
+
 /// Builds the deterministic `Temporal` workflow ID for a customer refund session.
 #[must_use]
 pub fn deterministic_refund_workflow_id(customer_line_id: &str, session_key: &str) -> String {

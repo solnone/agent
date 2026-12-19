@@ -16,6 +16,14 @@ use uuid::Uuid;
 
 use crate::{entities::refund_cases, repositories::map_insert_err};
 
+const TERMINAL_CASE_STATUSES: [&str; 5] = [
+    RefundCaseStatus::AutoRejected.as_str(),
+    RefundCaseStatus::HumanRejected.as_str(),
+    RefundCaseStatus::Refunded.as_str(),
+    RefundCaseStatus::FailedManualReview.as_str(),
+    RefundCaseStatus::Expired.as_str(),
+];
+
 /// `SeaORM`-backed `RefundCaseRepository`.
 #[derive(Clone)]
 pub struct PgRefundCaseRepository {
@@ -98,6 +106,24 @@ impl RefundCaseRepository for PgRefundCaseRepository {
             })?;
 
         row.map(model_to_domain).transpose()
+    }
+
+    async fn list_active_by_customer(
+        &self,
+        customer_line_id: &str,
+    ) -> Result<Vec<RefundCase>, DomainError> {
+        let rows = refund_cases::Entity::find()
+            .filter(refund_cases::Column::CustomerLineId.eq(customer_line_id))
+            .filter(refund_cases::Column::Status.is_not_in(TERMINAL_CASE_STATUSES))
+            .order_by_desc(refund_cases::Column::UpdatedAt)
+            .order_by_desc(refund_cases::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("active refund case list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
     }
 
     async fn update_status_optimistic(

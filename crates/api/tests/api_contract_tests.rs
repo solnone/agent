@@ -1561,3 +1561,119 @@ async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
     .unwrap();
     assert_eq!(other_ip_st, StatusCode::OK);
 }
+
+async fn send_sim_message(
+    router: &Router,
+    text: &str,
+    event_id: &str,
+) -> TestResult<(StatusCode, Value)> {
+    let (st, body, _) = send_json(
+        router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-DEMO-CUSTOMER",
+            "text": text,
+            "event_id": event_id
+        })),
+    )
+    .await?;
+    Ok((st, body))
+}
+
+#[tokio::test]
+async fn line_webhook_routes_concurrent_orders_and_replays_exact_workflow_id() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    // 1. Order-scoped message routes to dedicated workflow for ORD-2026-001.
+    let (st1, body1) = send_sim_message(
+        &router,
+        "我想申請訂單 ORD-2026-001 退款，商品破損",
+        "evt-ord1-001",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(body1["workflow_id"], "refund-U-DEMO-CUSTOMER-ORD-2026-001");
+    assert_eq!(body1["deduplicated"], false);
+
+    // 2. Replaying the same event_id returns cached order-scoped workflow_id, not "active".
+    let (st_dup, body_dup) = send_sim_message(
+        &router,
+        "我想申請訂單 ORD-2026-001 退款，商品破損",
+        "evt-ord1-001",
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_dup, StatusCode::OK);
+    assert_eq!(
+        body_dup["workflow_id"],
+        "refund-U-DEMO-CUSTOMER-ORD-2026-001"
+    );
+    assert_eq!(body_dup["deduplicated"], true);
+
+    // 3. While ORD-2026-001 awaits human approval, ORD-2026-002 starts concurrently on its own workflow.
+    let ord1 = ctx
+        .orders
+        .find_by_order_no("ORD-2026-001")
+        .await
+        .unwrap()
+        .unwrap();
+    let ord2 = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    for (case_no, wf, order_id, status) in [
+        (
+            "CASE-CONC-1",
+            "refund-U-DEMO-CUSTOMER-ORD-2026-001",
+            ord1.id,
+            RefundCaseStatus::PendingHumanApproval,
+        ),
+        (
+            "CASE-CONC-2",
+            "refund-U-DEMO-CUSTOMER-ORD-2026-002",
+            ord2.id,
+            RefundCaseStatus::WaitingCustomerInfo,
+        ),
+    ] {
+        ctx.cases
+            .create(CreateRefundCase {
+                case_no: case_no.to_owned(),
+                order_id: Some(order_id),
+                workflow_id: wf.to_owned(),
+                customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+                requested_amount: Some(ord1.amount),
+                reason: Some("damaged".to_owned()),
+                status,
+                risk_level: RiskLevel::High,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let (st2, body2) = send_sim_message(&router, "另外 ORD-2026-002 也想辦理退貨", "evt-ord2-001")
+        .await
+        .unwrap();
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(body2["workflow_id"], "refund-U-DEMO-CUSTOMER-ORD-2026-002");
+    assert_eq!(body2["deduplicated"], false);
+
+    // 4. Follow-up message without order number routes to the case awaiting customer info.
+    let (st_followup, body_followup) =
+        send_sim_message(&router, "外包裝破損，這是補充說明", "evt-ord2-followup")
+            .await
+            .unwrap();
+    assert_eq!(st_followup, StatusCode::OK);
+    assert_eq!(
+        body_followup["workflow_id"],
+        "refund-U-DEMO-CUSTOMER-ORD-2026-002"
+    );
+    assert_eq!(body_followup["deduplicated"], false);
+}

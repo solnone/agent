@@ -1040,4 +1040,82 @@ mod tests {
         assert_eq!(valid.payment_gateway_provider, PaymentGatewayKind::Http);
         assert!(build_payment_gateway(&valid).is_ok());
     }
+
+    #[tokio::test]
+    async fn refund_case_list_active_by_customer_excludes_terminal_and_orders_newest_first() {
+        let orders = InMemoryOrderRepository::new();
+        let cases = InMemoryRefundCaseRepository::new();
+        let order = orders
+            .create(
+                "ORD-ACTIVE-1",
+                "U-CUST-1",
+                Money::new(1000, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let first = cases
+            .create(sample_case_input(
+                "CASE-ACT-1",
+                "wf-act-1",
+                order.id,
+                RefundCaseStatus::WaitingCustomerInfo,
+            ))
+            .await
+            .unwrap();
+        let second = cases
+            .create(sample_case_input(
+                "CASE-ACT-2",
+                "wf-act-2",
+                order.id,
+                RefundCaseStatus::PendingHumanApproval,
+            ))
+            .await
+            .unwrap();
+        for (idx, terminal_status) in [
+            RefundCaseStatus::Refunded,
+            RefundCaseStatus::AutoRejected,
+            RefundCaseStatus::HumanRejected,
+            RefundCaseStatus::FailedManualReview,
+            RefundCaseStatus::Expired,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            cases
+                .create(sample_case_input(
+                    &format!("CASE-TERM-{idx}"),
+                    &format!("wf-term-{idx}"),
+                    order.id,
+                    terminal_status,
+                ))
+                .await
+                .unwrap();
+        }
+        // Other customer's active case must not leak.
+        let mut other_input = sample_case_input(
+            "CASE-OTHER",
+            "wf-other",
+            order.id,
+            RefundCaseStatus::Analyzing,
+        );
+        other_input.customer_line_id = "U-OTHER".to_owned();
+        cases.create(other_input).await.unwrap();
+
+        let active = cases.list_active_by_customer("U-CUST-1").await.unwrap();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].id, second.id);
+        assert_eq!(active[1].id, first.id);
+
+        // Advancing `first` moves it ahead of `second`.
+        let updated_first = cases
+            .update_status_optimistic(first.id, first.version, RefundCaseStatus::Analyzing, None)
+            .await
+            .unwrap();
+        let reordered = cases.list_active_by_customer("U-CUST-1").await.unwrap();
+        assert_eq!(reordered[0].id, updated_first.id);
+        assert_eq!(reordered[1].id, second.id);
+    }
 }

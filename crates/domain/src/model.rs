@@ -218,6 +218,11 @@ impl_str_enum!(RefundCaseStatus, "refund case status", {
 });
 
 impl RefundCaseStatus {
+    /// Returns `true` if the case is currently awaiting or analyzing customer input.
+    pub const fn is_awaiting_customer_input(self) -> bool {
+        matches!(self, Self::Analyzing | Self::WaitingCustomerInfo)
+    }
+
     /// Returns `true` if this state is terminal and accepts no further transitions.
     pub const fn is_terminal(self) -> bool {
         matches!(
@@ -478,4 +483,44 @@ pub struct IdempotencyRecord {
     pub response_status: Option<i16>,
     pub response_body: Option<serde_json::Value>,
     pub expires_at: DateTime<Utc>,
+}
+
+const ORDER_NO_PREFIX: &str = "ORD-";
+const MIN_ORDER_NO_LEN: usize = 8;
+const MAX_ORDER_NO_LEN: usize = 64;
+
+/// Extracts the first canonical `ORD-...` order number from free-form text.
+///
+/// Enforces a left ASCII word boundary (rejecting false prefixes such as `RECORD-2026-001`
+/// while preserving adjacent CJK text such as `訂單ORD-2026-002`), trims trailing hyphens,
+/// requires length in `[8, 64]`, and requires at least one ASCII digit after `ORD-`.
+pub fn extract_order_no(text: &str) -> Option<String> {
+    let upper = text.to_ascii_uppercase();
+    let mut cursor = 0;
+
+    while let Some(rel) = upper[cursor..].find(ORDER_NO_PREFIX) {
+        let idx = cursor + rel;
+        cursor = idx + ORDER_NO_PREFIX.len();
+
+        if idx > 0 && upper.as_bytes()[idx - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+
+        let end_rel = upper[idx..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-')
+            .count();
+        let token = upper[idx..idx + end_rel].trim_end_matches('-');
+
+        if token.len() >= MIN_ORDER_NO_LEN
+            && token.len() <= MAX_ORDER_NO_LEN
+            && token[ORDER_NO_PREFIX.len()..]
+                .bytes()
+                .any(|b| b.is_ascii_digit())
+        {
+            return Some(token.to_owned());
+        }
+    }
+
+    None
 }

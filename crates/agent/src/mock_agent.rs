@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use domain::{AuditLogRepository, OrderRepository, RefundCaseRepository, RefundPolicyConfig};
+use domain::{
+    AuditLogRepository, OrderRepository, RefundCaseRepository, RefundPolicyConfig, extract_order_no,
+};
 use rig_core::tool::{Tool, ToolContext};
 
 use crate::{
@@ -231,17 +233,6 @@ fn has_refund_intent(text: &str) -> bool {
     ]
     .iter()
     .any(|kw| lower.contains(kw))
-}
-
-fn extract_order_no(text: &str) -> Option<String> {
-    let upper = text.to_ascii_uppercase();
-    let idx = upper.find("ORD-")?;
-    let slice = &upper[idx..];
-    let token: String = slice
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect();
-    (token.len() >= 8).then_some(token)
 }
 
 fn extract_refund_reason_from_turn(text: &str) -> Option<String> {
