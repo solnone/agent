@@ -6,6 +6,7 @@
 pub mod error;
 pub mod guardrails;
 pub mod intent;
+mod mock_agent;
 pub mod service;
 pub mod tools;
 

@@ -1,7 +1,9 @@
 /target
 /Cargo.lock.bak
 .env
-.env.local
+.env.*
+!.env.example
+*.bak
 *.log
 *.tmp
 .DS_Store

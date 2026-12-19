@@ -102,6 +102,21 @@ enum TxSlot {
     AlreadyResolved(ExecuteRefundOutcome),
 }
 
+struct TxCaseTransition<'a> {
+    trace_id: &'a str,
+    actor_type: ActorType,
+    actor_id: &'a str,
+    case_id: Uuid,
+    tx_id: Uuid,
+    next_tx_status: RefundTxStatus,
+    failure_reason: Option<String>,
+    increment_attempt: bool,
+    reconciled_at: Option<DateTime<Utc>>,
+    next_case_status: RefundCaseStatus,
+    audit_action: &'a str,
+    audit_payload: serde_json::Value,
+}
+
 /// Shared service orchestrating two-phase refund execution and timeout reconciliation.
 #[derive(Clone)]
 pub struct RefundExecutionService {
@@ -388,6 +403,37 @@ impl RefundExecutionService {
         })
     }
 
+    async fn transition_tx_and_case(
+        &self,
+        transition: TxCaseTransition<'_>,
+    ) -> Result<RefundTransaction, DomainError> {
+        let updated_tx = self
+            .refund_txs
+            .update_status(
+                transition.tx_id,
+                transition.next_tx_status,
+                None,
+                transition.failure_reason,
+                transition.increment_attempt,
+                transition.reconciled_at,
+            )
+            .await?;
+        let fresh_case = load_case(&self.cases, transition.case_id).await?;
+        transition_case_if_allowed(&self.cases, &fresh_case, transition.next_case_status).await?;
+
+        self.append_audit(
+            transition.trace_id,
+            &fresh_case,
+            transition.actor_type,
+            transition.actor_id,
+            transition.audit_action,
+            transition.audit_payload,
+        )
+        .await;
+
+        Ok(updated_tx)
+    }
+
     async fn on_gateway_timeout(
         &self,
         cmd: &ExecuteRefundCommand,
@@ -396,32 +442,25 @@ impl RefundExecutionService {
         msg: String,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
         let updated_tx = self
-            .refund_txs
-            .update_status(
-                pending_tx.id,
-                RefundTxStatus::UnknownTimeout,
-                None,
-                Some(msg.clone()),
-                false,
-                None,
-            )
+            .transition_tx_and_case(TxCaseTransition {
+                trace_id: &cmd.trace_id,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                case_id: case.id,
+                tx_id: pending_tx.id,
+                next_tx_status: RefundTxStatus::UnknownTimeout,
+                failure_reason: Some(msg.clone()),
+                increment_attempt: false,
+                reconciled_at: None,
+                next_case_status: RefundCaseStatus::Reconciling,
+                audit_action: "REFUND_EXECUTION_TIMEOUT_RECONCILE_REQUIRED",
+                audit_payload: json!({
+                    "tx_id": pending_tx.id,
+                    "provider_idempotency_key": pending_tx.provider_idempotency_key,
+                    "reason": msg,
+                }),
+            })
             .await?;
-        let fresh_case = load_case(&self.cases, case.id).await?;
-        transition_case_if_allowed(&self.cases, &fresh_case, RefundCaseStatus::Reconciling).await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &fresh_case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_EXECUTION_TIMEOUT_RECONCILE_REQUIRED",
-            json!({
-                "tx_id": updated_tx.id,
-                "provider_idempotency_key": updated_tx.provider_idempotency_key,
-                "reason": msg,
-            }),
-        )
-        .await;
 
         Ok(ExecuteRefundOutcome::TimeoutUnknown {
             tx: updated_tx,
@@ -437,36 +476,24 @@ impl RefundExecutionService {
         reason: String,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
         let updated_tx = self
-            .refund_txs
-            .update_status(
-                pending_tx.id,
-                RefundTxStatus::Failed,
-                None,
-                Some(reason.clone()),
-                false,
-                None,
-            )
+            .transition_tx_and_case(TxCaseTransition {
+                trace_id: &cmd.trace_id,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                case_id: case.id,
+                tx_id: pending_tx.id,
+                next_tx_status: RefundTxStatus::Failed,
+                failure_reason: Some(reason.clone()),
+                increment_attempt: false,
+                reconciled_at: None,
+                next_case_status: RefundCaseStatus::FailedManualReview,
+                audit_action: "REFUND_EXECUTION_HARD_DECLINED",
+                audit_payload: json!({
+                    "tx_id": pending_tx.id,
+                    "reason": reason,
+                }),
+            })
             .await?;
-        let fresh_case = load_case(&self.cases, case.id).await?;
-        transition_case_if_allowed(
-            &self.cases,
-            &fresh_case,
-            RefundCaseStatus::FailedManualReview,
-        )
-        .await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &fresh_case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_EXECUTION_HARD_DECLINED",
-            json!({
-                "tx_id": updated_tx.id,
-                "reason": reason,
-            }),
-        )
-        .await;
 
         Ok(ExecuteRefundOutcome::HardDeclined {
             tx: updated_tx,
@@ -515,32 +542,24 @@ impl RefundExecutionService {
         tx: &RefundTransaction,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let updated_tx = self
-            .refund_txs
-            .update_status(
-                tx.id,
-                RefundTxStatus::Pending,
-                None,
-                None,
-                true,
-                Some(Utc::now()),
-            )
+            .transition_tx_and_case(TxCaseTransition {
+                trace_id: &cmd.trace_id,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                case_id: case.id,
+                tx_id: tx.id,
+                next_tx_status: RefundTxStatus::Pending,
+                failure_reason: None,
+                increment_attempt: true,
+                reconciled_at: Some(Utc::now()),
+                next_case_status: RefundCaseStatus::RefundExecuting,
+                audit_action: "REFUND_RECONCILED_NOT_FOUND_SAFE_TO_RETRY",
+                audit_payload: json!({
+                    "tx_id": tx.id,
+                    "provider_idempotency_key": tx.provider_idempotency_key,
+                }),
+            })
             .await?;
-        let fresh_case = load_case(&self.cases, case.id).await?;
-        transition_case_if_allowed(&self.cases, &fresh_case, RefundCaseStatus::RefundExecuting)
-            .await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &fresh_case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_RECONCILED_NOT_FOUND_SAFE_TO_RETRY",
-            json!({
-                "tx_id": updated_tx.id,
-                "provider_idempotency_key": updated_tx.provider_idempotency_key,
-            }),
-        )
-        .await;
 
         Ok(ReconcileRefundOutcome::NotFoundSafeToRetry {
             tx: updated_tx,
@@ -556,36 +575,24 @@ impl RefundExecutionService {
         reason: String,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let updated_tx = self
-            .refund_txs
-            .update_status(
-                tx.id,
-                RefundTxStatus::Failed,
-                None,
-                Some(reason.clone()),
-                false,
-                Some(Utc::now()),
-            )
+            .transition_tx_and_case(TxCaseTransition {
+                trace_id: &cmd.trace_id,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                case_id: case.id,
+                tx_id: tx.id,
+                next_tx_status: RefundTxStatus::Failed,
+                failure_reason: Some(reason.clone()),
+                increment_attempt: false,
+                reconciled_at: Some(Utc::now()),
+                next_case_status: RefundCaseStatus::FailedManualReview,
+                audit_action: "REFUND_RECONCILED_CONFIRMED_FAILED",
+                audit_payload: json!({
+                    "tx_id": tx.id,
+                    "reason": reason,
+                }),
+            })
             .await?;
-        let fresh_case = load_case(&self.cases, case.id).await?;
-        transition_case_if_allowed(
-            &self.cases,
-            &fresh_case,
-            RefundCaseStatus::FailedManualReview,
-        )
-        .await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &fresh_case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_RECONCILED_CONFIRMED_FAILED",
-            json!({
-                "tx_id": updated_tx.id,
-                "reason": reason,
-            }),
-        )
-        .await;
 
         Ok(ReconcileRefundOutcome::ConfirmedFailed {
             tx: updated_tx,

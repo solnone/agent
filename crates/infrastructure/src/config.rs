@@ -2,6 +2,7 @@
 
 use std::env;
 
+use domain::RefundPolicyConfig;
 use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 
@@ -66,6 +67,47 @@ pub enum ConfigError {
     InsecureConfig { key: &'static str, reason: String },
 }
 
+/// Visibility toggles for non-business operational endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationalEndpointsConfig {
+    /// Exposes `/swagger-ui` and `/api-docs/openapi.json`.
+    pub swagger_ui: bool,
+    /// Exposes `/metrics` Prometheus scrape endpoint.
+    pub metrics: bool,
+    /// Exposes `/ops` lightweight HITL dashboard.
+    pub ops_dashboard: bool,
+}
+
+impl OperationalEndpointsConfig {
+    /// Returns environment-appropriate defaults (enabled in development, disabled in production).
+    pub const fn for_environment(app_env: AppEnvironment) -> Self {
+        let enabled = !matches!(app_env, AppEnvironment::Production);
+        Self {
+            swagger_ui: enabled,
+            metrics: enabled,
+            ops_dashboard: enabled,
+        }
+    }
+
+    /// Enables all operational endpoints (convenient for local/test routers).
+    pub const fn all_enabled() -> Self {
+        Self {
+            swagger_ui: true,
+            metrics: true,
+            ops_dashboard: true,
+        }
+    }
+
+    /// Disables all operational endpoints (strict production default).
+    pub const fn all_disabled() -> Self {
+        Self {
+            swagger_ui: false,
+            metrics: false,
+            ops_dashboard: false,
+        }
+    }
+}
+
 /// Centralized configuration shared across API and Temporal Worker binaries.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -91,6 +133,8 @@ pub struct AppConfig {
     pub payment_gateway_base_url: Option<String>,
     pub payment_gateway_api_key: Option<SecretString>,
     pub enable_line_simulator: bool,
+    pub operational_endpoints: OperationalEndpointsConfig,
+    pub refund_policy: RefundPolicyConfig,
     pub cors_allowed_origins: Vec<String>,
     pub log_format: LogFormat,
 }
@@ -153,6 +197,8 @@ impl AppConfig {
             "ENABLE_LINE_SIMULATOR",
             app_env != AppEnvironment::Production,
         )?;
+        let operational_endpoints = parse_operational_endpoints(&get, app_env)?;
+        let refund_policy = parse_refund_policy(&get)?;
         let cors_allowed_origins: Vec<String> =
             env_or_default(&get, "CORS_ALLOWED_ORIGINS", "http://localhost:3000")
                 .split(',')
@@ -185,6 +231,8 @@ impl AppConfig {
             payment_gateway_base_url,
             payment_gateway_api_key,
             enable_line_simulator,
+            operational_endpoints,
+            refund_policy,
             cors_allowed_origins,
             log_format,
         };
@@ -194,6 +242,8 @@ impl AppConfig {
 
     /// Enforces baseline secret length and strict production security invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_refund_policy(&self.refund_policy)?;
+
         if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
             return Err(ConfigError::InsecureConfig {
                 key: "JWT_SECRET",
@@ -367,6 +417,126 @@ where
     }
 }
 
+fn parse_i64_env<F>(get: &F, key: &'static str, default: i64) -> Result<i64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<i64>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid integer '{raw}'"),
+        }),
+    }
+}
+
+fn parse_u32_env<F>(get: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+fn parse_operational_endpoints<F>(
+    get: &F,
+    app_env: AppEnvironment,
+) -> Result<OperationalEndpointsConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let defaults = OperationalEndpointsConfig::for_environment(app_env);
+    Ok(OperationalEndpointsConfig {
+        swagger_ui: parse_bool_env(get, "ENABLE_SWAGGER_UI", defaults.swagger_ui)?,
+        metrics: parse_bool_env(get, "ENABLE_METRICS_ENDPOINT", defaults.metrics)?,
+        ops_dashboard: parse_bool_env(get, "ENABLE_OPS_DASHBOARD", defaults.ops_dashboard)?,
+    })
+}
+
+fn parse_refund_policy<F>(get: &F) -> Result<RefundPolicyConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_policy = RefundPolicyConfig::default();
+    Ok(RefundPolicyConfig {
+        refund_window_days: parse_i64_env(
+            get,
+            "REFUND_WINDOW_DAYS",
+            default_policy.refund_window_days,
+        )?,
+        human_review_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_HUMAN_REVIEW_THRESHOLD_TWD",
+            default_policy.human_review_threshold_minor,
+        )?,
+        finance_approval_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+            default_policy.finance_approval_threshold_minor,
+        )?,
+        usd_human_review_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS",
+            default_policy.usd_human_review_threshold_minor,
+        )?,
+        usd_finance_approval_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS",
+            default_policy.usd_finance_approval_threshold_minor,
+        )?,
+        frequent_refund_threshold: parse_u32_env(
+            get,
+            "REFUND_FREQUENT_THRESHOLD",
+            default_policy.frequent_refund_threshold,
+        )?,
+    })
+}
+
+fn validate_refund_policy(policy: &RefundPolicyConfig) -> Result<(), ConfigError> {
+    if policy.refund_window_days <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_WINDOW_DAYS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.human_review_threshold_minor <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_HUMAN_REVIEW_THRESHOLD_TWD",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.finance_approval_threshold_minor < policy.human_review_threshold_minor {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+            reason: "must be >= REFUND_HUMAN_REVIEW_THRESHOLD_TWD".to_owned(),
+        });
+    }
+    if policy.usd_human_review_threshold_minor <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.usd_finance_approval_threshold_minor < policy.usd_human_review_threshold_minor {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS",
+            reason: "must be >= REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS".to_owned(),
+        });
+    }
+    if policy.frequent_refund_threshold == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FREQUENT_THRESHOLD",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +670,56 @@ mod tests {
 
         cfg.gemini_api_key = Some(SecretString::from("gemini-key"));
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn production_defaults_disable_ops_swagger_and_metrics_endpoints() {
+        let prod_cfg = AppConfig::from_lookup(|key| match key {
+            "APP_ENV" => Some("production".to_owned()),
+            "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+            "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            prod_cfg.operational_endpoints,
+            OperationalEndpointsConfig::all_disabled()
+        );
+    }
+
+    #[test]
+    fn refund_policy_can_be_configured_and_validated_via_env() {
+        let cfg = AppConfig::from_lookup(|key| match key {
+            "REFUND_WINDOW_DAYS" => Some("30".to_owned()),
+            "REFUND_HUMAN_REVIEW_THRESHOLD_TWD" => Some("5000".to_owned()),
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD" => Some("25000".to_owned()),
+            "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS" => Some("15000".to_owned()),
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS" => Some("80000".to_owned()),
+            "REFUND_FREQUENT_THRESHOLD" => Some("5".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.refund_policy.refund_window_days, 30);
+        assert_eq!(cfg.refund_policy.human_review_threshold_minor, 5000);
+        assert_eq!(cfg.refund_policy.finance_approval_threshold_minor, 25000);
+        assert_eq!(cfg.refund_policy.usd_human_review_threshold_minor, 15000);
+        assert_eq!(
+            cfg.refund_policy.usd_finance_approval_threshold_minor,
+            80000
+        );
+        assert_eq!(cfg.refund_policy.frequent_refund_threshold, 5);
+
+        let invalid = AppConfig::from_lookup(|key| match key {
+            "REFUND_HUMAN_REVIEW_THRESHOLD_TWD" => Some("10000".to_owned()),
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD" => Some("5000".to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            invalid,
+            Err(ConfigError::InvalidValue {
+                key: "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+                ..
+            })
+        ));
     }
 }

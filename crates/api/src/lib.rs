@@ -43,8 +43,6 @@ pub fn build_router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/healthz", get(health::healthz))
         .route("/readyz", get(health::readyz))
-        .route("/metrics", get(health::metrics))
-        .route("/ops", get(ops::ops_dashboard))
         .route("/webhooks/line", post(webhooks::line_webhook))
         .route("/api/v1/auth/login", post(auth::login))
         .route(
@@ -80,6 +78,14 @@ pub fn build_router(state: AppState) -> Router {
             get(cases_audit::verify_audit_logs),
         );
 
+    if state.operational_endpoints.metrics {
+        router = router.route("/metrics", get(health::metrics));
+    }
+
+    if state.operational_endpoints.ops_dashboard {
+        router = router.route("/ops", get(ops::ops_dashboard));
+    }
+
     if state.enable_line_simulator {
         router = router.route(
             "/dev/line-simulator/send",
@@ -87,15 +93,17 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
 
-    let mut openapi = ApiDoc::openapi();
-    if !state.enable_line_simulator {
-        openapi.paths.paths.remove("/dev/line-simulator/send");
+    if state.operational_endpoints.swagger_ui {
+        let mut openapi = ApiDoc::openapi();
+        if !state.enable_line_simulator {
+            openapi.paths.paths.remove("/dev/line-simulator/send");
+        }
+        router = router.merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi));
     }
 
     let cors = build_cors_layer(&state.cors_allowed_origins);
 
     router
-        .merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi))
         .route_layer(from_fn(record_http_metrics))
         .layer(from_fn(request_timeout))
         .layer(from_fn(trace_and_security_headers))

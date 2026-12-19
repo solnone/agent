@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use agent::build_refund_agent;
 use anyhow::Context;
-use domain::{LineNotifier, RefundPolicyConfig};
+use domain::LineNotifier;
 use infrastructure::{
     AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
     PgApprovalTaskRepository, PgAuditLogRepository, PgOrderRepository, PgRefundCaseRepository,
@@ -44,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
     let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
     let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
     let audit_logs = Arc::new(PgAuditLogRepository::new(db));
-    let policy = RefundPolicyConfig::default();
+    let policy = config.refund_policy.clone();
 
     let agent = build_refund_agent(
         &config,

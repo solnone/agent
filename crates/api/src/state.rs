@@ -11,7 +11,7 @@ use infrastructure::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryIdempotencyStore,
     InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
     InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService, MockPaymentGateway,
-    RefundExecutionService,
+    OperationalEndpointsConfig, RefundExecutionService,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -38,6 +38,7 @@ pub struct AppState {
     pub policy: RefundPolicyConfig,
     pub line_channel_secret: SecretString,
     pub enable_line_simulator: bool,
+    pub operational_endpoints: OperationalEndpointsConfig,
     pub cors_allowed_origins: Vec<String>,
     pub login_rate_limiter: LoginRateLimiter,
     pub metrics_handle: Option<PrometheusHandle>,
@@ -96,6 +97,7 @@ impl AppState {
             policy: RefundPolicyConfig::default(),
             line_channel_secret: SecretString::from(line_channel_secret.to_owned()),
             enable_line_simulator,
+            operational_endpoints: OperationalEndpointsConfig::all_enabled(),
             cors_allowed_origins: vec!["http://localhost:3000".to_owned()],
             login_rate_limiter: LoginRateLimiter::default(),
             metrics_handle: None,

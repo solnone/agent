@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -19,10 +20,14 @@ use uuid::Uuid;
 use crate::{error::ApiError, state::AppState};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
+const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const MAX_TRACE_ID_LEN: usize = 128;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_LOGIN_MAX_ATTEMPTS: u32 = 30;
 const DEFAULT_LOGIN_WINDOW_SECS: u64 = 60;
+const MAX_RATE_LIMIT_BUCKETS: usize = 1_024;
+const IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
 
 fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
     headers
@@ -31,6 +36,30 @@ fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= MAX_TRACE_ID_LEN)
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned)
+}
+
+/// Extracts the client IP address from valid forwarding headers, falling back to `peer_ip`.
+pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
+    if let Some(ip) = headers
+        .get(&X_FORWARDED_FOR)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+
+    if let Some(ip) = headers
+        .get(&X_REAL_IP)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+    {
+        return ip.to_string();
+    }
+
+    peer_ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
 }
 
 /// Request trace identifier extracted from `x-request-id` or generated per request.
@@ -251,11 +280,61 @@ impl LoginRateLimiter {
         let Ok(mut guard) = self.buckets.lock() else {
             return Ok(());
         };
-        if guard.len() >= 1024 {
-            guard.retain(|_, b| now.saturating_duration_since(b.window_start) < self.window);
-        }
+        self.prune_expired_buckets(&mut guard, now);
 
-        let bucket = guard.entry(key.to_owned()).or_insert(RateBucket {
+        self.check_bucket(&guard, key, self.max_attempts, now)?;
+        self.record_bucket(&mut guard, key, now);
+        Ok(())
+    }
+
+    /// Applies composite rate limiting on both `(client_ip, email)` and `client_ip`
+    /// (`3 * max_attempts`) without incrementing either bucket when a request is rejected.
+    pub fn check_and_record_login(&self, client_ip: &str, email: &str) -> Result<(), u64> {
+        let ip = client_ip.trim();
+        let normalized_email = email.trim().to_ascii_lowercase();
+        let pair_key = format!("pair:{ip}:{normalized_email}");
+        let ip_key = format!("ip:{ip}");
+        let ip_limit = self.max_attempts.saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
+
+        let now = Instant::now();
+        let Ok(mut guard) = self.buckets.lock() else {
+            return Ok(());
+        };
+        self.prune_expired_buckets(&mut guard, now);
+
+        self.check_bucket(&guard, &pair_key, self.max_attempts, now)?;
+        self.check_bucket(&guard, &ip_key, ip_limit, now)?;
+
+        self.record_bucket(&mut guard, &pair_key, now);
+        self.record_bucket(&mut guard, &ip_key, now);
+        Ok(())
+    }
+
+    fn prune_expired_buckets(&self, buckets: &mut HashMap<String, RateBucket>, now: Instant) {
+        if buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
+            buckets.retain(|_, b| now.saturating_duration_since(b.window_start) < self.window);
+        }
+    }
+
+    fn check_bucket(
+        &self,
+        buckets: &HashMap<String, RateBucket>,
+        key: &str,
+        limit: u32,
+        now: Instant,
+    ) -> Result<(), u64> {
+        if let Some(bucket) = buckets.get(key) {
+            let elapsed = now.saturating_duration_since(bucket.window_start);
+            if elapsed < self.window && bucket.count >= limit {
+                let remaining = self.window.saturating_sub(elapsed).as_secs().max(1);
+                return Err(remaining);
+            }
+        }
+        Ok(())
+    }
+
+    fn record_bucket(&self, buckets: &mut HashMap<String, RateBucket>, key: &str, now: Instant) {
+        let bucket = buckets.entry(key.to_owned()).or_insert(RateBucket {
             count: 0,
             window_start: now,
         });
@@ -263,16 +342,9 @@ impl LoginRateLimiter {
         if elapsed >= self.window {
             bucket.count = 1;
             bucket.window_start = now;
-            return Ok(());
+        } else {
+            bucket.count += 1;
         }
-
-        if bucket.count >= self.max_attempts {
-            let remaining = self.window.saturating_sub(elapsed).as_secs().max(1);
-            return Err(remaining);
-        }
-
-        bucket.count += 1;
-        Ok(())
     }
 }
 
@@ -437,5 +509,70 @@ mod tests {
         let generated = extract_or_generate_trace_id(&headers);
         assert_ne!(generated, oversized);
         assert!(Uuid::parse_str(&generated).is_ok());
+    }
+
+    #[test]
+    fn extract_client_ip_prefers_valid_forwarded_headers_then_peer_ip() {
+        let peer: IpAddr = "192.0.2.50".parse().unwrap();
+
+        // Valid x-forwarded-for list takes the first IP.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            X_FORWARDED_FOR,
+            HeaderValue::from_static(" 203.0.113.10 , 10.0.0.1 "),
+        );
+        headers.insert(X_REAL_IP, HeaderValue::from_static("198.51.100.7"));
+        assert_eq!(extract_client_ip(&headers, Some(peer)), "203.0.113.10");
+
+        // Invalid x-forwarded-for falls back to valid x-real-ip.
+        headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("not-an-ip"));
+        assert_eq!(extract_client_ip(&headers, Some(peer)), "198.51.100.7");
+
+        // Invalid forwarding headers fall back to peer_ip.
+        headers.insert(X_REAL_IP, HeaderValue::from_static("also-invalid"));
+        assert_eq!(extract_client_ip(&headers, Some(peer)), "192.0.2.50");
+
+        // No headers and no peer_ip falls back to "unknown".
+        assert_eq!(extract_client_ip(&HeaderMap::new(), None), "unknown");
+    }
+
+    #[test]
+    fn login_rate_limiter_composite_isolates_ips_and_blocks_ip_stuffing() {
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+
+        // 2 attempts for (10.0.0.1, alice@example.com) pass, 3rd is blocked.
+        assert!(
+            limiter
+                .check_and_record_login("10.0.0.1", "alice@example.com")
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record_login("10.0.0.1", "alice@example.com")
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record_login("10.0.0.1", "alice@example.com")
+                .is_err()
+        );
+
+        // Same email from a different IP is unaffected.
+        assert!(
+            limiter
+                .check_and_record_login("10.0.0.2", "alice@example.com")
+                .is_ok()
+        );
+
+        // Credential stuffing from 10.0.0.3 hits ip limit (2 * 3 = 6 total).
+        for email in ["u1@example.com", "u2@example.com", "u3@example.com"] {
+            assert!(limiter.check_and_record_login("10.0.0.3", email).is_ok());
+            assert!(limiter.check_and_record_login("10.0.0.3", email).is_ok());
+        }
+        assert!(
+            limiter
+                .check_and_record_login("10.0.0.3", "u4@example.com")
+                .is_err()
+        );
     }
 }

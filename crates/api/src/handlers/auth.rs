@@ -1,8 +1,12 @@
 //! Operator and service-account authentication endpoint.
 
-use std::{fmt, sync::OnceLock};
+use std::{fmt, net::SocketAddr, sync::OnceLock};
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+};
 use domain::NewAuditLog;
 use infrastructure::PasswordService;
 use secrecy::SecretString;
@@ -14,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     handlers::common::{actor_type_for_role, append_audit_logged},
-    middleware::TraceId,
+    middleware::{TraceId, extract_client_ip},
     state::AppState,
 };
 
@@ -75,10 +79,19 @@ fn dummy_password_hash() -> &'static str {
 pub async fn login(
     State(state): State<AppState>,
     TraceId(trace_id): TraceId,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let normalized_email = req.email.trim().to_ascii_lowercase();
-    if let Err(retry_after) = state.login_rate_limiter.check_and_record(&normalized_email) {
+    let client_ip = extract_client_ip(
+        &headers,
+        connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
+    );
+    if let Err(retry_after) = state
+        .login_rate_limiter
+        .check_and_record_login(&client_ip, &normalized_email)
+    {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",

@@ -1435,3 +1435,129 @@ async fn approvals_idempotency_is_isolated_by_actor() {
     .unwrap();
     assert_eq!(second_approved_status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn operational_endpoints_can_be_disabled_in_production() {
+    let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    ctx.state.operational_endpoints = infrastructure::OperationalEndpointsConfig::all_disabled();
+    let router = build_router(ctx.state);
+
+    for disabled_uri in ["/swagger-ui", "/api-docs/openapi.json", "/metrics", "/ops"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(disabled_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "expected 404 for disabled endpoint {disabled_uri}"
+        );
+    }
+
+    for enabled_uri in ["/healthz", "/readyz"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(enabled_uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "expected 200 for enabled probe {enabled_uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn readyz_returns_503_when_workflow_engine_unhealthy() {
+    let (ctx, router) = setup_app(false).unwrap();
+
+    ctx.workflow_dispatcher
+        .set_health_error(Some("temporal unreachable".to_owned()));
+    let unhealthy = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unhealthy.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    ctx.workflow_dispatcher.set_health_error(None);
+    let healthy = router
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(healthy.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
+    let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    ctx.state.login_rate_limiter =
+        api::middleware::LoginRateLimiter::new(2, std::time::Duration::from_secs(60));
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let router = build_router(ctx.state);
+
+    for attempt in 0..2 {
+        let (st, _, _) = send_json(
+            &router,
+            Method::POST,
+            "/api/v1/auth/login",
+            None,
+            &[("x-forwarded-for", "203.0.113.10")],
+            Some(json!({ "email": "reviewer@example.com", "password": "wrong-password" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            st,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} should return 401"
+        );
+    }
+
+    let (limited_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[("x-forwarded-for", "203.0.113.10")],
+        Some(json!({ "email": "reviewer@example.com", "password": "wrong-password" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limited_st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Same account from a different IP must not be locked out.
+    let (other_ip_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[("x-forwarded-for", "203.0.113.11")],
+        Some(json!({ "email": "reviewer@example.com", "password": "Reviewer123!" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other_ip_st, StatusCode::OK);
+}

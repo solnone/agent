@@ -1,6 +1,6 @@
 //! Binary entrypoint for the Axum Business API server.
 
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
 use api::{
@@ -8,7 +8,7 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::{IdempotencyStore, RefundPolicyConfig};
+use domain::IdempotencyStore;
 use infrastructure::{
     AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
     PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
@@ -91,9 +91,10 @@ async fn main() -> anyhow::Result<()> {
         payment_gateway,
         workflow_dispatcher,
         jwt_service,
-        policy: RefundPolicyConfig::default(),
+        policy: config.refund_policy,
         line_channel_secret: config.line_channel_secret,
         enable_line_simulator: config.enable_line_simulator,
+        operational_endpoints: config.operational_endpoints,
         cors_allowed_origins: config.cors_allowed_origins,
         login_rate_limiter: LoginRateLimiter::default(),
         metrics_handle: Some(metrics_handle),
@@ -106,10 +107,13 @@ async fn main() -> anyhow::Result<()> {
 
     info!(bind_addr = %config.api_bind_addr, "refund-api server listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("refund-api server exited with error")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("refund-api server exited with error")?;
 
     let _ = gc_shutdown_tx.send(true);
     let _ = gc_task.await;

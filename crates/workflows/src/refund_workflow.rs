@@ -181,12 +181,14 @@ impl RefundWorkflow {
                 EligibilityOutcome::Ineligible { reason, .. } => {
                     return finish_with_notification(
                         ctx,
-                        RefundCaseStatus::AutoRejected,
-                        Some(eval.case_id),
-                        Some(eval.order_no.clone()),
-                        None,
-                        &eval.customer_message,
-                        reason.clone(),
+                        WorkflowCompletion {
+                            phase: RefundCaseStatus::AutoRejected,
+                            case_id: Some(eval.case_id),
+                            order_no: Some(eval.order_no.clone()),
+                            provider_tx_id: None,
+                            customer_message: &eval.customer_message,
+                            summary: reason.clone(),
+                        },
                     )
                     .await;
                 }
@@ -207,12 +209,14 @@ impl RefundWorkflow {
                             );
                             return finish_with_notification(
                                 ctx,
-                                RefundCaseStatus::HumanRejected,
-                                Some(eval.case_id),
-                                Some(eval.order_no),
-                                None,
-                                &msg,
-                                summary,
+                                WorkflowCompletion {
+                                    phase: RefundCaseStatus::HumanRejected,
+                                    case_id: Some(eval.case_id),
+                                    order_no: Some(eval.order_no),
+                                    provider_tx_id: None,
+                                    customer_message: &msg,
+                                    summary,
+                                },
                             )
                             .await;
                         }
@@ -247,12 +251,14 @@ impl RefundWorkflow {
                             );
                             return finish_with_notification(
                                 ctx,
-                                RefundCaseStatus::FailedManualReview,
-                                Some(eval.case_id),
-                                Some(eval.order_no),
-                                None,
-                                &msg,
-                                reason.to_owned(),
+                                WorkflowCompletion {
+                                    phase: RefundCaseStatus::FailedManualReview,
+                                    case_id: Some(eval.case_id),
+                                    order_no: Some(eval.order_no),
+                                    provider_tx_id: None,
+                                    customer_message: &msg,
+                                    summary: reason.to_owned(),
+                                },
                             )
                             .await;
                         }
@@ -282,6 +288,39 @@ enum HumanStepOutcome {
     EscalationTimedOut,
 }
 
+struct WorkflowCompletion<'a> {
+    phase: RefundCaseStatus,
+    case_id: Option<Uuid>,
+    order_no: Option<String>,
+    provider_tx_id: Option<String>,
+    customer_message: &'a str,
+    summary: String,
+}
+
+async fn expire_clarification_session(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    reason: &str,
+    customer_message: &str,
+) -> WorkflowResult<IntentLoopOutcome> {
+    let (case_id, order_no) = ctx.state(|s| (s.case_id, s.order_no.clone()));
+    if let Some(cid) = case_id {
+        mark_case_terminal(ctx, cid, RefundCaseStatus::Expired, reason).await?;
+    }
+    let out = finish_with_notification(
+        ctx,
+        WorkflowCompletion {
+            phase: RefundCaseStatus::Expired,
+            case_id,
+            order_no,
+            provider_tx_id: None,
+            customer_message,
+            summary: reason.to_owned(),
+        },
+    )
+    .await?;
+    Ok(IntentLoopOutcome::Finished(out))
+}
+
 async fn collect_and_analyze_intent(
     ctx: &mut WorkflowContext<RefundWorkflow>,
 ) -> WorkflowResult<IntentLoopOutcome> {
@@ -290,43 +329,23 @@ async fn collect_and_analyze_intent(
     loop {
         let turns = ctx.state(|s| s.clarification_turns);
         if turns >= timings.max_clarification_turns {
-            let (case_id, order_no) = ctx.state(|s| (s.case_id, s.order_no.clone()));
-            let reason = "maximum clarification turns exceeded".to_owned();
-            if let Some(cid) = case_id {
-                mark_case_terminal(ctx, cid, RefundCaseStatus::Expired, &reason).await?;
-            }
-            let out = finish_with_notification(
+            return expire_clarification_session(
                 ctx,
-                RefundCaseStatus::Expired,
-                case_id,
-                order_no,
-                None,
+                "maximum clarification turns exceeded",
                 "本次退款諮詢次數已達上限，案件已關閉；若仍需協助請重新發起對話。",
-                reason,
             )
-            .await?;
-            return Ok(IntentLoopOutcome::Finished(out));
+            .await;
         }
 
         let Some(signal) =
             wait_next_customer_message(ctx, timings.clarification_timeout_secs).await?
         else {
-            let (case_id, order_no) = ctx.state(|s| (s.case_id, s.order_no.clone()));
-            let reason = "customer clarification timeout".to_owned();
-            if let Some(cid) = case_id {
-                mark_case_terminal(ctx, cid, RefundCaseStatus::Expired, &reason).await?;
-            }
-            let out = finish_with_notification(
+            return expire_clarification_session(
                 ctx,
-                RefundCaseStatus::Expired,
-                case_id,
-                order_no,
-                None,
+                "customer clarification timeout",
                 "等待補充資料逾時，本次退款申請已自動關閉。",
-                reason,
             )
-            .await?;
-            return Ok(IntentLoopOutcome::Finished(out));
+            .await;
         };
 
         let analysis_input = ctx.state_mut(|s| {
@@ -594,12 +613,14 @@ async fn execute_and_reconcile_refund(
                 );
                 return finish_with_notification(
                     ctx,
-                    RefundCaseStatus::Refunded,
-                    Some(eval.case_id),
-                    Some(eval.order_no.clone()),
-                    Some(provider_tx_id),
-                    &msg,
-                    "refund executed".to_owned(),
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::Refunded,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: Some(provider_tx_id),
+                        customer_message: &msg,
+                        summary: "refund executed".to_owned(),
+                    },
                 )
                 .await;
             }
@@ -610,12 +631,14 @@ async fn execute_and_reconcile_refund(
                 );
                 return finish_with_notification(
                     ctx,
-                    RefundCaseStatus::FailedManualReview,
-                    Some(eval.case_id),
-                    Some(eval.order_no.clone()),
-                    None,
-                    &msg,
-                    reason,
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::FailedManualReview,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: None,
+                        customer_message: &msg,
+                        summary: reason,
+                    },
                 )
                 .await;
             }
@@ -642,12 +665,14 @@ async fn execute_and_reconcile_refund(
     );
     finish_with_notification(
         ctx,
-        RefundCaseStatus::FailedManualReview,
-        Some(eval.case_id),
-        Some(eval.order_no.clone()),
-        None,
-        &msg,
-        reason.to_owned(),
+        WorkflowCompletion {
+            phase: RefundCaseStatus::FailedManualReview,
+            case_id: Some(eval.case_id),
+            order_no: Some(eval.order_no.clone()),
+            provider_tx_id: None,
+            customer_message: &msg,
+            summary: reason.to_owned(),
+        },
     )
     .await
 }
@@ -690,12 +715,14 @@ async fn reconcile_after_timeout(
             Ok(Some(
                 finish_with_notification(
                     ctx,
-                    RefundCaseStatus::Refunded,
-                    Some(eval.case_id),
-                    Some(eval.order_no.clone()),
-                    Some(provider_tx_id),
-                    &msg,
-                    "confirmed succeeded via reconciliation".to_owned(),
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::Refunded,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: Some(provider_tx_id),
+                        customer_message: &msg,
+                        summary: "confirmed succeeded via reconciliation".to_owned(),
+                    },
                 )
                 .await?,
             ))
@@ -708,12 +735,14 @@ async fn reconcile_after_timeout(
             Ok(Some(
                 finish_with_notification(
                     ctx,
-                    RefundCaseStatus::FailedManualReview,
-                    Some(eval.case_id),
-                    Some(eval.order_no.clone()),
-                    None,
-                    &msg,
-                    reason,
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::FailedManualReview,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: None,
+                        customer_message: &msg,
+                        summary: reason,
+                    },
                 )
                 .await?,
             ))
@@ -724,31 +753,27 @@ async fn reconcile_after_timeout(
 
 async fn finish_with_notification(
     ctx: &mut WorkflowContext<RefundWorkflow>,
-    phase: RefundCaseStatus,
-    case_id: Option<Uuid>,
-    order_no: Option<String>,
-    provider_tx_id: Option<String>,
-    customer_message: &str,
-    summary: String,
+    completion: WorkflowCompletion<'_>,
 ) -> WorkflowResult<RefundWorkflowOutput> {
     let has_queued = ctx.state_mut(|s| {
-        s.phase = phase;
+        s.phase = completion.phase;
         !s.pending_messages.is_empty()
     });
     let final_message = if has_queued {
         format!(
-            "{customer_message}\n\n（提醒：您剛才傳送的新訊息尚未進入本案處理，請重新發送一次訊息即可開啟新案件。）"
+            "{}\n\n（提醒：您剛才傳送的新訊息尚未進入本案處理，請重新發送一次訊息即可開啟新案件。）",
+            completion.customer_message
         )
     } else {
-        customer_message.to_owned()
+        completion.customer_message.to_owned()
     };
     notify_customer(ctx, &final_message).await?;
     Ok(RefundWorkflowOutput {
-        final_status: phase,
-        case_id,
-        order_no,
-        provider_tx_id,
-        summary,
+        final_status: completion.phase,
+        case_id: completion.case_id,
+        order_no: completion.order_no,
+        provider_tx_id: completion.provider_tx_id,
+        summary: completion.summary,
     })
 }
 

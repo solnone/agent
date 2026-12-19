@@ -24,7 +24,8 @@ pub use auth::{
     compute_line_signature, verify_line_signature,
 };
 pub use config::{
-    AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat, PaymentGatewayKind,
+    AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat, OperationalEndpointsConfig,
+    PaymentGatewayKind,
 };
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};

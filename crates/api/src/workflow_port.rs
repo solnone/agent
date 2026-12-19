@@ -1,12 +1,15 @@
 //! Workflow engine dispatch port decoupling HTTP ingress from `Temporal` implementation.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use domain::{ApprovalDecisionKind, DomainError};
 use temporalio_client::{
-    Client, WorkflowExecuteUpdateOptions, WorkflowIdReusePolicy, WorkflowQueryOptions,
-    WorkflowStartOptions,
+    Client, WorkflowCountOptions, WorkflowExecuteUpdateOptions, WorkflowIdReusePolicy,
+    WorkflowQueryOptions, WorkflowStartOptions,
     errors::{WorkflowQueryError, WorkflowUpdateError},
 };
 use uuid::Uuid;
@@ -42,7 +45,12 @@ pub trait WorkflowDispatcher: Send + Sync {
         &self,
         workflow_id: &str,
     ) -> Result<Option<WorkflowStatusSnapshot>, DomainError>;
+
+    /// Verifies that the backing workflow engine is reachable and ready to accept requests.
+    async fn check_health(&self) -> Result<(), DomainError>;
 }
+
+const TEMPORAL_HEALTH_CHECK_TIMEOUT_SECS: u64 = 3;
 
 /// Live `Temporal` implementation of [`WorkflowDispatcher`].
 #[derive(Clone)]
@@ -173,6 +181,22 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             ))),
         }
     }
+
+    async fn check_health(&self) -> Result<(), DomainError> {
+        tokio::time::timeout(
+            Duration::from_secs(TEMPORAL_HEALTH_CHECK_TIMEOUT_SECS),
+            self.client
+                .count_workflows("", WorkflowCountOptions::default()),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::Infrastructure(format!(
+                "Temporal health check timed out after {TEMPORAL_HEALTH_CHECK_TIMEOUT_SECS}s"
+            ))
+        })?
+        .map(|_| ())
+        .map_err(|err| DomainError::Infrastructure(format!("Temporal health check failed: {err}")))
+    }
 }
 
 /// Recorded workflow message dispatch event for tests and local non-Temporal operation.
@@ -200,12 +224,20 @@ pub struct DispatchedHumanDecision {
 pub struct RecordingWorkflowDispatcher {
     messages: Arc<Mutex<Vec<DispatchedLineMessage>>>,
     decisions: Arc<Mutex<Vec<DispatchedHumanDecision>>>,
+    health_error: Arc<Mutex<Option<String>>>,
 }
 
 impl RecordingWorkflowDispatcher {
     /// Creates an empty recording dispatcher.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures a synthetic health error returned by `check_health` for readiness failure tests.
+    pub fn set_health_error(&self, err: Option<String>) {
+        if let Ok(mut guard) = self.health_error.lock() {
+            *guard = err;
+        }
     }
 
     /// Returns all recorded LINE message dispatches.
@@ -272,5 +304,15 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
         _workflow_id: &str,
     ) -> Result<Option<WorkflowStatusSnapshot>, DomainError> {
         Ok(None)
+    }
+
+    async fn check_health(&self) -> Result<(), DomainError> {
+        let guard = self.health_error.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
+        })?;
+        match guard.as_deref() {
+            Some(msg) => Err(DomainError::Infrastructure(msg.to_owned())),
+            None => Ok(()),
+        }
     }
 }
