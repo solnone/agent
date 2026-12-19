@@ -179,6 +179,12 @@ pub trait ApprovalTaskRepository: Send + Sync {
         case_id: Uuid,
     ) -> Result<Option<ApprovalTask>, DomainError>;
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError>;
+    /// Lists open approval tasks ordered by SLA deadline ascending with offset pagination.
+    async fn list_pending_paginated(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<ApprovalTask>, DomainError>;
     async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError>;
     async fn record_decision(
         &self,
@@ -311,6 +317,14 @@ pub trait AuditLogRepository: Send + Sync {
         entity_type: &str,
         entity_id: &str,
     ) -> Result<Vec<AuditLogEntry>, DomainError>;
+    /// Lists up to `limit` audit entries for `(entity_type, entity_id)` with `id > after_id` ordered ascending.
+    async fn list_by_entity_after_id(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError>;
     async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError>;
     /// Lists up to `limit` audit entries with `id > after_id` ordered by ascending `id`.
     async fn list_after_id(
@@ -318,6 +332,11 @@ pub trait AuditLogRepository: Send + Sync {
         after_id: i64,
         limit: u64,
     ) -> Result<Vec<AuditLogEntry>, DomainError>;
+    /// Returns the latest `entry_hash` per `shard_id` among entries with `id <= up_to_id`.
+    async fn latest_hashes_up_to(
+        &self,
+        up_to_id: i64,
+    ) -> Result<std::collections::HashMap<i16, String>, DomainError>;
 }
 
 /// External payment gateway port supporting both execution and timeout reconciliation.

@@ -46,76 +46,11 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to run SeaORM database migrations")?;
 
-    let users = Arc::new(PgUserRepository::new(db.clone()));
-    let orders = Arc::new(PgOrderRepository::new(db.clone()));
-    if config.app_env == AppEnvironment::Development {
-        seed_demo_data(users.as_ref(), orders.as_ref())
-            .await
-            .context("failed to seed development demo data")?;
-        info!("development demo users and orders seeded");
-    }
+    let (state, idempotency, rate_limit_store) =
+        build_app_state(config.clone(), db, session_lock_db, metrics_handle).await?;
 
-    let jwt_service =
-        JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
-
-    let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
-
-    let payment_gateway =
-        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
-    let line_content_fetcher =
-        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
-    let attachment_storage =
-        build_attachment_storage(&config).context("failed to initialize attachment storage")?;
-    let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
-    let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
-        PgCustomerSessionLock::new(session_lock_db)
-            .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
-    );
-    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
-    let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
-    let gc_task = spawn_background_gc_task(
-        Arc::clone(&idempotency),
-        Arc::clone(&rate_limit_store),
-        gc_shutdown_rx,
-    );
-
-    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
-        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
-    }
-
-    let state = AppState {
-        users,
-        orders,
-        cases: Arc::new(PgRefundCaseRepository::new(db.clone())),
-        attachments: Arc::new(PgCaseAttachmentRepository::new(db.clone())),
-        attachment_storage,
-        line_content_fetcher,
-        approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
-        refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
-        settlement: Arc::new(
-            PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
-                .with_audit_hmac_key(config.audit_hmac_key.clone()),
-        ),
-        idempotency,
-        session_lock,
-        audit_logs: Arc::new(
-            PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
-                .with_hmac_key(config.audit_hmac_key.clone()),
-        ),
-        audit_hmac_key: config.audit_hmac_key,
-        payment_gateway,
-        workflow_dispatcher,
-        jwt_service,
-        policy: config.refund_policy,
-        line_channel_secret: config.line_channel_secret,
-        enable_line_simulator: config.enable_line_simulator,
-        operational_endpoints: config.operational_endpoints,
-        cors_allowed_origins: config.cors_allowed_origins,
-        trusted_proxy_cidrs: config.trusted_proxy_cidrs,
-        login_rate_limiter,
-        metrics_handle: Some(metrics_handle),
-    };
+    let gc_task = spawn_background_gc_task(idempotency, rate_limit_store, gc_shutdown_rx);
 
     let app = build_router(state);
     let listener = TcpListener::bind(&config.api_bind_addr)
@@ -142,6 +77,79 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-api server shut down cleanly");
     Ok(())
+}
+
+async fn build_app_state(
+    config: AppConfig,
+    db: infrastructure::DatabaseConnection,
+    session_lock_db: infrastructure::DatabaseConnection,
+    metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
+) -> anyhow::Result<(AppState, Arc<dyn IdempotencyStore>, Arc<dyn RateLimitStore>)> {
+    let users = Arc::new(PgUserRepository::new(db.clone()));
+    let orders = Arc::new(PgOrderRepository::new(db.clone()));
+    if config.app_env == AppEnvironment::Development {
+        seed_demo_data(users.as_ref(), orders.as_ref())
+            .await
+            .context("failed to seed development demo data")?;
+        info!("development demo users and orders seeded");
+    }
+
+    let jwt_service =
+        JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
+    let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
+    let payment_gateway =
+        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
+    let line_content_fetcher =
+        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
+    let attachment_storage =
+        build_attachment_storage(&config).context("failed to initialize attachment storage")?;
+    let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
+    let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
+        PgCustomerSessionLock::new(session_lock_db)
+            .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
+    );
+    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
+    let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
+
+    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
+        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
+    }
+
+    let state = AppState {
+        users,
+        orders,
+        cases: Arc::new(PgRefundCaseRepository::new(db.clone())),
+        attachments: Arc::new(PgCaseAttachmentRepository::new(db.clone())),
+        attachment_storage,
+        line_content_fetcher,
+        approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
+        refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
+        settlement: Arc::new(
+            PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
+                .with_audit_hmac_key(config.audit_hmac_key.clone()),
+        ),
+        idempotency: Arc::clone(&idempotency),
+        session_lock,
+        audit_logs: Arc::new(
+            PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
+                .with_hmac_key(config.audit_hmac_key.clone()),
+        ),
+        audit_hmac_key: config.audit_hmac_key,
+        payment_gateway,
+        workflow_dispatcher,
+        jwt_service,
+        policy: config.refund_policy,
+        line_channel_secret: config.line_channel_secret,
+        enable_line_simulator: config.enable_line_simulator,
+        operational_endpoints: config.operational_endpoints,
+        cors_allowed_origins: config.cors_allowed_origins,
+        trusted_proxy_cidrs: config.trusted_proxy_cidrs,
+        login_rate_limiter,
+        metrics_handle: Some(metrics_handle),
+        metrics_bearer_token: config.metrics_bearer_token,
+    };
+
+    Ok((state, idempotency, rate_limit_store))
 }
 
 async fn build_workflow_dispatcher(

@@ -43,6 +43,7 @@ pub struct AppState {
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub login_rate_limiter: LoginRateLimiter,
     pub metrics_handle: Option<PrometheusHandle>,
+    pub metrics_bearer_token: Option<SecretString>,
 }
 
 /// Convenience bundle exposing concrete test doubles backing `AppState::in_memory_for_test`.
@@ -127,6 +128,7 @@ impl AppState {
             trusted_proxy_cidrs: Vec::new(),
             login_rate_limiter: LoginRateLimiter::default(),
             metrics_handle: None,
+            metrics_bearer_token: None,
         };
 
         Ok(InMemoryTestContext {

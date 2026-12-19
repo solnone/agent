@@ -9,12 +9,14 @@ use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
+use infrastructure::verify_bearer_secret;
 use metrics_exporter_prometheus::PrometheusHandle;
 use sea_orm::DatabaseConnection;
+use secrecy::SecretString;
 use serde::Serialize;
 
 /// Backing dependency check used by the worker `/readyz` endpoint.
@@ -50,6 +52,7 @@ pub struct WorkerProbeState {
     pub ready: Arc<AtomicBool>,
     pub readiness: Arc<dyn ReadinessProbe>,
     pub metrics_handle: PrometheusHandle,
+    pub metrics_bearer_token: Option<SecretString>,
 }
 
 #[derive(Serialize)]
@@ -115,7 +118,20 @@ async fn readyz(State(state): State<WorkerProbeState>) -> Response {
         .into_response()
 }
 
-async fn metrics(State(state): State<WorkerProbeState>) -> Response {
+async fn metrics(State(state): State<WorkerProbeState>, headers: HeaderMap) -> Response {
+    if let Some(expected) = state.metrics_bearer_token.as_ref() {
+        let auth_header = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if !verify_bearer_secret(auth_header, expected) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "unauthorized" })),
+            )
+                .into_response();
+        }
+    }
+
     (
         StatusCode::OK,
         [(
@@ -164,6 +180,7 @@ mod tests {
             ready: Arc::new(AtomicBool::new(false)),
             readiness: Arc::new(StubProbe { result: Ok(()) }),
             metrics_handle: recorder.handle(),
+            metrics_bearer_token: None,
         });
 
         let resp = app
@@ -189,6 +206,7 @@ mod tests {
             ready: Arc::clone(&ready),
             readiness: Arc::new(StubProbe { result: Ok(()) }),
             metrics_handle: recorder.handle(),
+            metrics_bearer_token: None,
         });
 
         let resp = ok_app
@@ -225,6 +243,7 @@ mod tests {
                 result: Err("secret-db-password@host".to_owned()),
             }),
             metrics_handle: recorder.handle(),
+            metrics_bearer_token: None,
         });
         let resp = failing_app
             .oneshot(
@@ -254,6 +273,7 @@ mod tests {
             ready: Arc::new(AtomicBool::new(true)),
             readiness: Arc::new(StubProbe { result: Ok(()) }),
             metrics_handle: handle,
+            metrics_bearer_token: None,
         });
 
         let resp = app
@@ -276,5 +296,58 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("llm_calls_total"));
         assert!(body.contains("rig model call"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_enforces_bearer_token_when_configured() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::new(AtomicBool::new(true)),
+            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            metrics_handle: recorder.handle(),
+            metrics_bearer_token: Some(SecretString::from(
+                "worker-metrics-bearer-token-at-least-32-bytes".to_owned(),
+            )),
+        });
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+        let wrong = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        let valid = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer worker-metrics-bearer-token-at-least-32-bytes",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(valid.status(), StatusCode::OK);
     }
 }

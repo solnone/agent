@@ -398,6 +398,14 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
     }
 
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
+        self.list_pending_paginated(u64::MAX, 0).await
+    }
+
+    async fn list_pending_paginated(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<ApprovalTask>, DomainError> {
         let guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
         let mut pending: Vec<ApprovalTask> = guard
             .values()
@@ -405,7 +413,9 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
             .cloned()
             .collect();
         pending.sort_by_key(|a| (a.sla_due_at, a.id));
-        Ok(pending)
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        Ok(pending.into_iter().skip(skip).take(take).collect())
     }
 
     async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError> {
@@ -649,6 +659,23 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
             .collect())
     }
 
+    async fn list_by_entity_after_id(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let max_len = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        Ok(guard
+            .iter()
+            .filter(|e| e.entity_type == entity_type && e.entity_id == entity_id && e.id > after_id)
+            .take(max_len)
+            .cloned()
+            .collect())
+    }
+
     async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
         let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
         let max_len = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -668,6 +695,21 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
             .take(max_len)
             .cloned()
             .collect())
+    }
+
+    async fn latest_hashes_up_to(
+        &self,
+        up_to_id: i64,
+    ) -> Result<HashMap<i16, String>, DomainError> {
+        if up_to_id <= 0 {
+            return Ok(HashMap::new());
+        }
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let mut anchors = HashMap::new();
+        for entry in guard.iter().filter(|e| e.id <= up_to_id) {
+            anchors.insert(entry.shard_id, entry.entry_hash.clone());
+        }
+        Ok(anchors)
     }
 }
 

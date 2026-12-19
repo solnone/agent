@@ -108,6 +108,17 @@ fn production_config_rejects_default_secrets_and_simulator() {
     ));
 
     cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "METRICS_BEARER_TOKEN",
+            ..
+        })
+    ));
+
+    cfg.metrics_bearer_token = Some(SecretString::from(
+        "prod-metrics-bearer-token-at-least-32-bytes",
+    ));
     assert!(cfg.validate().is_ok());
 }
 
@@ -535,4 +546,58 @@ fn worker_metrics_bind_addr_supports_default_custom_disabled_and_rejects_invalid
             ..
         })
     ));
+}
+
+#[test]
+fn metrics_bearer_token_validates_length_and_production_requirement() {
+    let short_token = AppConfig::from_lookup(|key| match key {
+        "METRICS_BEARER_TOKEN" => Some("too-short-token".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        short_token,
+        Err(ConfigError::InsecureConfig {
+            key: "METRICS_BEARER_TOKEN",
+            ..
+        })
+    ));
+
+    let prod_missing = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        prod_missing,
+        Err(ConfigError::InsecureConfig {
+            key: "METRICS_BEARER_TOKEN",
+            ..
+        })
+    ));
+
+    let prod_ok = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
+        "METRICS_BEARER_TOKEN" => {
+            Some("metrics-scrape-token-that-is-over-32-bytes-long".to_owned())
+        }
+        _ => None,
+    });
+    assert!(prod_ok.is_ok());
 }

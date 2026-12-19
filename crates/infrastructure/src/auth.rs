@@ -23,6 +23,9 @@ type HmacSha256 = Hmac<Sha256>;
 /// Minimum required length (in bytes) for HS256 JWT signing secrets.
 pub const MIN_JWT_SECRET_LEN: usize = 32;
 
+/// Minimum required length (in bytes) for `/metrics` Bearer scrape tokens.
+pub const MIN_METRICS_TOKEN_LEN: usize = 32;
+
 /// Expected `iss` claim on all JWT tokens issued by this service.
 pub const JWT_ISSUER: &str = "refund-agent-api";
 
@@ -135,6 +138,25 @@ impl JwtService {
         .map(|data| data.claims)
         .map_err(|err| DomainError::Unauthorized(format!("invalid or expired token: {err}")))
     }
+}
+
+/// Verifies an `Authorization: Bearer <token>` header against `expected` in constant time.
+pub fn verify_bearer_secret(auth_header: Option<&str>, expected: &SecretString) -> bool {
+    let Some(raw) = auth_header else {
+        return false;
+    };
+    let Some((scheme, token)) = raw.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let provided = token.trim().as_bytes();
+    let expected_bytes = expected.expose_secret().as_bytes();
+    if provided.is_empty() || provided.len() != expected_bytes.len() {
+        return false;
+    }
+    bool::from(provided.ct_eq(expected_bytes))
 }
 
 /// Computes the base64-encoded HMAC-SHA256 `X-Line-Signature` for a raw webhook body.

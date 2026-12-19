@@ -118,6 +118,7 @@ pub fn redact_pii(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_pii).collect()),
+        Value::String(text) => Value::String(crate::audit_pii::redact_pii_string(text)),
         other => other.clone(),
     }
 }
@@ -338,33 +339,75 @@ pub async fn verify_audit_log_stream(
     verify_audit_log_stream_with_key(repo, batch_size, None).await
 }
 
+/// Summary returned by windowed cryptographic audit chain verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditVerifyReport {
+    pub checked_entries: usize,
+    pub last_checked_id: Option<i64>,
+    pub has_more: bool,
+}
+
 /// Verifies cryptographic continuity of an entire audit log repository using an optional HMAC key.
 pub async fn verify_audit_log_stream_with_key(
     repo: &dyn AuditLogRepository,
     batch_size: u64,
     hmac_key: Option<&SecretString>,
 ) -> Result<usize, DomainError> {
+    let report = verify_audit_log_window_with_key(repo, 0, u64::MAX, batch_size, hmac_key).await?;
+    Ok(report.checked_entries)
+}
+
+/// Verifies a bounded window of audit entries starting strictly after `after_id`.
+///
+/// Seeds per-shard `prev_hash` expectations from `latest_hashes_up_to(after_id)` when
+/// resuming mid-chain so multi-request verification never loses continuity.
+pub async fn verify_audit_log_window_with_key(
+    repo: &dyn AuditLogRepository,
+    after_id: i64,
+    max_entries: u64,
+    batch_size: u64,
+    hmac_key: Option<&SecretString>,
+) -> Result<AuditVerifyReport, DomainError> {
+    let cap = max_entries.max(1);
     let page_size = batch_size.max(1);
-    let mut after_id = 0_i64;
-    let mut expected_prev_by_shard: HashMap<i16, String> = HashMap::new();
+    let mut cursor = after_id.max(0);
+    let mut expected_prev_by_shard = if cursor > 0 {
+        repo.latest_hashes_up_to(cursor).await?
+    } else {
+        HashMap::new()
+    };
     let mut total_checked = 0usize;
+    let mut last_checked_id: Option<i64> = None;
+    let mut has_more = false;
 
     loop {
-        let batch = repo.list_after_id(after_id, page_size).await?;
+        let checked_u64 = u64::try_from(total_checked).unwrap_or(u64::MAX);
+        let remaining = cap.saturating_sub(checked_u64);
+        if remaining == 0 {
+            has_more = !repo.list_after_id(cursor, 1).await?.is_empty();
+            break;
+        }
+        let fetch_limit = remaining.min(page_size);
+        let batch = repo.list_after_id(cursor, fetch_limit).await?;
         if batch.is_empty() {
             break;
         }
         verify_audit_batch_sharded(&batch, &mut expected_prev_by_shard, hmac_key)?;
         total_checked += batch.len();
         if let Some(last) = batch.last() {
-            after_id = last.id;
+            cursor = last.id;
+            last_checked_id = Some(last.id);
         }
-        if (batch.len() as u64) < page_size {
+        if (batch.len() as u64) < fetch_limit {
             break;
         }
     }
 
-    Ok(total_checked)
+    Ok(AuditVerifyReport {
+        checked_entries: total_checked,
+        last_checked_id,
+        has_more,
+    })
 }
 
 /// `PostgreSQL`-backed append-only audit log repository using per-shard advisory locks.
@@ -488,6 +531,28 @@ impl AuditLogRepository for PgAuditLogRepository {
         rows.into_iter().map(model_to_domain).collect()
     }
 
+    async fn list_by_entity_after_id(
+        &self,
+        entity_type: &str,
+        entity_id: &str,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::EntityType.eq(entity_type))
+            .filter(audit_logs::Column::EntityId.eq(entity_id))
+            .filter(audit_logs::Column::Id.gt(after_id))
+            .order_by_asc(audit_logs::Column::Id)
+            .limit(limit.max(1))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit entity cursor list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
     async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
         let rows = audit_logs::Entity::find()
             .order_by_asc(audit_logs::Column::Id)
@@ -515,6 +580,41 @@ impl AuditLogRepository for PgAuditLogRepository {
             })?;
 
         rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn latest_hashes_up_to(
+        &self,
+        up_to_id: i64,
+    ) -> Result<HashMap<i16, String>, DomainError> {
+        if up_to_id <= 0 {
+            return Ok(HashMap::new());
+        }
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT DISTINCT ON (shard_id) shard_id, entry_hash \
+                 FROM audit_logs \
+                 WHERE id <= $1 \
+                 ORDER BY shard_id ASC, id DESC",
+                [up_to_id.into()],
+            ))
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit shard anchor query failed: {err}"))
+            })?;
+
+        let mut anchors = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let shard_id: i16 = row.try_get("", "shard_id").map_err(|err| {
+                DomainError::Infrastructure(format!("audit anchor shard_id decode failed: {err}"))
+            })?;
+            let entry_hash: String = row.try_get("", "entry_hash").map_err(|err| {
+                DomainError::Infrastructure(format!("audit anchor entry_hash decode failed: {err}"))
+            })?;
+            anchors.insert(shard_id, entry_hash);
+        }
+        Ok(anchors)
     }
 }
 

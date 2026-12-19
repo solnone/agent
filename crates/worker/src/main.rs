@@ -46,6 +46,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&ready),
         db,
         metrics_handle,
+        config.metrics_bearer_token.clone(),
         probe_shutdown_rx,
     )
     .await?;
@@ -110,6 +111,7 @@ async fn spawn_probe_server(
     ready: Arc<AtomicBool>,
     db: DatabaseConnection,
     metrics_handle: PrometheusHandle,
+    metrics_bearer_token: Option<secrecy::SecretString>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
     let Some(addr) = bind_addr else {
@@ -124,6 +126,7 @@ async fn spawn_probe_server(
         ready,
         readiness: Arc::new(DbReadinessProbe::new(db)),
         metrics_handle,
+        metrics_bearer_token,
     });
     info!(bind_addr = %addr, "refund-worker probe and metrics server listening");
 

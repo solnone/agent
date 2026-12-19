@@ -3,9 +3,10 @@
 use axum::{
     Json,
     extract::State,
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use infrastructure::verify_bearer_secret;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -75,8 +76,23 @@ pub async fn readyz(
     }))
 }
 
-/// `Prometheus` metrics scrape endpoint.
-pub async fn metrics(State(state): State<AppState>) -> Response {
+/// `Prometheus` metrics scrape endpoint (optionally protected by `METRICS_BEARER_TOKEN`).
+pub async fn metrics(
+    State(state): State<AppState>,
+    TraceId(trace_id): TraceId,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(expected) = state.metrics_bearer_token.as_ref() {
+        let auth_header = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        if !verify_bearer_secret(auth_header, expected) {
+            return ApiError::unauthorized("invalid or missing metrics bearer token")
+                .with_trace_id(&trace_id)
+                .into_response();
+        }
+    }
+
     let body = state.metrics_handle.as_ref().map_or_else(
         String::new,
         metrics_exporter_prometheus::PrometheusHandle::render,

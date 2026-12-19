@@ -21,6 +21,7 @@ migration.workspace = true
 sea-orm.workspace = true
 secrecy.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 temporalio-sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -28,5 +29,4 @@ workflows.workspace = true
 
 [dev-dependencies]
 metrics.workspace = true
-serde_json.workspace = true
 tower.workspace = true

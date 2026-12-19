@@ -97,10 +97,31 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         let rows = approval_tasks::Entity::find()
             .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
             .order_by_asc(approval_tasks::Column::SlaDueAt)
+            .order_by_asc(approval_tasks::Column::Id)
             .all(&self.db)
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("approval task list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn list_pending_paginated(
+        &self,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<ApprovalTask>, DomainError> {
+        let rows = approval_tasks::Entity::find()
+            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .order_by_asc(approval_tasks::Column::SlaDueAt)
+            .order_by_asc(approval_tasks::Column::Id)
+            .offset(offset)
+            .limit(limit.max(1))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval task paginated list failed: {err}"))
             })?;
 
         rows.into_iter().map(model_to_domain).collect()

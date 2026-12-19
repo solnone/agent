@@ -10,7 +10,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use domain::{AuditLogEntry, CaseAttachment, RefundCase};
-use infrastructure::verify_audit_log_stream_with_key;
+use infrastructure::verify_audit_log_window_with_key;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -24,6 +24,10 @@ use crate::{
 };
 
 const AUDIT_VERIFY_BATCH_SIZE: u64 = 1_000;
+const DEFAULT_AUDIT_VERIFY_MAX_ENTRIES: u64 = 10_000;
+const MAX_AUDIT_VERIFY_ENTRIES: u64 = 100_000;
+const DEFAULT_AUDIT_LIST_LIMIT: u64 = 200;
+const MAX_AUDIT_LIST_LIMIT: u64 = 1_000;
 
 /// Serialized refund case returned by `GET /api/v1/cases/{case_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -101,12 +105,20 @@ impl From<AuditLogEntry> for AuditLogDto {
     }
 }
 
-/// Query parameters for filtering audit log records.
+/// Query parameters for filtering and paginating audit log records.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
 pub struct AuditLogQuery {
     pub entity_type: Option<String>,
     pub entity_id: Option<String>,
+    pub after_id: Option<i64>,
     pub limit: Option<u64>,
+}
+
+/// Query parameters for windowed audit hash-chain verification.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct AuditVerifyQuery {
+    pub after_id: Option<i64>,
+    pub max_entries: Option<u64>,
 }
 
 /// Verification summary returned by `GET /api/v1/audit-logs/verify`.
@@ -114,6 +126,8 @@ pub struct AuditLogQuery {
 pub struct AuditVerifyResponse {
     pub valid: bool,
     pub checked_entries: usize,
+    pub last_checked_id: Option<i64>,
+    pub has_more: bool,
 }
 
 /// Live `Temporal` workflow state returned by `GET /api/v1/workflows/{workflow_id}/status`.
@@ -230,6 +244,12 @@ pub async fn list_audit_logs(
 ) -> Result<Json<Vec<AuditLogDto>>, ApiError> {
     require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
+    let after_id = parse_non_negative_after_id(query.after_id, &trace_id)?;
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_AUDIT_LIST_LIMIT)
+        .clamp(1, MAX_AUDIT_LIST_LIMIT);
+
     let entries = match (query.entity_type.as_deref(), query.entity_id.as_deref()) {
         (Some(etype), Some(eid)) => {
             let etype = etype.trim();
@@ -240,7 +260,10 @@ pub async fn list_audit_logs(
                 )
                 .with_trace_id(&trace_id));
             }
-            state.audit_logs.list_by_entity(etype, eid).await
+            state
+                .audit_logs
+                .list_by_entity_after_id(etype, eid, after_id, limit)
+                .await
         }
         (Some(_), None) | (None, Some(_)) => {
             return Err(ApiError::bad_request(
@@ -248,23 +271,22 @@ pub async fn list_audit_logs(
             )
             .with_trace_id(&trace_id));
         }
-        (None, None) => {
-            let limit = query.limit.unwrap_or(200).min(1000);
-            state.audit_logs.list_all_ordered(limit).await
-        }
+        (None, None) => state.audit_logs.list_after_id(after_id, limit).await,
     }
     .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     Ok(Json(entries.into_iter().map(AuditLogDto::from).collect()))
 }
 
-/// Verifies cryptographic hash-chain continuity across persisted audit logs.
+/// Verifies cryptographic hash-chain continuity across a bounded window of persisted audit logs.
 #[utoipa::path(
     get,
     path = "/api/v1/audit-logs/verify",
+    params(AuditVerifyQuery),
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Audit chain valid", body = AuditVerifyResponse),
+        (status = 200, description = "Audit chain window valid", body = AuditVerifyResponse),
+        (status = 400, description = "Invalid cursor"),
         (status = 403, description = "Forbidden role"),
         (status = 500, description = "Audit tampering detected")
     )
@@ -273,11 +295,20 @@ pub async fn verify_audit_logs(
     State(state): State<AppState>,
     AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
+    Query(query): Query<AuditVerifyQuery>,
 ) -> Result<Json<AuditVerifyResponse>, ApiError> {
     require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
-    let checked_entries = verify_audit_log_stream_with_key(
+    let after_id = parse_non_negative_after_id(query.after_id, &trace_id)?;
+    let max_entries = query
+        .max_entries
+        .unwrap_or(DEFAULT_AUDIT_VERIFY_MAX_ENTRIES)
+        .clamp(1, MAX_AUDIT_VERIFY_ENTRIES);
+
+    let report = verify_audit_log_window_with_key(
         state.audit_logs.as_ref(),
+        after_id,
+        max_entries,
         AUDIT_VERIFY_BATCH_SIZE,
         state.audit_hmac_key.as_ref(),
     )
@@ -286,8 +317,21 @@ pub async fn verify_audit_logs(
 
     Ok(Json(AuditVerifyResponse {
         valid: true,
-        checked_entries,
+        checked_entries: report.checked_entries,
+        last_checked_id: report.last_checked_id,
+        has_more: report.has_more,
     }))
+}
+
+fn parse_non_negative_after_id(raw: Option<i64>, trace_id: &str) -> Result<i64, ApiError> {
+    let after_id = raw.unwrap_or(0);
+    if after_id < 0 {
+        return Err(
+            ApiError::bad_request("after_id must be greater than or equal to 0")
+                .with_trace_id(trace_id),
+        );
+    }
+    Ok(after_id)
 }
 
 /// Serialized metadata for a customer-uploaded evidence attachment.

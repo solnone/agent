@@ -2555,3 +2555,214 @@ async fn metrics_endpoint_records_http_request_duration_histogram() {
     assert!(text.contains("http_requests_total"));
     assert!(text.contains("http_request_duration_seconds"));
 }
+
+#[tokio::test]
+async fn metrics_endpoint_enforces_bearer_token_when_configured() {
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    let mut state = ctx.state.clone();
+    state.metrics_bearer_token = Some(SecretString::from(
+        "api-metrics-bearer-token-at-least-32-bytes".to_owned(),
+    ));
+    let router = build_router(state);
+
+    let missing = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(axum::http::header::AUTHORIZATION, "Bearer invalid-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    let ok = router
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .header(
+                    axum::http::header::AUTHORIZATION,
+                    "Bearer api-metrics-bearer-token-at-least-32-bytes",
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn approvals_queue_supports_limit_and_offset_pagination() {
+    use chrono::{Duration, Utc};
+    use domain::{ApprovalTaskRepository, CreateRefundCase, RefundCaseRepository, RiskLevel};
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let router = build_router(ctx.state.clone());
+
+    let mut expected_case_nos = Vec::new();
+    for idx in 0..4 {
+        let case_no = format!("CASE-PAGE-{idx}");
+        let case = ctx
+            .cases
+            .create(CreateRefundCase {
+                case_no: case_no.clone(),
+                order_id: None,
+                workflow_id: format!("wf-page-{idx}"),
+                customer_line_id: "U-PAGE".to_owned(),
+                requested_amount: Some(Money::new(4_000, Currency::Twd).unwrap()),
+                reason: Some("page test".to_owned()),
+                status: RefundCaseStatus::PendingHumanApproval,
+                risk_level: RiskLevel::High,
+                initiator_user_id: None,
+            })
+            .await
+            .unwrap();
+        ctx.approvals
+            .create(
+                case.id,
+                UserRole::RefundReviewer,
+                Utc::now() + Duration::minutes(i64::from(idx) * 10 + 10),
+            )
+            .await
+            .unwrap();
+        expected_case_nos.push(case_no);
+    }
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (status, body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals?limit=2&offset=1",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["case_no"], expected_case_nos[1]);
+    assert_eq!(rows[1]["case_no"], expected_case_nos[2]);
+}
+
+#[tokio::test]
+async fn audit_logs_and_verify_endpoints_support_windowed_cursor_pagination() {
+    use domain::{ActorType, AuditLogRepository, NewAuditLog};
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let router = build_router(ctx.state.clone());
+
+    for idx in 0..5 {
+        ctx.audit_logs
+            .append(NewAuditLog {
+                trace_id: format!("trace-aud-{idx}"),
+                workflow_id: None,
+                entity_type: "order".to_owned(),
+                entity_id: "ORD-CURSOR-1".to_owned(),
+                actor_type: ActorType::System,
+                actor_id: "test".to_owned(),
+                action: format!("STEP_{idx}"),
+                payload_json: json!({ "idx": idx }),
+            })
+            .await
+            .unwrap();
+    }
+
+    let auditor_tok = login_as(&router, "auditor@example.com", "Auditor123!")
+        .await
+        .unwrap();
+
+    // Reject negative cursors.
+    let (neg_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs?after_id=-1",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(neg_st, StatusCode::BAD_REQUEST);
+
+    let (neg_verify_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs/verify?after_id=-5",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(neg_verify_st, StatusCode::BAD_REQUEST);
+
+    // Entity filter paginates with after_id + limit.
+    let (ent_st, ent_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs?entity_type=order&entity_id=ORD-CURSOR-1&after_id=2&limit=2",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ent_st, StatusCode::OK);
+    let ent_rows = ent_body.as_array().unwrap();
+    assert_eq!(ent_rows.len(), 2);
+    assert_eq!(ent_rows[0]["action"], "STEP_2");
+    assert_eq!(ent_rows[1]["action"], "STEP_3");
+
+    // Windowed verify resumes cleanly using last_checked_id until has_more == false.
+    let (v1_st, v1_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs/verify?max_entries=3",
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v1_st, StatusCode::OK);
+    assert_eq!(v1_body["valid"], true);
+    assert_eq!(v1_body["checked_entries"], 3);
+    assert_eq!(v1_body["has_more"], true);
+    let cursor = v1_body["last_checked_id"].as_i64().unwrap();
+
+    let (v2_st, v2_body, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/audit-logs/verify?after_id={cursor}&max_entries=10"),
+        Some(&auditor_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(v2_st, StatusCode::OK);
+    assert_eq!(v2_body["valid"], true);
+    assert_eq!(v2_body["checked_entries"], 3); // 2 remaining order logs + 1 USER_LOGIN audit log
+    assert_eq!(v2_body["has_more"], false);
+}

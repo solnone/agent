@@ -34,6 +34,7 @@ pub struct AppConfig {
     pub db_pool: DatabasePoolConfig,
     pub api_bind_addr: String,
     pub worker_metrics_bind_addr: Option<String>,
+    pub metrics_bearer_token: Option<SecretString>,
     pub temporal_enabled: bool,
     pub temporal_target_url: String,
     pub temporal_namespace: String,
@@ -93,6 +94,8 @@ impl AppConfig {
             db_pool: parse_db_pool_config(&get)?,
             api_bind_addr: env_or_default(&get, "API_BIND_ADDR", "0.0.0.0:3000"),
             worker_metrics_bind_addr: parse_worker_metrics_bind_addr(&get),
+            metrics_bearer_token: env_non_empty(&get, "METRICS_BEARER_TOKEN")
+                .map(SecretString::from),
             temporal_enabled: parse_bool_env(
                 &get,
                 "TEMPORAL_ENABLED",

@@ -1002,6 +1002,17 @@ async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
             self.inner.list_by_entity(entity_type, entity_id).await
         }
+        async fn list_by_entity_after_id(
+            &self,
+            entity_type: &str,
+            entity_id: &str,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner
+                .list_by_entity_after_id(entity_type, entity_id, after_id, limit)
+                .await
+        }
         async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
             self.inner.list_all_ordered(limit).await
         }
@@ -1015,6 +1026,12 @@ async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
                 row.action = "TAMPERED".to_owned();
             }
             Ok(rows)
+        }
+        async fn latest_hashes_up_to(
+            &self,
+            up_to_id: i64,
+        ) -> Result<std::collections::HashMap<i16, String>, DomainError> {
+            self.inner.latest_hashes_up_to(up_to_id).await
         }
     }
 
@@ -1846,4 +1863,69 @@ fn s3_storage_rejects_blank_credentials_and_endpoint_path_or_query() {
     assert!(
         S3CompatibleAttachmentStorage::new(make_cfg("http://127.0.0.1:9000/", "ak", "sk")).is_ok()
     );
+}
+
+#[test]
+fn redact_pii_masks_sensitive_keys_and_free_text_values() {
+    let raw = json!({
+        "password": "my-secret-password",
+        "reason": "請聯絡 buyer@example.com 或 0912-345-678，卡號 4111-1111-1111-1111，證號 B234567890",
+        "order_no": "ORD-2026-009",
+        "notes": ["無個資說明", "backup +886 987 654 321"]
+    });
+    let redacted = redact_pii(&raw);
+    assert_eq!(redacted["password"], "[REDACTED]");
+    assert_eq!(redacted["order_no"], "ORD-2026-009");
+    let reason = redacted["reason"].as_str().unwrap();
+    assert!(reason.contains("[REDACTED_EMAIL]"));
+    assert!(reason.contains("[REDACTED_PHONE]"));
+    assert!(reason.contains("[REDACTED_CARD]"));
+    assert!(reason.contains("[REDACTED_ID]"));
+    assert!(!reason.contains("buyer@example.com"));
+    assert!(!reason.contains("0912-345-678"));
+    assert!(!reason.contains("4111-1111-1111-1111"));
+    assert!(!reason.contains("B234567890"));
+    assert_eq!(redacted["notes"][0], "無個資說明");
+    assert_eq!(redacted["notes"][1], "backup [REDACTED_PHONE]");
+}
+
+#[tokio::test]
+async fn windowed_audit_verifier_resumes_across_shards_with_hmac_and_detects_tamper() {
+    let key = SecretString::from("window-audit-hmac-key-at-least-32-bytes-long");
+    let repo = InMemoryAuditLogRepository::with_shards(4).with_hmac_key(Some(key.clone()));
+
+    for idx in 0..10 {
+        repo.append(NewAuditLog {
+            trace_id: format!("trace-win-{idx}"),
+            workflow_id: None,
+            entity_type: "order".to_owned(),
+            entity_id: format!("ord-{idx}"),
+            actor_type: ActorType::System,
+            actor_id: "window-test".to_owned(),
+            action: "WINDOW_CHECK".to_owned(),
+            payload_json: json!({ "idx": idx }),
+        })
+        .await
+        .unwrap();
+    }
+
+    let first = verify_audit_log_window_with_key(&repo, 0, 5, 2, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(first.checked_entries, 5);
+    assert_eq!(first.last_checked_id, Some(5));
+    assert!(first.has_more);
+
+    let second = verify_audit_log_window_with_key(&repo, 5, 5, 2, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(second.checked_entries, 5);
+    assert_eq!(second.last_checked_id, Some(10));
+    assert!(!second.has_more);
+
+    let wrong_key = SecretString::from("wrong-window-hmac-key-at-least-32-bytes-long");
+    assert!(matches!(
+        verify_audit_log_window_with_key(&repo, 5, 5, 2, Some(&wrong_key)).await,
+        Err(DomainError::TamperDetected { audit_id: 6, .. })
+    ));
 }

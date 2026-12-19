@@ -59,6 +59,18 @@ impl AppConfig {
             });
         }
 
+        if let Some(token) = &self.metrics_bearer_token
+            && token.expose_secret().len() < crate::auth::MIN_METRICS_TOKEN_LEN
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "METRICS_BEARER_TOKEN",
+                reason: format!(
+                    "must be at least {} bytes",
+                    crate::auth::MIN_METRICS_TOKEN_LEN
+                ),
+            });
+        }
+
         self.validate_payment_gateway()?;
         self.validate_attachment_storage()?;
 
@@ -173,6 +185,12 @@ impl AppConfig {
                 .is_empty()
             {
                 return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
+            }
+            if self.operational_endpoints.metrics && self.metrics_bearer_token.is_none() {
+                return Err(ConfigError::InsecureConfig {
+                    key: "METRICS_BEARER_TOKEN",
+                    reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
             }
         }
         self.validate_production_llm_credentials()

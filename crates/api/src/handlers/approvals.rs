@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::HeaderMap,
     response::Response,
 };
@@ -15,7 +15,7 @@ use domain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::{
@@ -29,6 +29,15 @@ use crate::{
 };
 
 const APPROVAL_DECISION_SCOPE: &str = "api:approval:decision";
+const DEFAULT_APPROVAL_PAGE_LIMIT: u64 = 100;
+const MAX_APPROVAL_PAGE_LIMIT: u64 = 500;
+
+/// Pagination parameters for `GET /api/v1/approvals`.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct ApprovalQueueQuery {
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
 
 /// Serialized HITL approval task returned by approval APIs.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -91,10 +100,11 @@ pub struct ApprovalDecisionRequest {
     pub note: Option<String>,
 }
 
-/// Lists pending and escalated human approval tasks ordered by SLA deadline.
+/// Lists pending and escalated human approval tasks ordered by SLA deadline with pagination.
 #[utoipa::path(
     get,
     path = "/api/v1/approvals",
+    params(ApprovalQueueQuery),
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Pending approval tasks", body = [ApprovalTaskDto]),
@@ -105,12 +115,19 @@ pub async fn list_pending_approvals(
     State(state): State<AppState>,
     AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
+    Query(query): Query<ApprovalQueueQuery>,
 ) -> Result<Json<Vec<ApprovalTaskDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_APPROVAL_PAGE_LIMIT)
+        .clamp(1, MAX_APPROVAL_PAGE_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+
     let tasks = state
         .approvals
-        .list_pending()
+        .list_pending_paginated(limit, offset)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 

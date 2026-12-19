@@ -4,6 +4,7 @@
 
 pub mod attachment_ingestion;
 pub mod audit;
+pub mod audit_pii;
 pub mod auth;
 pub mod config;
 pub mod db;
@@ -25,22 +26,25 @@ pub use attachment_ingestion::{
     AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
 };
 pub use audit::{
-    AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, MIN_AUDIT_HMAC_KEY_LEN,
-    PgAuditLogRepository, canonicalize_json, compute_audit_shard_id, compute_entry_hash,
-    compute_entry_hash_for_shard, compute_entry_hash_for_shard_with_key, redact_pii,
-    verify_audit_chain, verify_audit_chain_from, verify_audit_chain_from_with_key,
+    AuditHashInput, AuditVerifyReport, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS,
+    MIN_AUDIT_HMAC_KEY_LEN, PgAuditLogRepository, canonicalize_json, compute_audit_shard_id,
+    compute_entry_hash, compute_entry_hash_for_shard, compute_entry_hash_for_shard_with_key,
+    redact_pii, verify_audit_chain, verify_audit_chain_from, verify_audit_chain_from_with_key,
     verify_audit_chain_with_key, verify_audit_log_stream, verify_audit_log_stream_with_key,
+    verify_audit_log_window_with_key,
 };
+pub use audit_pii::redact_pii_string;
 pub use auth::{
-    AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, PasswordService,
-    compute_line_signature, verify_line_signature,
+    AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, MIN_METRICS_TOKEN_LEN,
+    PasswordService, compute_line_signature, verify_bearer_secret, verify_line_signature,
 };
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig,
     LlmProviderKind, LogFormat, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 pub use db::{
-    build_connect_options, connect_database, connect_database_url, connect_session_lock_database,
+    DatabaseConnection, build_connect_options, connect_database, connect_database_url,
+    connect_session_lock_database,
 };
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
