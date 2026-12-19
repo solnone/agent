@@ -8,13 +8,13 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::{IdempotencyStore, LineContentFetcher};
+use domain::{IdempotencyStore, LineContentFetcher, RateLimitStore};
 use infrastructure::{
     AppConfig, AppEnvironment, HttpLineContentFetcher, JwtService, LocalFileAttachmentStorage,
     MockLineContentFetcher, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
-    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
+    PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository, PgRateLimitStore,
+    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
+    PgUserRepository, build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -23,8 +23,8 @@ use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
 use workflows::connect_temporal_client;
 
-const IDEMPOTENCY_GC_INTERVAL_SECS: u64 = 900;
-const IDEMPOTENCY_GC_BATCH_LIMIT: u64 = 1_000;
+const BACKGROUND_GC_INTERVAL_SECS: u64 = 900;
+const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -82,8 +82,14 @@ async fn main() -> anyhow::Result<()> {
         &config.attachment_storage_dir,
     ));
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
+    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
+    let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
-    let gc_task = spawn_idempotency_gc_task(Arc::clone(&idempotency), gc_shutdown_rx);
+    let gc_task = spawn_background_gc_task(
+        Arc::clone(&idempotency),
+        Arc::clone(&rate_limit_store),
+        gc_shutdown_rx,
+    );
 
     let state = AppState {
         users,
@@ -96,7 +102,10 @@ async fn main() -> anyhow::Result<()> {
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
         settlement: Arc::new(PgRefundSettlementRepository::new(db.clone())),
         idempotency,
-        audit_logs: Arc::new(PgAuditLogRepository::new(db)),
+        audit_logs: Arc::new(PgAuditLogRepository::with_shards(
+            db,
+            config.audit_chain_shards,
+        )),
         payment_gateway,
         workflow_dispatcher,
         jwt_service,
@@ -105,7 +114,7 @@ async fn main() -> anyhow::Result<()> {
         enable_line_simulator: config.enable_line_simulator,
         operational_endpoints: config.operational_endpoints,
         cors_allowed_origins: config.cors_allowed_origins,
-        login_rate_limiter: LoginRateLimiter::default(),
+        login_rate_limiter,
         metrics_handle: Some(metrics_handle),
     };
 
@@ -151,25 +160,36 @@ fn build_line_content_fetcher(config: &AppConfig) -> anyhow::Result<Arc<dyn Line
     ))
 }
 
-fn spawn_idempotency_gc_task(
-    store: Arc<dyn IdempotencyStore>,
+fn spawn_background_gc_task(
+    idempotency: Arc<dyn IdempotencyStore>,
+    rate_limits: Arc<dyn RateLimitStore>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(IDEMPOTENCY_GC_INTERVAL_SECS));
+        let mut interval = tokio::time::interval(Duration::from_secs(BACKGROUND_GC_INTERVAL_SECS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Skip immediate startup tick so normal boot doesn't contend on cold connections.
         interval.tick().await;
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    match store.purge_expired(Utc::now(), IDEMPOTENCY_GC_BATCH_LIMIT).await {
+                    let now = Utc::now();
+                    match idempotency.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
                         Ok(purged) if purged > 0 => {
                             info!(purged, "purged expired idempotency keys");
                         }
                         Ok(_) => {}
                         Err(err) => {
                             warn!(error = %err, "idempotency key purge failed");
+                        }
+                    }
+                    match rate_limits.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
+                        Ok(purged) if purged > 0 => {
+                            info!(purged, "purged expired rate-limit buckets");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            warn!(error = %err, "rate-limit bucket purge failed");
                         }
                     }
                 }

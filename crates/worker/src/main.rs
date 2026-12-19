@@ -43,7 +43,10 @@ async fn main() -> anyhow::Result<()> {
     let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
     let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
     let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
-    let audit_logs = Arc::new(PgAuditLogRepository::new(db));
+    let audit_logs = Arc::new(PgAuditLogRepository::with_shards(
+        db,
+        config.audit_chain_shards,
+    ));
     let policy = config.refund_policy.clone();
 
     let agent = build_refund_agent(

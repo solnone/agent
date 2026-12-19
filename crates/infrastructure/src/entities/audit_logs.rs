@@ -10,6 +10,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key, comment = "Monotonic bigserial primary key")]
     pub id: i64,
+    #[sea_orm(comment = "Audit hash-chain shard identifier (0 when unsharded)")]
+    pub shard_id: i16,
     #[sea_orm(comment = "Distributed trace identifier")]
     pub trace_id: String,
     #[sea_orm(comment = "Associated workflow execution ID, if applicable")]

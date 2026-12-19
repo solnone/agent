@@ -10,6 +10,7 @@ pub mod idempotency;
 pub mod in_memory;
 pub mod line;
 pub mod payment_gateway;
+pub mod rate_limit;
 pub mod refund_execution;
 pub mod repositories;
 pub mod seed;
@@ -17,8 +18,9 @@ pub mod storage;
 pub mod telemetry;
 
 pub use audit::{
-    AuditHashInput, GENESIS_HASH, PgAuditLogRepository, canonicalize_json, compute_entry_hash,
-    redact_pii, verify_audit_chain, verify_audit_chain_from, verify_audit_log_stream,
+    AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, PgAuditLogRepository, canonicalize_json,
+    compute_audit_shard_id, compute_entry_hash, compute_entry_hash_for_shard, redact_pii,
+    verify_audit_chain, verify_audit_chain_from, verify_audit_log_stream,
 };
 pub use auth::{
     AuthClaims, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN, PasswordService,
@@ -42,6 +44,7 @@ pub use line::{
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
 };
+pub use rate_limit::{InMemoryRateLimitStore, PgRateLimitStore};
 pub use refund_execution::{
     ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
     RefundExecutionError, RefundExecutionService,
@@ -225,6 +228,7 @@ mod tests {
         let mut entries = vec![
             AuditLogEntry {
                 id: 1,
+                shard_id: 0,
                 trace_id: "trace-1".to_owned(),
                 workflow_id: Some("wf-1".to_owned()),
                 entity_type: "refund_case".to_owned(),
@@ -239,6 +243,7 @@ mod tests {
             },
             AuditLogEntry {
                 id: 2,
+                shard_id: 0,
                 trace_id: "trace-1".to_owned(),
                 workflow_id: Some("wf-1".to_owned()),
                 entity_type: "refund_case".to_owned(),
@@ -485,6 +490,7 @@ mod tests {
 
         let base = AuditLogEntry {
             id: 1,
+            shard_id: 0,
             trace_id: "trace-1".to_owned(),
             workflow_id: None,
             entity_type: "order".to_owned(),
@@ -1203,5 +1209,91 @@ mod tests {
             1
         );
         assert_eq!(repo.list_by_case(case_id).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn sharded_audit_chain_verifies_across_multiple_shards_and_detects_shard_tampering() {
+        let repo = InMemoryAuditLogRepository::with_shards(4);
+        let mut seen_shards = std::collections::BTreeSet::new();
+        for idx in 0..24 {
+            let entry = repo
+                .append(NewAuditLog {
+                    trace_id: format!("trace-{idx}"),
+                    workflow_id: Some(format!("wf-{idx}")),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: format!("case-{idx}"),
+                    actor_type: ActorType::System,
+                    actor_id: "sys".to_owned(),
+                    action: "SHARD_TEST".to_owned(),
+                    payload_json: json!({ "idx": idx }),
+                })
+                .await
+                .unwrap();
+            assert!((0..4).contains(&entry.shard_id));
+            seen_shards.insert(entry.shard_id);
+        }
+        assert!(seen_shards.len() > 1, "expected entries across >1 shard");
+        assert_eq!(verify_audit_log_stream(&repo, 7).await.unwrap(), 24);
+
+        let mut all = repo.list_all_ordered(50).await.unwrap();
+        let target_idx = all.iter().position(|e| e.shard_id != 0).unwrap();
+        all[target_idx].shard_id = 0;
+        assert!(matches!(
+            verify_audit_chain(&all),
+            Err(DomainError::TamperDetected { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn in_memory_rate_limit_store_enforces_atomic_multi_bucket_and_purge() {
+        use domain::{RateLimitDecision, RateLimitStore};
+
+        let store = InMemoryRateLimitStore::new();
+        let pair = "pair:10.0.0.1:alice@example.com";
+        let ip = "ip:10.0.0.1";
+
+        assert_eq!(
+            store
+                .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+                .await
+                .unwrap(),
+            RateLimitDecision::Allowed
+        );
+        assert_eq!(
+            store
+                .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+                .await
+                .unwrap(),
+            RateLimitDecision::Allowed
+        );
+        // Pair bucket is full; ip bucket must NOT increment on rejection.
+        assert!(matches!(
+            store
+                .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+                .await
+                .unwrap(),
+            RateLimitDecision::Limited { .. }
+        ));
+        // Another email from the same IP still has 3 attempts remaining on ip bucket (5 - 2 = 3).
+        let other_pair = "pair:10.0.0.1:bob@example.com";
+        for _ in 0..3 {
+            assert_eq!(
+                store
+                    .check_and_record_many(&[(other_pair, 10), (ip, 5)], 60)
+                    .await
+                    .unwrap(),
+                RateLimitDecision::Allowed
+            );
+        }
+        assert!(matches!(
+            store
+                .check_and_record_many(&[(other_pair, 10), (ip, 5)], 60)
+                .await
+                .unwrap(),
+            RateLimitDecision::Limited { .. }
+        ));
+
+        let future = Utc::now() + Duration::seconds(120);
+        assert_eq!(store.purge_expired(future, 10).await.unwrap(), 3);
     }
 }

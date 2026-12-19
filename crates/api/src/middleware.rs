@@ -1,11 +1,6 @@
 //! HTTP middleware & Axum extractors for trace correlation, security headers, JWT `AuthN`, and RBAC.
 
-use std::{
-    collections::HashMap,
-    net::IpAddr,
-    sync::{Arc, Mutex},
-    time::{Duration, Instant},
-};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 use axum::{
     extract::{FromRequestParts, MatchedPath, Request},
@@ -13,8 +8,9 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use domain::UserRole;
-use infrastructure::AuthClaims;
+use domain::{RateLimitDecision, RateLimitStore, UserRole};
+use infrastructure::{AuthClaims, InMemoryRateLimitStore};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{error::ApiError, state::AppState};
@@ -26,7 +22,6 @@ const MAX_TRACE_ID_LEN: usize = 128;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 const DEFAULT_LOGIN_MAX_ATTEMPTS: u32 = 30;
 const DEFAULT_LOGIN_WINDOW_SECS: u64 = 60;
-const MAX_RATE_LIMIT_BUCKETS: usize = 1_024;
 const IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
 
 fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
@@ -241,109 +236,80 @@ pub async fn request_timeout(req: Request, next: Next) -> Response {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RateBucket {
-    count: u32,
-    window_start: Instant,
-}
-
-/// Fixed-window in-memory rate limiter protecting login endpoints against brute-force attempts.
-#[derive(Debug, Clone)]
+/// Pluggable fixed-window rate limiter protecting login endpoints against brute-force attempts.
+///
+/// Uses `InMemoryRateLimitStore` in tests and `PgRateLimitStore` in multi-replica production.
+#[derive(Clone)]
 pub struct LoginRateLimiter {
+    store: Arc<dyn RateLimitStore>,
     max_attempts: u32,
-    window: Duration,
-    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+    window_secs: u64,
 }
 
 impl Default for LoginRateLimiter {
     fn default() -> Self {
-        Self::new(
-            DEFAULT_LOGIN_MAX_ATTEMPTS,
-            Duration::from_secs(DEFAULT_LOGIN_WINDOW_SECS),
-        )
+        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
     }
 }
 
 impl LoginRateLimiter {
-    /// Creates a new [`LoginRateLimiter`] allowing `max_attempts` per `window`.
+    /// Creates an in-memory [`LoginRateLimiter`] allowing `max_attempts` per `window`.
     pub fn new(max_attempts: u32, window: Duration) -> Self {
+        Self::with_store(
+            Arc::new(InMemoryRateLimitStore::new()),
+            max_attempts,
+            window,
+        )
+    }
+
+    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`] using default limits.
+    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
+        Self::with_store(
+            store,
+            DEFAULT_LOGIN_MAX_ATTEMPTS,
+            Duration::from_secs(DEFAULT_LOGIN_WINDOW_SECS),
+        )
+    }
+
+    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`].
+    pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
         Self {
+            store,
             max_attempts: max_attempts.max(1),
-            window: window.max(Duration::from_secs(1)),
-            buckets: Arc::new(Mutex::new(HashMap::new())),
+            window_secs: window.as_secs().max(1),
         }
     }
 
     /// Records an attempt for `key`; returns `Err(retry_after_secs)` when the limit is exceeded.
-    pub fn check_and_record(&self, key: &str) -> Result<(), u64> {
-        let now = Instant::now();
-        let Ok(mut guard) = self.buckets.lock() else {
-            return Ok(());
-        };
-        self.prune_expired_buckets(&mut guard, now);
-
-        self.check_bucket(&guard, key, self.max_attempts, now)?;
-        self.record_bucket(&mut guard, key, now);
-        Ok(())
+    pub async fn check_and_record(&self, key: &str) -> Result<(), u64> {
+        self.evaluate(&[(key, self.max_attempts)]).await
     }
 
     /// Applies composite rate limiting on both `(client_ip, email)` and `client_ip`
     /// (`3 * max_attempts`) without incrementing either bucket when a request is rejected.
-    pub fn check_and_record_login(&self, client_ip: &str, email: &str) -> Result<(), u64> {
+    pub async fn check_and_record_login(&self, client_ip: &str, email: &str) -> Result<(), u64> {
         let ip = client_ip.trim();
         let normalized_email = email.trim().to_ascii_lowercase();
         let pair_key = format!("pair:{ip}:{normalized_email}");
         let ip_key = format!("ip:{ip}");
         let ip_limit = self.max_attempts.saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
 
-        let now = Instant::now();
-        let Ok(mut guard) = self.buckets.lock() else {
-            return Ok(());
-        };
-        self.prune_expired_buckets(&mut guard, now);
-
-        self.check_bucket(&guard, &pair_key, self.max_attempts, now)?;
-        self.check_bucket(&guard, &ip_key, ip_limit, now)?;
-
-        self.record_bucket(&mut guard, &pair_key, now);
-        self.record_bucket(&mut guard, &ip_key, now);
-        Ok(())
+        self.evaluate(&[(&pair_key, self.max_attempts), (&ip_key, ip_limit)])
+            .await
     }
 
-    fn prune_expired_buckets(&self, buckets: &mut HashMap<String, RateBucket>, now: Instant) {
-        if buckets.len() >= MAX_RATE_LIMIT_BUCKETS {
-            buckets.retain(|_, b| now.saturating_duration_since(b.window_start) < self.window);
-        }
-    }
-
-    fn check_bucket(
-        &self,
-        buckets: &HashMap<String, RateBucket>,
-        key: &str,
-        limit: u32,
-        now: Instant,
-    ) -> Result<(), u64> {
-        if let Some(bucket) = buckets.get(key) {
-            let elapsed = now.saturating_duration_since(bucket.window_start);
-            if elapsed < self.window && bucket.count >= limit {
-                let remaining = self.window.saturating_sub(elapsed).as_secs().max(1);
-                return Err(remaining);
+    async fn evaluate(&self, buckets: &[(&str, u32)]) -> Result<(), u64> {
+        match self
+            .store
+            .check_and_record_many(buckets, self.window_secs)
+            .await
+        {
+            Ok(RateLimitDecision::Allowed) => Ok(()),
+            Ok(RateLimitDecision::Limited { retry_after_secs }) => Err(retry_after_secs),
+            Err(err) => {
+                warn!(error = %err, "rate-limit store unavailable; failing open");
+                Ok(())
             }
-        }
-        Ok(())
-    }
-
-    fn record_bucket(&self, buckets: &mut HashMap<String, RateBucket>, key: &str, now: Instant) {
-        let bucket = buckets.entry(key.to_owned()).or_insert(RateBucket {
-            count: 0,
-            window_start: now,
-        });
-        let elapsed = now.saturating_duration_since(bucket.window_start);
-        if elapsed >= self.window {
-            bucket.count = 1;
-            bucket.window_start = now;
-        } else {
-            bucket.count += 1;
         }
     }
 }
@@ -489,13 +455,13 @@ mod tests {
         assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
     }
 
-    #[test]
-    fn login_rate_limiter_blocks_after_max_attempts() {
+    #[tokio::test]
+    async fn login_rate_limiter_blocks_after_max_attempts() {
         let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
-        assert!(limiter.check_and_record("user@example.com").is_ok());
-        assert!(limiter.check_and_record("user@example.com").is_ok());
-        assert!(limiter.check_and_record("user@example.com").is_err());
-        assert!(limiter.check_and_record("other@example.com").is_ok());
+        assert!(limiter.check_and_record("user@example.com").await.is_ok());
+        assert!(limiter.check_and_record("user@example.com").await.is_ok());
+        assert!(limiter.check_and_record("user@example.com").await.is_err());
+        assert!(limiter.check_and_record("other@example.com").await.is_ok());
     }
 
     #[test]
@@ -536,24 +502,27 @@ mod tests {
         assert_eq!(extract_client_ip(&HeaderMap::new(), None), "unknown");
     }
 
-    #[test]
-    fn login_rate_limiter_composite_isolates_ips_and_blocks_ip_stuffing() {
+    #[tokio::test]
+    async fn login_rate_limiter_composite_isolates_ips_and_blocks_ip_stuffing() {
         let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
 
         // 2 attempts for (10.0.0.1, alice@example.com) pass, 3rd is blocked.
         assert!(
             limiter
                 .check_and_record_login("10.0.0.1", "alice@example.com")
+                .await
                 .is_ok()
         );
         assert!(
             limiter
                 .check_and_record_login("10.0.0.1", "alice@example.com")
+                .await
                 .is_ok()
         );
         assert!(
             limiter
                 .check_and_record_login("10.0.0.1", "alice@example.com")
+                .await
                 .is_err()
         );
 
@@ -561,17 +530,29 @@ mod tests {
         assert!(
             limiter
                 .check_and_record_login("10.0.0.2", "alice@example.com")
+                .await
                 .is_ok()
         );
 
         // Credential stuffing from 10.0.0.3 hits ip limit (2 * 3 = 6 total).
         for email in ["u1@example.com", "u2@example.com", "u3@example.com"] {
-            assert!(limiter.check_and_record_login("10.0.0.3", email).is_ok());
-            assert!(limiter.check_and_record_login("10.0.0.3", email).is_ok());
+            assert!(
+                limiter
+                    .check_and_record_login("10.0.0.3", email)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                limiter
+                    .check_and_record_login("10.0.0.3", email)
+                    .await
+                    .is_ok()
+            );
         }
         assert!(
             limiter
                 .check_and_record_login("10.0.0.3", "u4@example.com")
+                .await
                 .is_err()
         );
     }

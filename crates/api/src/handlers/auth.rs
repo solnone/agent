@@ -91,6 +91,7 @@ pub async fn login(
     if let Err(retry_after) = state
         .login_rate_limiter
         .check_and_record_login(&client_ip, &normalized_email)
+        .await
     {
         return Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,

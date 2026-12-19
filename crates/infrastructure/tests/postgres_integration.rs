@@ -12,7 +12,7 @@ use domain::{
 };
 use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore,
-    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgOrderRepository, PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
     PgRefundTransactionRepository, PgUserRepository, connect_database_url, sha256_hex,
     verify_audit_chain, verify_audit_log_stream,
 };
@@ -37,11 +37,13 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
 
     let order = verify_order_locking(&db).await.unwrap();
     verify_idempotency_and_race(&db).await.unwrap();
+    verify_pg_rate_limit_store(&db).await.unwrap();
     let case_id = verify_case_and_approval(&db, order.id).await.unwrap();
     verify_case_attachments(&db, case_id).await.unwrap();
     verify_refund_transactions(&db, case_id).await.unwrap();
     verify_atomic_partial_settlement(&db).await.unwrap();
     verify_immutable_audit_chain(&db, order.id).await.unwrap();
+    verify_sharded_audit_chain(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -172,6 +174,52 @@ async fn verify_active_cases_query(
     assert!(active_ids.contains(&first_active_id));
     assert!(active_ids.contains(&second_active_id));
     assert!(!active_ids.contains(&terminal_case.id));
+    Ok(())
+}
+
+async fn verify_pg_rate_limit_store(db: &DatabaseConnection) -> TestResult {
+    use domain::{RateLimitDecision, RateLimitStore};
+
+    let store = PgRateLimitStore::new(db.clone());
+    let nonce = Uuid::new_v4();
+    let pair_a = format!("it-pair:{nonce}:a");
+    let pair_b = format!("it-pair:{nonce}:b");
+    let ip = format!("it-ip:{nonce}");
+
+    assert_eq!(
+        store
+            .check_and_record_many(&[(&ip, 3), (&pair_a, 1)], 60)
+            .await?,
+        RateLimitDecision::Allowed
+    );
+    assert!(matches!(
+        store
+            .check_and_record_many(&[(&ip, 3), (&pair_a, 1)], 60)
+            .await?,
+        RateLimitDecision::Limited { .. }
+    ));
+    // Rejection must not increment ip bucket.
+    assert_eq!(
+        store
+            .check_and_record_many(&[(&pair_b, 5), (&ip, 3)], 60)
+            .await?,
+        RateLimitDecision::Allowed
+    );
+    assert_eq!(
+        store
+            .check_and_record_many(&[(&pair_b, 5), (&ip, 3)], 60)
+            .await?,
+        RateLimitDecision::Allowed
+    );
+    assert!(matches!(
+        store
+            .check_and_record_many(&[(&pair_b, 5), (&ip, 3)], 60)
+            .await?,
+        RateLimitDecision::Limited { .. }
+    ));
+
+    let future = Utc::now() + Duration::seconds(120);
+    assert!(store.purge_expired(future, 100).await? >= 3);
     Ok(())
 }
 
@@ -492,5 +540,33 @@ async fn verify_immutable_audit_chain(db: &DatabaseConnection, order_id: Uuid) -
         ))
         .await;
     assert!(tamper_res.is_err());
+    Ok(())
+}
+
+async fn verify_sharded_audit_chain(db: &DatabaseConnection) -> TestResult {
+    let sharded_repo = PgAuditLogRepository::with_shards(db.clone(), 4);
+    let mut seen_shards = std::collections::HashSet::new();
+
+    for i in 0..8 {
+        let entity_id = format!("sharded-{}-{i}", Uuid::new_v4());
+        let entry = sharded_repo
+            .append(NewAuditLog {
+                trace_id: format!("trace-shard-{i}"),
+                workflow_id: Some(format!("wf-shard-{i}")),
+                entity_type: "order".to_owned(),
+                entity_id,
+                actor_type: ActorType::System,
+                actor_id: "integration-test".to_owned(),
+                action: "SHARDED_AUDIT_TEST".to_owned(),
+                payload_json: json!({"seq": i}),
+            })
+            .await?;
+        assert!((0..4).contains(&entry.shard_id));
+        seen_shards.insert(entry.shard_id);
+    }
+
+    assert!(seen_shards.len() >= 2);
+    let streamed = verify_audit_log_stream(&sharded_repo, 3).await?;
+    assert!(streamed >= 8);
     Ok(())
 }

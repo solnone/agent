@@ -523,32 +523,58 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
 }
 
 /// In-memory hash-chained `AuditLogRepository`.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct InMemoryAuditLogRepository {
     entries: Arc<Mutex<Vec<AuditLogEntry>>>,
+    shard_count: u16,
+}
+
+impl Default for InMemoryAuditLogRepository {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl InMemoryAuditLogRepository {
-    /// Creates an empty repository.
+    /// Creates an empty single-chain repository (`shard_count = 1`).
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Arc::new(Mutex::new(Vec::new())),
+            shard_count: 1,
+        }
+    }
+
+    /// Creates an empty repository distributing entries across `shard_count` independent chains (`1..=64`).
+    pub fn with_shards(shard_count: u16) -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(Vec::new())),
+            shard_count: shard_count.clamp(1, crate::audit::MAX_AUDIT_CHAIN_SHARDS),
+        }
     }
 }
 
 #[async_trait]
 impl AuditLogRepository for InMemoryAuditLogRepository {
     async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+        let shard_id = crate::audit::compute_audit_shard_id(
+            &entry.entity_type,
+            &entry.entity_id,
+            self.shard_count,
+        );
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
         let prev_hash = guard
-            .last()
+            .iter()
+            .rev()
+            .find(|e| e.shard_id == shard_id)
             .map_or_else(|| GENESIS_HASH.to_owned(), |last| last.entry_hash.clone());
         let id = i64::try_from(guard.len() + 1)
             .map_err(|err| DomainError::Infrastructure(format!("audit id overflow: {err}")))?;
         let (now_millis, redacted, entry_hash) =
-            crate::audit::prepare_audit_entry(&prev_hash, &entry)?;
+            crate::audit::prepare_audit_entry(&prev_hash, &entry, shard_id)?;
 
         let record = AuditLogEntry {
             id,
+            shard_id,
             trace_id: entry.trace_id,
             workflow_id: entry.workflow_id,
             entity_type: entry.entity_type,

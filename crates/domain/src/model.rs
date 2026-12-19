@@ -434,6 +434,8 @@ pub fn canonical_provider_idempotency_key(case_id: Uuid) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLogEntry {
     pub id: i64,
+    #[serde(default)]
+    pub shard_id: i16,
     pub trace_id: String,
     pub workflow_id: Option<String>,
     pub entity_type: String,
@@ -527,6 +529,13 @@ pub fn extract_order_no(text: &str) -> Option<String> {
 
 /// Maximum accepted image evidence attachment size (5 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 5 * 1024 * 1024;
+
+/// Outcome of checking and recording a rate-limit window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateLimitDecision {
+    Allowed,
+    Limited { retry_after_secs: u64 },
+}
 
 /// Metadata record for a customer-uploaded evidence attachment linked to a workflow/case.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

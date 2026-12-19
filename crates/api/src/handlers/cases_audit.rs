@@ -67,6 +67,7 @@ impl From<RefundCase> for RefundCaseDto {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct AuditLogDto {
     pub id: i64,
+    pub shard_id: i16,
     pub trace_id: String,
     pub workflow_id: Option<String>,
     pub entity_type: String,
@@ -84,6 +85,7 @@ impl From<AuditLogEntry> for AuditLogDto {
     fn from(e: AuditLogEntry) -> Self {
         Self {
             id: e.id,
+            shard_id: e.shard_id,
             trace_id: e.trace_id,
             workflow_id: e.workflow_id,
             entity_type: e.entity_type,

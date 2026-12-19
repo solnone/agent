@@ -350,3 +350,19 @@ pub trait AttachmentStorage: Send + Sync {
     ) -> Result<(), DomainError>;
     async fn get(&self, storage_key: &str) -> Result<Option<Vec<u8>>, DomainError>;
 }
+
+/// Pluggable distributed rate-limit store (`PostgreSQL` for multi-replica, in-memory for tests).
+#[async_trait]
+pub trait RateLimitStore: Send + Sync {
+    /// Atomically checks and increments all `(bucket_key, max_attempts)` entries for `window_secs`.
+    /// If any bucket is at or above its limit, none of the buckets are incremented.
+    async fn check_and_record_many(
+        &self,
+        buckets: &[(&str, u32)],
+        window_secs: u64,
+    ) -> Result<crate::model::RateLimitDecision, DomainError>;
+
+    /// Purges expired rate-limit buckets in bounded batches.
+    async fn purge_expired(&self, now: DateTime<Utc>, batch_limit: u64)
+    -> Result<u64, DomainError>;
+}

@@ -14,8 +14,8 @@ pub use error::DomainError;
 pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, CaseAttachment,
     CreateCaseAttachment, DownloadedLineContent, IdempotencyRecord, IdempotencyStatus,
-    MAX_ATTACHMENT_BYTES, NewAuditLog, Order, OrderStatus, RefundCase, RefundCaseStatus,
-    RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+    MAX_ATTACHMENT_BYTES, NewAuditLog, Order, OrderStatus, RateLimitDecision, RefundCase,
+    RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
     canonical_provider_idempotency_key, extract_order_no, validate_image_attachment,
 };
 pub use money::{Currency, Money};
@@ -27,7 +27,7 @@ pub use ports::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
     CreateRefundCase, GatewayError, GatewayQueryResult, GatewayRefundRequest,
     GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore, LineContentFetcher,
-    LineNotifier, OrderRepository, PaymentGateway, RefundCaseRepository,
+    LineNotifier, OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SettleRefundOutcome, UserRepository,
 };
 

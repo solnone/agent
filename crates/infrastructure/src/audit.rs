@@ -1,6 +1,10 @@
 //! Tamper-evident, PII-redacted, hash-chained audit log writer and verifier.
 
-use std::{collections::BTreeMap, fmt::Write as _, str::FromStr};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+    str::FromStr,
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -14,8 +18,11 @@ use sha2::{Digest, Sha256};
 
 use crate::entities::audit_logs;
 
-/// Fixed 64-zero hex genesis hash anchoring the first entry in the audit chain.
+/// Fixed 64-zero hex genesis hash anchoring the first entry in each audit chain shard.
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Maximum supported number of independent hash-chain shards.
+pub const MAX_AUDIT_CHAIN_SHARDS: u16 = 64;
 
 const ADVISORY_LOCK_KEY: i64 = 8_472_910_421;
 
@@ -123,8 +130,38 @@ fn write_canonical_json(value: &Value, out: &mut String) -> Result<(), DomainErr
     Ok(())
 }
 
-/// Computes the deterministic SHA-256 hash linking an audit record to `prev_hash`.
+/// Deterministically maps `(entity_type, entity_id)` into shard `0..shard_count`.
+///
+/// Returns `0` when `shard_count <= 1` (single global chain).
+pub fn compute_audit_shard_id(entity_type: &str, entity_id: &str, shard_count: u16) -> i16 {
+    if shard_count <= 1 {
+        return 0;
+    }
+    let effective = shard_count.min(MAX_AUDIT_CHAIN_SHARDS);
+    let mut hasher = Sha256::new();
+    hasher.update(entity_type.as_bytes());
+    hasher.update(b":");
+    hasher.update(entity_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut prefix = [0u8; 8];
+    prefix.copy_from_slice(&digest[..8]);
+    let shard = u64::from_be_bytes(prefix) % u64::from(effective);
+    i16::try_from(shard).unwrap_or(0)
+}
+
+/// Computes the deterministic SHA-256 hash linking an audit record to `prev_hash` on shard `0`.
 pub fn compute_entry_hash(input: &AuditHashInput<'_>) -> Result<String, DomainError> {
+    compute_entry_hash_for_shard(input, 0)
+}
+
+/// Computes the deterministic SHA-256 hash linking an audit record to `prev_hash` within `shard_id`.
+///
+/// For `shard_id == 0`, the preimage is byte-for-byte identical to the legacy unsharded format;
+/// for `shard_id != 0`, `shard_id` is included in the hash to prevent cross-shard tampering.
+pub fn compute_entry_hash_for_shard(
+    input: &AuditHashInput<'_>,
+    shard_id: i16,
+) -> Result<String, DomainError> {
     let canonical_payload = canonicalize_json(input.payload_json)?;
     let ts_millis = input.created_at.timestamp_millis().to_string();
 
@@ -144,33 +181,60 @@ pub fn compute_entry_hash(input: &AuditHashInput<'_>) -> Result<String, DomainEr
         hasher.update(part.as_bytes());
         hasher.update([0x1f]);
     }
+    if shard_id != 0 {
+        hasher.update(shard_id.to_string().as_bytes());
+        hasher.update([0x1f]);
+    }
 
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Verifies cryptographic continuity of an ordered slice of audit entries starting from `GENESIS_HASH`.
+/// Verifies cryptographic continuity of an ordered slice of audit entries (supporting sharded chains).
 pub fn verify_audit_chain(entries: &[AuditLogEntry]) -> Result<(), DomainError> {
-    verify_audit_chain_from(entries, GENESIS_HASH)
+    let mut expected_prev_by_shard: HashMap<i16, String> = HashMap::new();
+    verify_audit_batch_sharded(entries, &mut expected_prev_by_shard)
 }
 
-/// Verifies cryptographic continuity of a contiguous slice of audit entries starting from `initial_prev_hash`.
+/// Verifies cryptographic continuity of a contiguous single-chain slice starting from `initial_prev_hash`.
 pub fn verify_audit_chain_from(
     entries: &[AuditLogEntry],
     initial_prev_hash: &str,
 ) -> Result<(), DomainError> {
     let mut expected_prev = initial_prev_hash;
     for entry in entries {
-        if entry.prev_hash != expected_prev {
-            return Err(DomainError::TamperDetected {
-                audit_id: entry.id,
-                reason: format!(
-                    "prev_hash mismatch: expected {expected_prev}, got {}",
-                    entry.prev_hash
-                ),
-            });
-        }
+        verify_single_entry(entry, expected_prev)?;
+        expected_prev = &entry.entry_hash;
+    }
+    Ok(())
+}
 
-        let recomputed = compute_entry_hash(&AuditHashInput {
+fn verify_audit_batch_sharded(
+    entries: &[AuditLogEntry],
+    expected_prev_by_shard: &mut HashMap<i16, String>,
+) -> Result<(), DomainError> {
+    for entry in entries {
+        let expected_prev = expected_prev_by_shard
+            .get(&entry.shard_id)
+            .map_or(GENESIS_HASH, String::as_str);
+        verify_single_entry(entry, expected_prev)?;
+        expected_prev_by_shard.insert(entry.shard_id, entry.entry_hash.clone());
+    }
+    Ok(())
+}
+
+fn verify_single_entry(entry: &AuditLogEntry, expected_prev: &str) -> Result<(), DomainError> {
+    if entry.prev_hash != expected_prev {
+        return Err(DomainError::TamperDetected {
+            audit_id: entry.id,
+            reason: format!(
+                "prev_hash mismatch on shard {}: expected {expected_prev}, got {}",
+                entry.shard_id, entry.prev_hash
+            ),
+        });
+    }
+
+    let recomputed = compute_entry_hash_for_shard(
+        &AuditHashInput {
             prev_hash: &entry.prev_hash,
             trace_id: &entry.trace_id,
             workflow_id: entry.workflow_id.as_deref(),
@@ -181,16 +245,15 @@ pub fn verify_audit_chain_from(
             action: &entry.action,
             payload_json: &entry.payload_json,
             created_at: entry.created_at,
-        })?;
+        },
+        entry.shard_id,
+    )?;
 
-        if entry.entry_hash != recomputed {
-            return Err(DomainError::TamperDetected {
-                audit_id: entry.id,
-                reason: "entry_hash mismatch: payload or metadata tampered".to_owned(),
-            });
-        }
-
-        expected_prev = &entry.entry_hash;
+    if entry.entry_hash != recomputed {
+        return Err(DomainError::TamperDetected {
+            audit_id: entry.id,
+            reason: "entry_hash mismatch: payload or metadata tampered".to_owned(),
+        });
     }
     Ok(())
 }
@@ -202,7 +265,7 @@ pub async fn verify_audit_log_stream(
 ) -> Result<usize, DomainError> {
     let page_size = batch_size.max(1);
     let mut after_id = 0_i64;
-    let mut expected_prev = GENESIS_HASH.to_owned();
+    let mut expected_prev_by_shard: HashMap<i16, String> = HashMap::new();
     let mut total_checked = 0usize;
 
     loop {
@@ -210,11 +273,10 @@ pub async fn verify_audit_log_stream(
         if batch.is_empty() {
             break;
         }
-        verify_audit_chain_from(&batch, &expected_prev)?;
+        verify_audit_batch_sharded(&batch, &mut expected_prev_by_shard)?;
         total_checked += batch.len();
         if let Some(last) = batch.last() {
             after_id = last.id;
-            expected_prev.clone_from(&last.entry_hash);
         }
         if (batch.len() as u64) < page_size {
             break;
@@ -224,22 +286,35 @@ pub async fn verify_audit_log_stream(
     Ok(total_checked)
 }
 
-/// `PostgreSQL`-backed append-only audit log repository using advisory locks to prevent chain forks.
+/// `PostgreSQL`-backed append-only audit log repository using per-shard advisory locks.
 #[derive(Clone)]
 pub struct PgAuditLogRepository {
     db: DatabaseConnection,
+    shard_count: u16,
 }
 
 impl PgAuditLogRepository {
-    /// Creates a new repository backed by the given `DatabaseConnection`.
+    /// Creates a new repository using a single global chain (`shard_count = 1`).
     pub const fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self { db, shard_count: 1 }
+    }
+
+    /// Creates a new repository distributing writes across `shard_count` independent chains (`1..=64`).
+    pub fn with_shards(db: DatabaseConnection, shard_count: u16) -> Self {
+        Self {
+            db,
+            shard_count: shard_count.clamp(1, MAX_AUDIT_CHAIN_SHARDS),
+        }
     }
 }
 
 #[async_trait]
 impl AuditLogRepository for PgAuditLogRepository {
     async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+        let shard_id =
+            compute_audit_shard_id(&entry.entity_type, &entry.entity_id, self.shard_count);
+        let lock_key = ADVISORY_LOCK_KEY.saturating_add(i64::from(shard_id));
+
         let tx =
             self.db.begin().await.map_err(|err| {
                 DomainError::Infrastructure(format!("audit tx begin failed: {err}"))
@@ -248,22 +323,24 @@ impl AuditLogRepository for PgAuditLogRepository {
         tx.execute_raw(Statement::from_sql_and_values(
             DbBackend::Postgres,
             "SELECT pg_advisory_xact_lock($1)",
-            [ADVISORY_LOCK_KEY.into()],
+            [lock_key.into()],
         ))
         .await
         .map_err(|err| DomainError::Infrastructure(format!("audit advisory lock failed: {err}")))?;
 
         let prev_hash = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ShardId.eq(shard_id))
             .order_by_desc(audit_logs::Column::Id)
             .one(&tx)
             .await
             .map_err(|err| DomainError::Infrastructure(format!("audit query failed: {err}")))?
             .map_or_else(|| GENESIS_HASH.to_owned(), |row| row.entry_hash);
 
-        let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry)?;
+        let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry, shard_id)?;
 
         let active = audit_logs::ActiveModel {
             id: sea_orm::ActiveValue::NotSet,
+            shard_id: Set(shard_id),
             trace_id: Set(entry.trace_id),
             workflow_id: Set(entry.workflow_id),
             entity_type: Set(entry.entity_type),
@@ -338,30 +415,35 @@ impl AuditLogRepository for PgAuditLogRepository {
 pub(crate) fn prepare_audit_entry(
     prev_hash: &str,
     entry: &NewAuditLog,
+    shard_id: i16,
 ) -> Result<(DateTime<Utc>, Value, String), DomainError> {
     let now = Utc::now();
     // Normalize timestamp to millisecond precision so DB round-trip matches hash calculation.
     let now_millis = DateTime::from_timestamp_millis(now.timestamp_millis())
         .ok_or_else(|| DomainError::Infrastructure("invalid audit timestamp".to_owned()))?;
     let redacted = redact_pii(&entry.payload_json);
-    let entry_hash = compute_entry_hash(&AuditHashInput {
-        prev_hash,
-        trace_id: &entry.trace_id,
-        workflow_id: entry.workflow_id.as_deref(),
-        entity_type: &entry.entity_type,
-        entity_id: &entry.entity_id,
-        actor_type: entry.actor_type,
-        actor_id: &entry.actor_id,
-        action: &entry.action,
-        payload_json: &redacted,
-        created_at: now_millis,
-    })?;
+    let entry_hash = compute_entry_hash_for_shard(
+        &AuditHashInput {
+            prev_hash,
+            trace_id: &entry.trace_id,
+            workflow_id: entry.workflow_id.as_deref(),
+            entity_type: &entry.entity_type,
+            entity_id: &entry.entity_id,
+            actor_type: entry.actor_type,
+            actor_id: &entry.actor_id,
+            action: &entry.action,
+            payload_json: &redacted,
+            created_at: now_millis,
+        },
+        shard_id,
+    )?;
     Ok((now_millis, redacted, entry_hash))
 }
 
 fn model_to_domain(m: audit_logs::Model) -> Result<AuditLogEntry, DomainError> {
     Ok(AuditLogEntry {
         id: m.id,
+        shard_id: m.shard_id,
         trace_id: m.trace_id,
         workflow_id: m.workflow_id,
         entity_type: m.entity_type,

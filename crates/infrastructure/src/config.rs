@@ -133,6 +133,7 @@ pub struct AppConfig {
     pub payment_gateway_base_url: Option<String>,
     pub payment_gateway_api_key: Option<SecretString>,
     pub attachment_storage_dir: String,
+    pub audit_chain_shards: u16,
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
@@ -194,6 +195,7 @@ impl AppConfig {
             env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY").map(SecretString::from);
         let attachment_storage_dir =
             env_or_default(&get, "ATTACHMENT_STORAGE_DIR", "./data/attachments");
+        let audit_chain_shards = parse_u16_env(&get, "AUDIT_CHAIN_SHARDS", 1)?;
 
         let enable_line_simulator = parse_bool_env(
             &get,
@@ -234,6 +236,7 @@ impl AppConfig {
             payment_gateway_base_url,
             payment_gateway_api_key,
             attachment_storage_dir,
+            audit_chain_shards,
             enable_line_simulator,
             operational_endpoints,
             refund_policy,
@@ -247,6 +250,17 @@ impl AppConfig {
     /// Enforces baseline secret length and strict production security invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_refund_policy(&self.refund_policy)?;
+        if self.audit_chain_shards == 0
+            || self.audit_chain_shards > crate::audit::MAX_AUDIT_CHAIN_SHARDS
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "AUDIT_CHAIN_SHARDS",
+                reason: format!(
+                    "must be between 1 and {}",
+                    crate::audit::MAX_AUDIT_CHAIN_SHARDS
+                ),
+            });
+        }
 
         if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
             return Err(ConfigError::InsecureConfig {
@@ -441,6 +455,19 @@ where
     match env_non_empty(get, key) {
         None => Ok(default),
         Some(raw) => raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+fn parse_u16_env<F>(get: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u16>().map_err(|_| ConfigError::InvalidValue {
             key,
             reason: format!("invalid unsigned integer '{raw}'"),
         }),
@@ -725,5 +752,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn audit_chain_shards_validates_bounds() {
+        let default_cfg = AppConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(default_cfg.audit_chain_shards, 1);
+
+        let custom_cfg = AppConfig::from_lookup(|key| match key {
+            "AUDIT_CHAIN_SHARDS" => Some("8".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom_cfg.audit_chain_shards, 8);
+
+        for invalid_value in ["0", "65"] {
+            let err = AppConfig::from_lookup(|key| match key {
+                "AUDIT_CHAIN_SHARDS" => Some(invalid_value.to_owned()),
+                _ => None,
+            });
+            assert!(matches!(
+                err,
+                Err(ConfigError::InvalidValue {
+                    key: "AUDIT_CHAIN_SHARDS",
+                    ..
+                })
+            ));
+        }
     }
 }

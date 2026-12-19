@@ -78,6 +78,7 @@ fn build_audit_entries(count: usize) -> Option<Vec<AuditLogEntry>> {
         .ok()?;
         entries.push(AuditLogEntry {
             id,
+            shard_id: 0,
             trace_id: "trace-bench".to_owned(),
             workflow_id: Some("wf-bench".to_owned()),
             entity_type: "refund_case".to_owned(),
