@@ -87,6 +87,7 @@ pub async fn login(
     let client_ip = extract_client_ip(
         &headers,
         connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
+        &state.trusted_proxy_cidrs,
     );
     if let Err(retry_after) = state
         .login_rate_limiter

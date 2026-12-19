@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use domain::{RateLimitDecision, RateLimitStore, UserRole};
-use infrastructure::{AuthClaims, InMemoryRateLimitStore};
+use infrastructure::{AuthClaims, InMemoryRateLimitStore, TrustedProxyCidr};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -33,28 +33,58 @@ fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned)
 }
 
-/// Extracts the client IP address from valid forwarding headers, falling back to `peer_ip`.
-pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<IpAddr>) -> String {
-    if let Some(ip) = headers
-        .get(&X_FORWARDED_FOR)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| raw.split(',').next())
-        .map(str::trim)
-        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
-    {
-        return ip.to_string();
+fn is_trusted_ip(ip: IpAddr, trusted_proxies: &[TrustedProxyCidr]) -> bool {
+    trusted_proxies.iter().any(|cidr| cidr.contains(ip))
+}
+
+fn parse_xff_right_to_left(raw: &str, trusted_proxies: &[TrustedProxyCidr]) -> Option<IpAddr> {
+    let mut parsed_hops = Vec::new();
+    for segment in raw.rsplit(',') {
+        let ip = segment.trim().parse::<IpAddr>().ok()?.to_canonical();
+        parsed_hops.push(ip);
+    }
+    if parsed_hops.is_empty() {
+        return None;
+    }
+    parsed_hops
+        .iter()
+        .copied()
+        .find(|ip| !is_trusted_ip(*ip, trusted_proxies))
+        .or_else(|| parsed_hops.last().copied())
+}
+
+/// Extracts the client IP address, trusting forwarding headers only when `peer_ip`
+/// belongs to `trusted_proxies`. Parses `X-Forwarded-For` right-to-left and returns
+/// the first untrusted hop to prevent spoofed leftmost entries.
+pub fn extract_client_ip(
+    headers: &HeaderMap,
+    peer_ip: Option<IpAddr>,
+    trusted_proxies: &[TrustedProxyCidr],
+) -> String {
+    let canonical_peer = peer_ip.map(|ip| ip.to_canonical());
+    let is_trusted_proxy = canonical_peer.is_some_and(|peer| is_trusted_ip(peer, trusted_proxies));
+
+    if is_trusted_proxy {
+        if let Some(ip) = headers
+            .get(&X_FORWARDED_FOR)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| parse_xff_right_to_left(raw, trusted_proxies))
+        {
+            return ip.to_string();
+        }
+
+        if let Some(ip) = headers
+            .get(&X_REAL_IP)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .and_then(|candidate| candidate.parse::<IpAddr>().ok())
+            .map(|ip| ip.to_canonical())
+        {
+            return ip.to_string();
+        }
     }
 
-    if let Some(ip) = headers
-        .get(&X_REAL_IP)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .and_then(|candidate| candidate.parse::<IpAddr>().ok())
-    {
-        return ip.to_string();
-    }
-
-    peer_ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
+    canonical_peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
 }
 
 /// Request trace identifier extracted from `x-request-id` or generated per request.
@@ -478,28 +508,59 @@ mod tests {
     }
 
     #[test]
-    fn extract_client_ip_prefers_valid_forwarded_headers_then_peer_ip() {
+    fn extract_client_ip_prefers_valid_forwarded_headers_only_from_trusted_proxy() {
         let peer: IpAddr = "192.0.2.50".parse().unwrap();
+        let mapped_peer: IpAddr = "::ffff:192.0.2.50".parse().unwrap();
+        let trusted = vec![
+            TrustedProxyCidr::parse("192.0.2.0/24").unwrap(),
+            TrustedProxyCidr::parse("10.0.0.0/8").unwrap(),
+        ];
 
-        // Valid x-forwarded-for list takes the first IP.
+        // Untrusted peer ignores spoofed forwarding headers.
         let mut headers = HeaderMap::new();
         headers.insert(
             X_FORWARDED_FOR,
-            HeaderValue::from_static(" 203.0.113.10 , 10.0.0.1 "),
+            HeaderValue::from_static(" 198.51.100.1 , 203.0.113.10 , 10.0.0.5 "),
         );
         headers.insert(X_REAL_IP, HeaderValue::from_static("198.51.100.7"));
-        assert_eq!(extract_client_ip(&headers, Some(peer)), "203.0.113.10");
+        assert_eq!(extract_client_ip(&headers, Some(peer), &[]), "192.0.2.50");
+        assert_eq!(extract_client_ip(&headers, None, &trusted), "unknown");
 
-        // Invalid x-forwarded-for falls back to valid x-real-ip.
-        headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("not-an-ip"));
-        assert_eq!(extract_client_ip(&headers, Some(peer)), "198.51.100.7");
+        // Trusted peer parses X-Forwarded-For right-to-left, skipping trusted hops
+        // and ignoring spoofed leftmost client entries.
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), &trusted),
+            "203.0.113.10"
+        );
 
-        // Invalid forwarding headers fall back to peer_ip.
+        // IPv4-mapped IPv6 peer matches IPv4 trusted CIDR.
+        assert_eq!(
+            extract_client_ip(&headers, Some(mapped_peer), &trusted),
+            "203.0.113.10"
+        );
+
+        // Invalid x-forwarded-for (even partial) falls back to valid x-real-ip.
+        headers.insert(
+            X_FORWARDED_FOR,
+            HeaderValue::from_static("not-an-ip, 203.0.113.10"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), &trusted),
+            "198.51.100.7"
+        );
+
+        // Invalid forwarding headers fall back to canonical peer_ip.
         headers.insert(X_REAL_IP, HeaderValue::from_static("also-invalid"));
-        assert_eq!(extract_client_ip(&headers, Some(peer)), "192.0.2.50");
+        assert_eq!(
+            extract_client_ip(&headers, Some(mapped_peer), &trusted),
+            "192.0.2.50"
+        );
 
         // No headers and no peer_ip falls back to "unknown".
-        assert_eq!(extract_client_ip(&HeaderMap::new(), None), "unknown");
+        assert_eq!(
+            extract_client_ip(&HeaderMap::new(), None, &trusted),
+            "unknown"
+        );
     }
 
     #[tokio::test]

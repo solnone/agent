@@ -1,6 +1,6 @@
 //! Typed application configuration loaded from environment variables.
 
-use std::env;
+use std::{env, net::IpAddr};
 
 use domain::RefundPolicyConfig;
 use secrecy::{ExposeSecret, SecretString};
@@ -10,6 +10,82 @@ use crate::auth::MIN_JWT_SECRET_LEN;
 
 const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
 const DEV_LINE_SECRET_DEFAULT: &str = "dev-line-secret";
+
+/// IPv4 or IPv6 CIDR range identifying a trusted reverse proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedProxyCidr {
+    /// IPv4 network prefix.
+    V4 { network: u32, mask: u32 },
+    /// IPv6 network prefix.
+    V6 { network: u128, mask: u128 },
+}
+
+fn parse_cidr_prefix(prefix_opt: Option<&str>, max: u8, raw: &str) -> Result<u8, ConfigError> {
+    let prefix = match prefix_opt {
+        Some(p) => p.parse::<u8>().map_err(|_| ConfigError::InvalidValue {
+            key: "TRUSTED_PROXY_CIDRS",
+            reason: format!("invalid prefix length in '{raw}'"),
+        })?,
+        None => max,
+    };
+    if prefix > max {
+        return Err(ConfigError::InvalidValue {
+            key: "TRUSTED_PROXY_CIDRS",
+            reason: format!("prefix length must be <= {max} in '{raw}'"),
+        });
+    }
+    Ok(prefix)
+}
+
+impl TrustedProxyCidr {
+    /// Parses a CIDR string (`10.0.0.0/8`, `::1/128`) or single IP (`127.0.0.1`).
+    pub fn parse(raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip, prefix)) => (ip.trim(), Some(prefix.trim())),
+            None => (trimmed, None),
+        };
+        let ip: IpAddr = ip_str.parse().map_err(|_| ConfigError::InvalidValue {
+            key: "TRUSTED_PROXY_CIDRS",
+            reason: format!("invalid IP/CIDR entry '{trimmed}'"),
+        })?;
+        match ip {
+            IpAddr::V4(v4) => {
+                let prefix = parse_cidr_prefix(prefix_opt, 32, trimmed)?;
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0_u32 << (32 - u32::from(prefix))
+                };
+                Ok(Self::V4 {
+                    network: v4.to_bits() & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) => {
+                let prefix = parse_cidr_prefix(prefix_opt, 128, trimmed)?;
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    !0_u128 << (128 - u32::from(prefix))
+                };
+                Ok(Self::V6 {
+                    network: v6.to_bits() & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    /// Returns `true` when `ip` (canonicalized for IPv4-mapped IPv6) falls inside this CIDR range.
+    pub fn contains(self, ip: IpAddr) -> bool {
+        match (self, ip.to_canonical()) {
+            (Self::V4 { network, mask }, IpAddr::V4(v4)) => (v4.to_bits() & mask) == network,
+            (Self::V6 { network, mask }, IpAddr::V6(v6)) => (v6.to_bits() & mask) == network,
+            _ => false,
+        }
+    }
+}
 
 /// Deployment environment controlling strictness of runtime security validation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,9 +211,11 @@ pub struct AppConfig {
     pub attachment_storage_dir: String,
     pub audit_chain_shards: u16,
     pub enable_line_simulator: bool,
+    pub allow_prod_mocks: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
     pub cors_allowed_origins: Vec<String>,
+    pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub log_format: LogFormat,
 }
 
@@ -202,6 +280,7 @@ impl AppConfig {
             "ENABLE_LINE_SIMULATOR",
             app_env != AppEnvironment::Production,
         )?;
+        let allow_prod_mocks = parse_bool_env(&get, "ALLOW_PROD_MOCKS", false)?;
         let operational_endpoints = parse_operational_endpoints(&get, app_env)?;
         let refund_policy = parse_refund_policy(&get)?;
         let cors_allowed_origins: Vec<String> =
@@ -211,6 +290,12 @@ impl AppConfig {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect();
+        let trusted_proxy_cidrs = env_or_default(&get, "TRUSTED_PROXY_CIDRS", "")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(TrustedProxyCidr::parse)
+            .collect::<Result<Vec<_>, _>>()?;
         let log_format = parse_log_format(&get)?;
 
         let config = Self {
@@ -238,9 +323,11 @@ impl AppConfig {
             attachment_storage_dir,
             audit_chain_shards,
             enable_line_simulator,
+            allow_prod_mocks,
             operational_endpoints,
             refund_policy,
             cors_allowed_origins,
+            trusted_proxy_cidrs,
             log_format,
         };
         config.validate()?;
@@ -304,6 +391,28 @@ impl AppConfig {
                     key: "ENABLE_LINE_SIMULATOR",
                     reason: "LINE simulator endpoint must be disabled in production".to_owned(),
                 });
+            }
+            if !self.allow_prod_mocks {
+                if self.llm_provider == LlmProviderKind::Mock {
+                    return Err(ConfigError::InsecureConfig {
+                        key: "LLM_PROVIDER",
+                        reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                    });
+                }
+                if self.payment_gateway_provider == PaymentGatewayKind::Mock {
+                    return Err(ConfigError::InsecureConfig {
+                        key: "PAYMENT_GATEWAY_PROVIDER",
+                        reason: "mock payment gateway is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                    });
+                }
+                if self
+                    .line_channel_access_token
+                    .expose_secret()
+                    .trim()
+                    .is_empty()
+                {
+                    return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
+                }
             }
             match self.llm_provider {
                 LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
@@ -589,6 +698,12 @@ mod tests {
             "APP_ENV" => Some(" production ".to_owned()),
             "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
             "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+            "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+            "LLM_PROVIDER" => Some("openai".to_owned()),
+            "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+            "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+            "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+            "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
             "TEMPORAL_ENABLED" => Some(" true ".to_owned()),
             _ => None,
         })
@@ -602,6 +717,7 @@ mod tests {
     fn production_config_rejects_default_secrets_and_simulator() {
         let mut cfg = default_test_config();
         cfg.app_env = AppEnvironment::Production;
+        cfg.allow_prod_mocks = true;
 
         // Default JWT secret rejected
         assert!(matches!(
@@ -632,8 +748,39 @@ mod tests {
             })
         ));
 
-        // Simulator disabled -> valid
+        // Simulator disabled -> valid when ALLOW_PROD_MOCKS=true
         cfg.enable_line_simulator = false;
+        assert!(cfg.validate().is_ok());
+
+        // Without ALLOW_PROD_MOCKS, production rejects mock LLM, mock payment gateway, and empty LINE token
+        cfg.allow_prod_mocks = false;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "LLM_PROVIDER",
+                ..
+            })
+        ));
+
+        cfg.llm_provider = LlmProviderKind::OpenAi;
+        cfg.openai_api_key = Some(SecretString::from("sk-prod"));
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InsecureConfig {
+                key: "PAYMENT_GATEWAY_PROVIDER",
+                ..
+            })
+        ));
+
+        cfg.payment_gateway_provider = PaymentGatewayKind::Http;
+        cfg.payment_gateway_base_url = Some("https://psp.example.com".to_owned());
+        cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"))
+        ));
+
+        cfg.line_channel_access_token = SecretString::from("real-line-access-token");
         assert!(cfg.validate().is_ok());
     }
 
@@ -641,6 +788,7 @@ mod tests {
     fn production_config_requires_sidrune_api_key_when_selected() {
         let mut cfg = default_test_config();
         cfg.app_env = AppEnvironment::Production;
+        cfg.allow_prod_mocks = true;
         cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
         cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
         cfg.enable_line_simulator = false;
@@ -670,6 +818,7 @@ mod tests {
         ));
 
         cfg.app_env = AppEnvironment::Production;
+        cfg.allow_prod_mocks = true;
         cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
         cfg.enable_line_simulator = false;
         cfg.line_channel_secret = SecretString::from("   ");
@@ -707,6 +856,7 @@ mod tests {
     fn production_defaults_disable_ops_swagger_and_metrics_endpoints() {
         let prod_cfg = AppConfig::from_lookup(|key| match key {
             "APP_ENV" => Some("production".to_owned()),
+            "ALLOW_PROD_MOCKS" => Some("true".to_owned()),
             "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
             "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
             _ => None,
@@ -778,6 +928,47 @@ mod tests {
                     ..
                 })
             ));
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_cidrs_parse_and_match_ipv4_and_ipv6() {
+        let cfg = AppConfig::from_lookup(|key| match key {
+            "TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8, 127.0.0.1, fd00::/8".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(cfg.trusted_proxy_cidrs.len(), 3);
+        assert!(cfg.trusted_proxy_cidrs[0].contains("10.20.30.40".parse().unwrap()));
+        assert!(cfg.trusted_proxy_cidrs[0].contains("::ffff:10.20.30.40".parse().unwrap()));
+        assert!(!cfg.trusted_proxy_cidrs[0].contains("192.168.1.1".parse().unwrap()));
+        assert!(cfg.trusted_proxy_cidrs[1].contains("127.0.0.1".parse().unwrap()));
+        assert!(!cfg.trusted_proxy_cidrs[1].contains("127.0.0.2".parse().unwrap()));
+        assert!(cfg.trusted_proxy_cidrs[2].contains("fd12::1".parse().unwrap()));
+        assert!(!cfg.trusted_proxy_cidrs[2].contains("2001:db8::1".parse().unwrap()));
+
+        // /0 matches all addresses in its family, /128 matches single IPv6.
+        let any_v4 = TrustedProxyCidr::parse("0.0.0.0/0").unwrap();
+        assert!(any_v4.contains("203.0.113.9".parse().unwrap()));
+        let exact_v6 = TrustedProxyCidr::parse("::1/128").unwrap();
+        assert!(exact_v6.contains("::1".parse().unwrap()));
+        assert!(!exact_v6.contains("::2".parse().unwrap()));
+
+        for bad in ["10.0.0.0/33", "fd00::/129", "not-an-ip/24"] {
+            let invalid = AppConfig::from_lookup(|key| match key {
+                "TRUSTED_PROXY_CIDRS" => Some(bad.to_owned()),
+                _ => None,
+            });
+            assert!(
+                matches!(
+                    invalid,
+                    Err(ConfigError::InvalidValue {
+                        key: "TRUSTED_PROXY_CIDRS",
+                        ..
+                    })
+                ),
+                "expected invalid CIDR error for {bad}"
+            );
         }
     }
 }

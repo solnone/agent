@@ -28,7 +28,7 @@ pub use auth::{
 };
 pub use config::{
     AppConfig, AppEnvironment, ConfigError, LlmProviderKind, LogFormat, OperationalEndpointsConfig,
-    PaymentGatewayKind,
+    PaymentGatewayKind, TrustedProxyCidr,
 };
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};

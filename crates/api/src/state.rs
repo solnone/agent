@@ -13,6 +13,7 @@ use infrastructure::{
     InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
     InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService,
     MockLineContentFetcher, MockPaymentGateway, OperationalEndpointsConfig, RefundExecutionService,
+    TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -44,6 +45,7 @@ pub struct AppState {
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub cors_allowed_origins: Vec<String>,
+    pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub login_rate_limiter: LoginRateLimiter,
     pub metrics_handle: Option<PrometheusHandle>,
 }
@@ -112,6 +114,7 @@ impl AppState {
             enable_line_simulator,
             operational_endpoints: OperationalEndpointsConfig::all_enabled(),
             cors_allowed_origins: vec!["http://localhost:3000".to_owned()],
+            trusted_proxy_cidrs: Vec::new(),
             login_rate_limiter: LoginRateLimiter::default(),
             metrics_handle: None,
         };

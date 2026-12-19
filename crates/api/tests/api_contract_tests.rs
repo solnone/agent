@@ -1520,8 +1520,12 @@ async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
     let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
     ctx.state.login_rate_limiter =
         api::middleware::LoginRateLimiter::new(2, std::time::Duration::from_secs(60));
+    ctx.state.trusted_proxy_cidrs =
+        vec![infrastructure::TrustedProxyCidr::parse("10.0.0.0/8").unwrap()];
     seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
-    let router = build_router(ctx.state);
+    let router = build_router(ctx.state).layer(axum::Extension(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([10, 0, 0, 1], 443)),
+    )));
 
     for attempt in 0..2 {
         let (st, _, _) = send_json(
@@ -1552,6 +1556,19 @@ async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
     .await
     .unwrap();
     assert_eq!(limited_st, StatusCode::TOO_MANY_REQUESTS);
+
+    // Prepending a spoofed leftmost X-Forwarded-For IP must still hit the 203.0.113.10 bucket.
+    let (spoofed_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[("x-forwarded-for", "198.51.100.99, 203.0.113.10")],
+        Some(json!({ "email": "reviewer@example.com", "password": "wrong-password" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spoofed_st, StatusCode::TOO_MANY_REQUESTS);
 
     // Same account from a different IP must not be locked out.
     let (other_ip_st, _, _) = send_json(

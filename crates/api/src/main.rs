@@ -114,6 +114,7 @@ async fn main() -> anyhow::Result<()> {
         enable_line_simulator: config.enable_line_simulator,
         operational_endpoints: config.operational_endpoints,
         cors_allowed_origins: config.cors_allowed_origins,
+        trusted_proxy_cidrs: config.trusted_proxy_cidrs,
         login_rate_limiter,
         metrics_handle: Some(metrics_handle),
     };
