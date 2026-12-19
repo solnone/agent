@@ -11,9 +11,9 @@
 | `LLM_PROVIDER` | 必要環境變數 | 模型／端點預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
 | `mock` | 無 | — | 離線確定性測試用（`MockRefundAgent`），預設值 |
-| `openai` | `OPENAI_API_KEY` | `OPENAI_MODEL=gpt-4o-mini` | OpenAI 官方 API |
+| `openai` | `OPENAI_API_KEY` | `OPENAI_MODEL=gpt-6-luna` | OpenAI 官方 API |
 | `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL=gemini-3.5-flash-lite` | Google Gemini API |
-| `sidrune` | `SIDRUNE_API_KEY` | `SIDRUNE_BASE_URL=https://global.sidrune.ai/v1`<br>`SIDRUNE_MODEL=gpt-4o-mini` | Sidrune AI（OpenAI 相容端點，請依帳號可用模型調整 `SIDRUNE_MODEL`） |
+| `sidrune` | `SIDRUNE_API_KEY` | `SIDRUNE_BASE_URL=https://global.sidrune.ai/v1`<br>`SIDRUNE_MODEL=gpt-5.4-mini` | Sidrune AI（OpenAI 相容端點，請依帳號可用模型調整 `SIDRUNE_MODEL`） |
 
 > [!NOTE]
 > 當 `APP_ENV=production` 且 `LLM_PROVIDER` 非 `mock` 時，啟動檢查會強制要求對應的 `*_API_KEY` 不可為空。
@@ -54,7 +54,7 @@ curl -sS -X POST "https://api.openai.com/v1/chat/completions" \
   -H "Authorization: Bearer <YOUR_OPENAI_API_KEY>" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-4o-mini",
+    "model": "gpt-6-luna",
     "messages": [{"role": "user", "content": "Reply with OK"}]
   }'
 ```
@@ -66,7 +66,7 @@ $headers = @{
   "Content-Type"  = "application/json"
 }
 $body = @{
-  model    = "gpt-4o-mini"
+  model    = "gpt-6-luna"
   messages = @(@{ role = "user"; content = "Reply with OK" })
 } | ConvertTo-Json -Depth 5
 

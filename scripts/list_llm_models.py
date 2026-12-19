@@ -27,7 +27,7 @@ DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 PROVIDER_DEFAULTS = {
     "openai": {
         "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
     },
     "gemini": {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -35,7 +35,7 @@ PROVIDER_DEFAULTS = {
     },
     "sidrune": {
         "base_url": "https://global.sidrune.ai/v1",
-        "model": "gpt-4o-mini",
+        "model": "gpt-5.4-mini",
     },
 }
 
