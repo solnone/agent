@@ -1,0 +1,254 @@
+//! Environment variable parsing helpers for [`super::AppConfig`].
+
+use domain::RefundPolicyConfig;
+
+use super::types::{
+    AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, LogFormat,
+    OperationalEndpointsConfig, PaymentGatewayKind,
+};
+
+pub(super) fn parse_cors_origins<F>(get: &F, app_env: AppEnvironment) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_cors = if app_env == AppEnvironment::Production {
+        ""
+    } else {
+        "http://localhost:3000"
+    };
+    env_or_default(get, "CORS_ALLOWED_ORIGINS", default_cors)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn parse_app_env<F>(get: &F) -> Result<AppEnvironment, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "APP_ENV", "development")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "development" | "dev" => Ok(AppEnvironment::Development),
+        "production" | "prod" => Ok(AppEnvironment::Production),
+        other => Err(ConfigError::InvalidValue {
+            key: "APP_ENV",
+            reason: format!("unsupported environment '{other}', expected development|production"),
+        }),
+    }
+}
+
+pub(super) fn parse_log_format<F>(get: &F) -> Result<LogFormat, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LOG_FORMAT", "pretty")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pretty" => Ok(LogFormat::Pretty),
+        "json" => Ok(LogFormat::Json),
+        other => Err(ConfigError::InvalidValue {
+            key: "LOG_FORMAT",
+            reason: format!("unsupported format '{other}', expected pretty|json"),
+        }),
+    }
+}
+
+pub(super) fn parse_llm_provider<F>(get: &F) -> Result<LlmProviderKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LLM_PROVIDER", "mock")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mock" => Ok(LlmProviderKind::Mock),
+        "openai" => Ok(LlmProviderKind::OpenAi),
+        "gemini" => Ok(LlmProviderKind::Gemini),
+        "sidrune" | "sidrune-ai" | "sidrune_ai" => Ok(LlmProviderKind::Sidrune),
+        other => Err(ConfigError::InvalidValue {
+            key: "LLM_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected mock|openai|gemini|sidrune"),
+        }),
+    }
+}
+
+pub(super) fn parse_payment_gateway_provider<F>(get: &F) -> Result<PaymentGatewayKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "PAYMENT_GATEWAY_PROVIDER", "mock")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "mock" => Ok(PaymentGatewayKind::Mock),
+        "http" => Ok(PaymentGatewayKind::Http),
+        other => Err(ConfigError::InvalidValue {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected mock|http"),
+        }),
+    }
+}
+
+pub(super) fn parse_attachment_storage_provider<F>(
+    get: &F,
+) -> Result<AttachmentStorageKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "ATTACHMENT_STORAGE_PROVIDER", "local")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "local" => Ok(AttachmentStorageKind::Local),
+        "s3" => Ok(AttachmentStorageKind::S3),
+        other => Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_STORAGE_PROVIDER",
+            reason: format!("unsupported provider '{other}', expected local|s3"),
+        }),
+    }
+}
+
+pub(super) fn env_or_default<F>(get: &F, key: &str, default: &str) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_non_empty(get, key).unwrap_or_else(|| default.to_owned())
+}
+
+pub(super) fn env_non_empty<F>(get: &F, key: &str) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    get(key).and_then(|v| {
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+pub(super) fn parse_bool_env<F>(
+    get: &F,
+    key: &'static str,
+    default: bool,
+) -> Result<bool, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(ConfigError::InvalidValue {
+                key,
+                reason: format!("invalid boolean '{raw}'"),
+            }),
+        },
+    }
+}
+
+pub(super) fn parse_i64_env<F>(get: &F, key: &'static str, default: i64) -> Result<i64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<i64>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid integer '{raw}'"),
+        }),
+    }
+}
+
+pub(super) fn parse_u32_env<F>(get: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+pub(super) fn parse_u16_env<F>(get: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u16>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+pub(super) fn parse_operational_endpoints<F>(
+    get: &F,
+    app_env: AppEnvironment,
+) -> Result<OperationalEndpointsConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let defaults = OperationalEndpointsConfig::for_environment(app_env);
+    Ok(OperationalEndpointsConfig {
+        swagger_ui: parse_bool_env(get, "ENABLE_SWAGGER_UI", defaults.swagger_ui)?,
+        metrics: parse_bool_env(get, "ENABLE_METRICS_ENDPOINT", defaults.metrics)?,
+        ops_dashboard: parse_bool_env(get, "ENABLE_OPS_DASHBOARD", defaults.ops_dashboard)?,
+    })
+}
+
+pub(super) fn parse_refund_policy<F>(get: &F) -> Result<RefundPolicyConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_policy = RefundPolicyConfig::default();
+    Ok(RefundPolicyConfig {
+        refund_window_days: parse_i64_env(
+            get,
+            "REFUND_WINDOW_DAYS",
+            default_policy.refund_window_days,
+        )?,
+        human_review_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_HUMAN_REVIEW_THRESHOLD_TWD",
+            default_policy.human_review_threshold_minor,
+        )?,
+        finance_approval_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+            default_policy.finance_approval_threshold_minor,
+        )?,
+        usd_human_review_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS",
+            default_policy.usd_human_review_threshold_minor,
+        )?,
+        usd_finance_approval_threshold_minor: parse_i64_env(
+            get,
+            "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS",
+            default_policy.usd_finance_approval_threshold_minor,
+        )?,
+        frequent_refund_threshold: parse_u32_env(
+            get,
+            "REFUND_FREQUENT_THRESHOLD",
+            default_policy.frequent_refund_threshold,
+        )?,
+    })
+}

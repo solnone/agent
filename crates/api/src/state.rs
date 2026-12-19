@@ -4,24 +4,17 @@ use std::sync::Arc;
 
 use domain::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
-    IdempotencyStore, LineContentFetcher, OrderRepository, PaymentGateway, RefundCaseRepository,
-    RefundPolicyConfig, RefundSettlementRepository, RefundTransactionRepository, UserRepository,
+    CustomerSessionLock, IdempotencyStore, LineContentFetcher, OrderRepository, PaymentGateway,
+    RefundCaseRepository, RefundPolicyConfig, RefundSettlementRepository,
+    RefundTransactionRepository, UserRepository,
 };
 use infrastructure::{
-    InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
-    InMemoryCaseAttachmentRepository, InMemoryIdempotencyStore, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
-    InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService,
-    MockLineContentFetcher, MockPaymentGateway, OperationalEndpointsConfig, RefundExecutionService,
-    TrustedProxyCidr,
+    JwtService, OperationalEndpointsConfig, RefundExecutionService, TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 
-use crate::{
-    middleware::LoginRateLimiter,
-    workflow_port::{RecordingWorkflowDispatcher, WorkflowDispatcher},
-};
+use crate::{middleware::LoginRateLimiter, workflow_port::WorkflowDispatcher};
 
 /// Shared dependency container passed to Axum via `Router::with_state`.
 #[derive(Clone)]
@@ -36,6 +29,7 @@ pub struct AppState {
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
     pub settlement: Arc<dyn RefundSettlementRepository>,
     pub idempotency: Arc<dyn IdempotencyStore>,
+    pub session_lock: Arc<dyn CustomerSessionLock>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
     pub audit_hmac_key: Option<SecretString>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
@@ -52,30 +46,41 @@ pub struct AppState {
 }
 
 /// Convenience bundle exposing concrete test doubles backing `AppState::in_memory_for_test`.
+#[cfg(any(test, feature = "test-support"))]
 pub struct InMemoryTestContext {
     pub state: AppState,
-    pub users: InMemoryUserRepository,
-    pub orders: InMemoryOrderRepository,
-    pub cases: InMemoryRefundCaseRepository,
-    pub attachments: InMemoryCaseAttachmentRepository,
-    pub attachment_storage: InMemoryAttachmentStorage,
-    pub line_content_fetcher: MockLineContentFetcher,
-    pub approvals: InMemoryApprovalTaskRepository,
-    pub refund_txs: InMemoryRefundTransactionRepository,
-    pub settlement: InMemoryRefundSettlementRepository,
-    pub idempotency: InMemoryIdempotencyStore,
-    pub audit_logs: InMemoryAuditLogRepository,
-    pub payment_gateway: MockPaymentGateway,
-    pub workflow_dispatcher: RecordingWorkflowDispatcher,
+    pub users: infrastructure::InMemoryUserRepository,
+    pub orders: infrastructure::InMemoryOrderRepository,
+    pub cases: infrastructure::InMemoryRefundCaseRepository,
+    pub attachments: infrastructure::InMemoryCaseAttachmentRepository,
+    pub attachment_storage: infrastructure::InMemoryAttachmentStorage,
+    pub line_content_fetcher: infrastructure::MockLineContentFetcher,
+    pub approvals: infrastructure::InMemoryApprovalTaskRepository,
+    pub refund_txs: infrastructure::InMemoryRefundTransactionRepository,
+    pub settlement: infrastructure::InMemoryRefundSettlementRepository,
+    pub idempotency: infrastructure::InMemoryIdempotencyStore,
+    pub session_lock: infrastructure::InMemoryCustomerSessionLock,
+    pub audit_logs: infrastructure::InMemoryAuditLogRepository,
+    pub payment_gateway: infrastructure::MockPaymentGateway,
+    pub workflow_dispatcher: crate::workflow_port::RecordingWorkflowDispatcher,
 }
 
 impl AppState {
     /// Builds an isolated in-memory `AppState` for deterministic contract tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn in_memory_for_test(
         jwt_secret: &str,
         line_channel_secret: &str,
         enable_line_simulator: bool,
     ) -> Result<InMemoryTestContext, domain::DomainError> {
+        use infrastructure::{
+            InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
+            InMemoryCaseAttachmentRepository, InMemoryCustomerSessionLock,
+            InMemoryIdempotencyStore, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+            InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
+            InMemoryUserRepository, MockLineContentFetcher, MockPaymentGateway,
+        };
+
         let users = InMemoryUserRepository::new();
         let orders = InMemoryOrderRepository::new();
         let cases = InMemoryRefundCaseRepository::new();
@@ -85,6 +90,7 @@ impl AppState {
         let approvals = InMemoryApprovalTaskRepository::new();
         let refund_txs = InMemoryRefundTransactionRepository::new();
         let idempotency = InMemoryIdempotencyStore::new();
+        let session_lock = InMemoryCustomerSessionLock::new();
         let audit_logs = InMemoryAuditLogRepository::new();
         let settlement = InMemoryRefundSettlementRepository::new(
             orders.clone(),
@@ -93,7 +99,7 @@ impl AppState {
         )
         .with_audit_logs(audit_logs.clone());
         let payment_gateway = MockPaymentGateway::new();
-        let workflow_dispatcher = RecordingWorkflowDispatcher::new();
+        let workflow_dispatcher = crate::workflow_port::RecordingWorkflowDispatcher::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
 
         let state = Self {
@@ -107,6 +113,7 @@ impl AppState {
             refund_txs: Arc::new(refund_txs.clone()),
             settlement: Arc::new(settlement.clone()),
             idempotency: Arc::new(idempotency.clone()),
+            session_lock: Arc::new(session_lock.clone()),
             audit_logs: Arc::new(audit_logs.clone()),
             audit_hmac_key: None,
             payment_gateway: Arc::new(payment_gateway.clone()),
@@ -134,6 +141,7 @@ impl AppState {
             refund_txs,
             settlement,
             idempotency,
+            session_lock,
             audit_logs,
             payment_gateway,
             workflow_dispatcher,

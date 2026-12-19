@@ -1,0 +1,223 @@
+//! Security and invariant validation for [`AppConfig`].
+
+use domain::RefundPolicyConfig;
+use secrecy::ExposeSecret;
+
+use crate::auth::MIN_JWT_SECRET_LEN;
+
+use super::{
+    AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
+    types::{
+        AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, PaymentGatewayKind,
+    },
+};
+
+impl AppConfig {
+    /// Enforces baseline secret length and strict production security invariants.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        validate_refund_policy(&self.refund_policy)?;
+        if self.audit_chain_shards == 0
+            || self.audit_chain_shards > crate::audit::MAX_AUDIT_CHAIN_SHARDS
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "AUDIT_CHAIN_SHARDS",
+                reason: format!(
+                    "must be between 1 and {}",
+                    crate::audit::MAX_AUDIT_CHAIN_SHARDS
+                ),
+            });
+        }
+
+        if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
+            return Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
+            });
+        }
+
+        if let Some(key) = &self.audit_hmac_key
+            && key.expose_secret().len() < crate::audit::MIN_AUDIT_HMAC_KEY_LEN
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "AUDIT_HMAC_KEY",
+                reason: format!(
+                    "must be at least {} bytes",
+                    crate::audit::MIN_AUDIT_HMAC_KEY_LEN
+                ),
+            });
+        }
+
+        self.validate_payment_gateway()?;
+        self.validate_attachment_storage()?;
+
+        if self.app_env == AppEnvironment::Production {
+            self.validate_production()?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_payment_gateway(&self) -> Result<(), ConfigError> {
+        if self.payment_gateway_provider != PaymentGatewayKind::Http {
+            return Ok(());
+        }
+        self.validate_service_url(
+            "PAYMENT_GATEWAY_BASE_URL",
+            self.payment_gateway_base_url.as_deref(),
+        )?;
+        if self.payment_gateway_api_key.is_none() {
+            return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
+        }
+        Ok(())
+    }
+
+    fn validate_attachment_storage(&self) -> Result<(), ConfigError> {
+        if self.attachment_storage_provider != AttachmentStorageKind::S3 {
+            return Ok(());
+        }
+        self.validate_service_url(
+            "ATTACHMENT_S3_ENDPOINT",
+            self.attachment_s3_endpoint.as_deref(),
+        )?;
+        if self.attachment_s3_bucket.is_none() {
+            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_BUCKET"));
+        }
+        if self.attachment_s3_access_key_id.is_none() {
+            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_ACCESS_KEY_ID"));
+        }
+        if self.attachment_s3_secret_access_key.is_none() {
+            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_SECRET_ACCESS_KEY"));
+        }
+        Ok(())
+    }
+
+    fn validate_service_url(
+        &self,
+        key: &'static str,
+        url: Option<&str>,
+    ) -> Result<(), ConfigError> {
+        match url {
+            Some(u) if u.starts_with("https://") => Ok(()),
+            Some(u) if u.starts_with("http://") => {
+                if self.app_env == AppEnvironment::Production && !self.allow_prod_mocks {
+                    return Err(ConfigError::InsecureConfig {
+                        key,
+                        reason: "must use https:// in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                    });
+                }
+                Ok(())
+            }
+            Some(_) => Err(ConfigError::InvalidValue {
+                key,
+                reason: "must start with http:// or https://".to_owned(),
+            }),
+            None => Err(ConfigError::MissingEnv(key)),
+        }
+    }
+
+    fn validate_production(&self) -> Result<(), ConfigError> {
+        if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
+            return Err(ConfigError::InsecureConfig {
+                key: "JWT_SECRET",
+                reason: "default development JWT secret is forbidden in production".to_owned(),
+            });
+        }
+        let line_secret = self.line_channel_secret.expose_secret();
+        if line_secret.trim().is_empty() || line_secret == DEV_LINE_SECRET_DEFAULT {
+            return Err(ConfigError::InsecureConfig {
+                key: "LINE_CHANNEL_SECRET",
+                reason: "non-default LINE_CHANNEL_SECRET is required in production".to_owned(),
+            });
+        }
+        if self.enable_line_simulator {
+            return Err(ConfigError::InsecureConfig {
+                key: "ENABLE_LINE_SIMULATOR",
+                reason: "LINE simulator endpoint must be disabled in production".to_owned(),
+            });
+        }
+        if !self.allow_prod_mocks {
+            if !self.temporal_enabled {
+                return Err(ConfigError::InsecureConfig {
+                    key: "TEMPORAL_ENABLED",
+                    reason: "TEMPORAL_ENABLED must be true in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self.llm_provider == LlmProviderKind::Mock {
+                return Err(ConfigError::InsecureConfig {
+                    key: "LLM_PROVIDER",
+                    reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self.payment_gateway_provider == PaymentGatewayKind::Mock {
+                return Err(ConfigError::InsecureConfig {
+                    key: "PAYMENT_GATEWAY_PROVIDER",
+                    reason: "mock payment gateway is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
+            if self
+                .line_channel_access_token
+                .expose_secret()
+                .trim()
+                .is_empty()
+            {
+                return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
+            }
+        }
+        self.validate_production_llm_credentials()
+    }
+
+    fn validate_production_llm_credentials(&self) -> Result<(), ConfigError> {
+        match self.llm_provider {
+            LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("OPENAI_API_KEY"))
+            }
+            LlmProviderKind::Gemini if self.gemini_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("GEMINI_API_KEY"))
+            }
+            LlmProviderKind::Sidrune if self.sidrune_api_key.is_none() => {
+                Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+fn validate_refund_policy(policy: &RefundPolicyConfig) -> Result<(), ConfigError> {
+    if policy.refund_window_days <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_WINDOW_DAYS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.human_review_threshold_minor <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_HUMAN_REVIEW_THRESHOLD_TWD",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.finance_approval_threshold_minor < policy.human_review_threshold_minor {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+            reason: "must be >= REFUND_HUMAN_REVIEW_THRESHOLD_TWD".to_owned(),
+        });
+    }
+    if policy.usd_human_review_threshold_minor <= 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if policy.usd_finance_approval_threshold_minor < policy.usd_human_review_threshold_minor {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS",
+            reason: "must be >= REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS".to_owned(),
+        });
+    }
+    if policy.frequent_refund_threshold == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "REFUND_FREQUENT_THRESHOLD",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    Ok(())
+}

@@ -32,7 +32,9 @@ use crate::{
 };
 
 pub use handlers::health::HealthResponse;
-pub use state::{AppState, InMemoryTestContext};
+pub use state::AppState;
+#[cfg(any(test, feature = "test-support"))]
+pub use state::InMemoryTestContext;
 pub use workflow_port::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher,
 };

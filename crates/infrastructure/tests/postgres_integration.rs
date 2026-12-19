@@ -49,6 +49,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_immutable_audit_chain(&db, order.id).await.unwrap();
     verify_sharded_audit_chain(&db).await.unwrap();
     verify_keyed_hmac_audit_chain(&db).await.unwrap();
+    verify_pg_session_lock(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -870,5 +871,19 @@ async fn verify_keyed_hmac_audit_chain(db: &DatabaseConnection) -> TestResult {
         verify_audit_chain_from_with_key(std::slice::from_ref(&entry), &entry.prev_hash, None),
         Err(DomainError::TamperDetected { .. })
     ));
+    Ok(())
+}
+
+async fn verify_pg_session_lock(db: &DatabaseConnection) -> TestResult {
+    use domain::CustomerSessionLock;
+    use infrastructure::PgCustomerSessionLock;
+
+    let lock = PgCustomerSessionLock::new(db.clone());
+    let customer = format!("U-PG-LOCK-{}", Uuid::new_v4());
+    let g1 = lock.acquire(&customer).await?;
+    g1.release().await;
+
+    let g2 = lock.acquire(&customer).await?;
+    g2.release().await;
     Ok(())
 }

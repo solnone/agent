@@ -32,5 +32,10 @@ utoipa-swagger-ui.workspace = true
 uuid.workspace = true
 workflows.workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dev-dependencies]
+api = { path = ".", features = ["test-support"] }
 tower.workspace = true

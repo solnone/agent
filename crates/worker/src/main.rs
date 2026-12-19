@@ -6,11 +6,11 @@ use agent::build_refund_agent;
 use anyhow::Context;
 use domain::LineNotifier;
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, LocalFileAttachmentStorage, MockLineNotifier,
-    PaymentGatewayKind, PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository,
-    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, build_line_content_fetcher,
-    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
+    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
+    PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgOrderRepository,
+    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
+    PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_payment_gateway,
+    connect_database, init_tracing, seed_demo_data,
 };
 use migration::run_locked_migrations;
 use secrecy::ExposeSecret;
@@ -97,9 +97,8 @@ async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities>
             .with_audit_hmac_key(config.audit_hmac_key.clone()),
     );
     let attachments = Arc::new(PgCaseAttachmentRepository::new(db.clone()));
-    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
-        &config.attachment_storage_dir,
-    ));
+    let attachment_storage =
+        build_attachment_storage(config).context("failed to initialize attachment storage")?;
     let audit_logs = Arc::new(
         PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
             .with_hmac_key(config.audit_hmac_key.clone()),

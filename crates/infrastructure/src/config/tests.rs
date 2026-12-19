@@ -1,0 +1,453 @@
+use super::*;
+
+fn default_test_config() -> AppConfig {
+    AppConfig::from_lookup(|_| None).unwrap()
+}
+
+#[test]
+fn default_config_loads_without_missing_env() {
+    let cfg = default_test_config();
+    assert_eq!(cfg.app_env, AppEnvironment::Development);
+    assert!(cfg.enable_line_simulator);
+    assert_eq!(
+        cfg.attachment_storage_provider,
+        AttachmentStorageKind::Local
+    );
+}
+
+#[test]
+fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
+    let prod_cfg = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some(" production ".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "TEMPORAL_ENABLED" => Some(" true ".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(prod_cfg.app_env, AppEnvironment::Production);
+    assert!(!prod_cfg.enable_line_simulator);
+    assert!(prod_cfg.temporal_enabled);
+}
+
+#[test]
+fn production_config_rejects_default_secrets_and_simulator() {
+    let mut cfg = default_test_config();
+    cfg.app_env = AppEnvironment::Production;
+    cfg.allow_prod_mocks = true;
+
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "JWT_SECRET",
+            ..
+        })
+    ));
+
+    cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "LINE_CHANNEL_SECRET",
+            ..
+        })
+    ));
+
+    cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "ENABLE_LINE_SIMULATOR",
+            ..
+        })
+    ));
+
+    cfg.enable_line_simulator = false;
+    assert!(cfg.validate().is_ok());
+
+    cfg.allow_prod_mocks = false;
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "TEMPORAL_ENABLED",
+            ..
+        })
+    ));
+
+    cfg.temporal_enabled = true;
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "LLM_PROVIDER",
+            ..
+        })
+    ));
+
+    cfg.llm_provider = LlmProviderKind::OpenAi;
+    cfg.openai_api_key = Some(SecretString::from("sk-prod"));
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            ..
+        })
+    ));
+
+    cfg.payment_gateway_provider = PaymentGatewayKind::Http;
+    cfg.payment_gateway_base_url = Some("https://psp.example.com".to_owned());
+    cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"))
+    ));
+
+    cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn production_config_rejects_temporal_disabled_unless_prod_mocks_allowed() {
+    let base_lookup = |allow_prod_mocks: Option<&str>| {
+        let allow = allow_prod_mocks.map(str::to_owned);
+        AppConfig::from_lookup(move |key| match key {
+            "APP_ENV" => Some("production".to_owned()),
+            "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+            "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+            "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+            "LLM_PROVIDER" => Some("openai".to_owned()),
+            "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+            "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+            "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+            "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+            "TEMPORAL_ENABLED" => Some("false".to_owned()),
+            "ALLOW_PROD_MOCKS" => allow.clone(),
+            _ => None,
+        })
+    };
+
+    assert!(matches!(
+        base_lookup(None),
+        Err(ConfigError::InsecureConfig {
+            key: "TEMPORAL_ENABLED",
+            ..
+        })
+    ));
+    let overridden = base_lookup(Some("true")).unwrap();
+    assert!(!overridden.temporal_enabled);
+    assert!(overridden.allow_prod_mocks);
+}
+
+#[test]
+fn production_config_requires_sidrune_api_key_when_selected() {
+    let mut cfg = default_test_config();
+    cfg.app_env = AppEnvironment::Production;
+    cfg.allow_prod_mocks = true;
+    cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+    cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+    cfg.enable_line_simulator = false;
+    cfg.llm_provider = LlmProviderKind::Sidrune;
+    cfg.sidrune_api_key = None;
+
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("SIDRUNE_API_KEY"))
+    ));
+
+    cfg.sidrune_api_key = Some(SecretString::from("sk-sidrune-test"));
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() {
+    let mut cfg = default_test_config();
+    cfg.app_env = AppEnvironment::Development;
+    cfg.jwt_secret = SecretString::from("short-key");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "JWT_SECRET",
+            ..
+        })
+    ));
+
+    cfg.app_env = AppEnvironment::Production;
+    cfg.allow_prod_mocks = true;
+    cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+    cfg.enable_line_simulator = false;
+    cfg.line_channel_secret = SecretString::from("   ");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "LINE_CHANNEL_SECRET",
+            ..
+        })
+    ));
+
+    cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+    cfg.llm_provider = LlmProviderKind::OpenAi;
+    cfg.openai_api_key = None;
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("OPENAI_API_KEY"))
+    ));
+
+    cfg.openai_api_key = Some(SecretString::from("sk-openai"));
+    assert!(cfg.validate().is_ok());
+
+    cfg.llm_provider = LlmProviderKind::Gemini;
+    cfg.gemini_api_key = None;
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("GEMINI_API_KEY"))
+    ));
+
+    cfg.gemini_api_key = Some(SecretString::from("gemini-key"));
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn production_defaults_disable_ops_swagger_and_metrics_endpoints() {
+    let prod_cfg = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "ALLOW_PROD_MOCKS" => Some("true".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        prod_cfg.operational_endpoints,
+        OperationalEndpointsConfig::all_disabled()
+    );
+}
+
+#[test]
+fn refund_policy_can_be_configured_and_validated_via_env() {
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "REFUND_WINDOW_DAYS" => Some("30".to_owned()),
+        "REFUND_HUMAN_REVIEW_THRESHOLD_TWD" => Some("5000".to_owned()),
+        "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD" => Some("25000".to_owned()),
+        "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS" => Some("15000".to_owned()),
+        "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS" => Some("80000".to_owned()),
+        "REFUND_FREQUENT_THRESHOLD" => Some("5".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.refund_policy.refund_window_days, 30);
+    assert_eq!(cfg.refund_policy.human_review_threshold_minor, 5000);
+    assert_eq!(cfg.refund_policy.finance_approval_threshold_minor, 25000);
+    assert_eq!(cfg.refund_policy.usd_human_review_threshold_minor, 15000);
+    assert_eq!(
+        cfg.refund_policy.usd_finance_approval_threshold_minor,
+        80000
+    );
+    assert_eq!(cfg.refund_policy.frequent_refund_threshold, 5);
+
+    let invalid = AppConfig::from_lookup(|key| match key {
+        "REFUND_HUMAN_REVIEW_THRESHOLD_TWD" => Some("10000".to_owned()),
+        "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD" => Some("5000".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        invalid,
+        Err(ConfigError::InvalidValue {
+            key: "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn audit_chain_shards_validates_bounds() {
+    let default_cfg = AppConfig::from_lookup(|_| None).unwrap();
+    assert_eq!(default_cfg.audit_chain_shards, 1);
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "AUDIT_CHAIN_SHARDS" => Some("8".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.audit_chain_shards, 8);
+
+    for invalid_value in ["0", "65"] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "AUDIT_CHAIN_SHARDS" => Some(invalid_value.to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            err,
+            Err(ConfigError::InvalidValue {
+                key: "AUDIT_CHAIN_SHARDS",
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn trusted_proxy_cidrs_parse_and_match_ipv4_and_ipv6() {
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8, 127.0.0.1, fd00::/8".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(cfg.trusted_proxy_cidrs.len(), 3);
+    assert!(cfg.trusted_proxy_cidrs[0].contains("10.20.30.40".parse().unwrap()));
+    assert!(cfg.trusted_proxy_cidrs[0].contains("::ffff:10.20.30.40".parse().unwrap()));
+    assert!(!cfg.trusted_proxy_cidrs[0].contains("192.168.1.1".parse().unwrap()));
+    assert!(cfg.trusted_proxy_cidrs[1].contains("127.0.0.1".parse().unwrap()));
+    assert!(!cfg.trusted_proxy_cidrs[1].contains("127.0.0.2".parse().unwrap()));
+    assert!(cfg.trusted_proxy_cidrs[2].contains("fd12::1".parse().unwrap()));
+    assert!(!cfg.trusted_proxy_cidrs[2].contains("2001:db8::1".parse().unwrap()));
+
+    let any_v4 = TrustedProxyCidr::parse("0.0.0.0/0").unwrap();
+    assert!(any_v4.contains("203.0.113.9".parse().unwrap()));
+    let exact_v6 = TrustedProxyCidr::parse("::1/128").unwrap();
+    assert!(exact_v6.contains("::1".parse().unwrap()));
+    assert!(!exact_v6.contains("::2".parse().unwrap()));
+
+    for bad in ["10.0.0.0/33", "fd00::/129", "not-an-ip/24"] {
+        let invalid = AppConfig::from_lookup(|key| match key {
+            "TRUSTED_PROXY_CIDRS" => Some(bad.to_owned()),
+            _ => None,
+        });
+        assert!(
+            matches!(
+                invalid,
+                Err(ConfigError::InvalidValue {
+                    key: "TRUSTED_PROXY_CIDRS",
+                    ..
+                })
+            ),
+            "expected invalid CIDR error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn audit_hmac_key_validates_minimum_length() {
+    let too_short = AppConfig::from_lookup(|key| match key {
+        "AUDIT_HMAC_KEY" => Some("short-key".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        too_short,
+        Err(ConfigError::InsecureConfig {
+            key: "AUDIT_HMAC_KEY",
+            ..
+        })
+    ));
+
+    let valid = AppConfig::from_lookup(|key| match key {
+        "AUDIT_HMAC_KEY" => Some("audit-hmac-secret-key-at-least-32-bytes-long".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(valid.audit_hmac_key.is_some());
+}
+
+#[test]
+fn production_requires_https_gateway_and_empty_default_cors() {
+    let dev = AppConfig::from_lookup(|_| None).unwrap();
+    assert_eq!(dev.cors_allowed_origins, vec!["http://localhost:3000"]);
+
+    let prod_lookup = |gw_url: &str, allow_mocks: Option<&str>| {
+        let url = gw_url.to_owned();
+        let allow = allow_mocks.map(str::to_owned);
+        AppConfig::from_lookup(move |key| match key {
+            "APP_ENV" => Some("production".to_owned()),
+            "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+            "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+            "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+            "LLM_PROVIDER" => Some("openai".to_owned()),
+            "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+            "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+            "PAYMENT_GATEWAY_BASE_URL" => Some(url.clone()),
+            "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+            "ALLOW_PROD_MOCKS" => allow.clone(),
+            _ => None,
+        })
+    };
+
+    assert!(matches!(
+        prod_lookup("http://psp.example.com", None),
+        Err(ConfigError::InsecureConfig {
+            key: "PAYMENT_GATEWAY_BASE_URL",
+            ..
+        })
+    ));
+    let overridden = prod_lookup("http://psp.example.com", Some("true")).unwrap();
+    assert_eq!(overridden.cors_allowed_origins, Vec::<String>::new());
+
+    let secure = prod_lookup("https://psp.example.com", None).unwrap();
+    assert_eq!(secure.cors_allowed_origins, Vec::<String>::new());
+}
+
+#[test]
+fn s3_attachment_storage_validates_required_fields_and_https_in_prod() {
+    let missing_endpoint = AppConfig::from_lookup(|key| match key {
+        "ATTACHMENT_STORAGE_PROVIDER" => Some("s3".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        missing_endpoint,
+        Err(ConfigError::MissingEnv("ATTACHMENT_S3_ENDPOINT"))
+    ));
+
+    let missing_bucket = AppConfig::from_lookup(|key| match key {
+        "ATTACHMENT_STORAGE_PROVIDER" => Some("s3".to_owned()),
+        "ATTACHMENT_S3_ENDPOINT" => Some("http://localhost:9000".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        missing_bucket,
+        Err(ConfigError::MissingEnv("ATTACHMENT_S3_BUCKET"))
+    ));
+
+    let dev_http = AppConfig::from_lookup(|key| match key {
+        "ATTACHMENT_STORAGE_PROVIDER" => Some("s3".to_owned()),
+        "ATTACHMENT_S3_ENDPOINT" => Some("http://localhost:9000".to_owned()),
+        "ATTACHMENT_S3_BUCKET" => Some("refund-evidence".to_owned()),
+        "ATTACHMENT_S3_ACCESS_KEY_ID" | "ATTACHMENT_S3_SECRET_ACCESS_KEY" => {
+            Some("minioadmin".to_owned())
+        }
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        dev_http.attachment_storage_provider,
+        AttachmentStorageKind::S3
+    );
+    assert_eq!(dev_http.attachment_s3_region, "auto");
+
+    let prod_http = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "ATTACHMENT_STORAGE_PROVIDER" => Some("s3".to_owned()),
+        "ATTACHMENT_S3_ENDPOINT" => Some("http://s3.internal".to_owned()),
+        "ATTACHMENT_S3_BUCKET" => Some("refund-evidence".to_owned()),
+        "ATTACHMENT_S3_ACCESS_KEY_ID" => Some("ak".to_owned()),
+        "ATTACHMENT_S3_SECRET_ACCESS_KEY" => Some("sk".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        prod_http,
+        Err(ConfigError::InsecureConfig {
+            key: "ATTACHMENT_S3_ENDPOINT",
+            ..
+        })
+    ));
+}

@@ -1,0 +1,1849 @@
+//! Infrastructure unit and adapter tests.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+use chrono::{DateTime, Duration, Utc};
+use domain::{
+    ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogEntry,
+    AuditLogRepository, CreateRefundCase, Currency, DomainError, GatewayError, GatewayQueryResult,
+    GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore, LineNotifier, Money,
+    NewAuditLog, OrderRepository, OrderStatus, PaymentGateway, RefundCaseRepository,
+    RefundCaseStatus, RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus,
+    RiskLevel, SettleRefundCommand, TransitionRefundTxCommand, UserRole,
+};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
+use secrecy::SecretString;
+use serde_json::json;
+use uuid::Uuid;
+
+use infrastructure::*;
+
+fn sample_case_input(
+    case_no: &str,
+    workflow_id: &str,
+    order_id: Uuid,
+    status: RefundCaseStatus,
+) -> CreateRefundCase {
+    CreateRefundCase {
+        case_no: case_no.to_owned(),
+        order_id: Some(order_id),
+        workflow_id: workflow_id.to_owned(),
+        customer_line_id: "U-CUST-1".to_owned(),
+        requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+        reason: Some("test".to_owned()),
+        status,
+        risk_level: RiskLevel::Low,
+        initiator_user_id: None,
+    }
+}
+
+fn sample_gateway_req(key: &str, order_no: &str, minor: i64) -> GatewayRefundRequest {
+    GatewayRefundRequest {
+        provider_idempotency_key: key.to_owned(),
+        order_no: order_no.to_owned(),
+        amount: Money::new(minor, Currency::Twd).unwrap(),
+        reason: "test".to_owned(),
+    }
+}
+
+#[test]
+fn argon2_password_hash_and_verify_round_trip() {
+    let secret = SecretString::from("StrongPassword!2026");
+    let wrong = SecretString::from("WrongPassword");
+
+    let hashed = PasswordService::hash_password(&secret).unwrap();
+    assert!(PasswordService::verify_password(&secret, &hashed).unwrap());
+    assert!(!PasswordService::verify_password(&wrong, &hashed).unwrap());
+}
+
+#[test]
+fn jwt_enforces_secret_length_issuer_audience_and_signature() {
+    // Short secret rejected
+    assert!(matches!(
+        JwtService::new(SecretString::from("too-short")),
+        Err(DomainError::Validation(_))
+    ));
+
+    let svc = JwtService::new(SecretString::from("super-secret-signing-key-32bytes")).unwrap();
+    let other = JwtService::new(SecretString::from("different-signing-key-32bytes-xx")).unwrap();
+    let user_id = Uuid::new_v4();
+
+    let token = svc
+        .issue_token(
+            user_id,
+            "reviewer@example.com",
+            UserRole::RefundReviewer,
+            3600,
+        )
+        .unwrap();
+    let claims = svc.verify_token(&token).unwrap();
+    assert_eq!(claims.sub, user_id);
+    assert_eq!(claims.role, UserRole::RefundReviewer);
+    assert_eq!(claims.iss, JWT_ISSUER);
+    assert_eq!(claims.aud, JWT_AUDIENCE);
+
+    assert!(matches!(
+        other.verify_token(&token),
+        Err(DomainError::Unauthorized(_))
+    ));
+}
+
+#[test]
+fn line_hmac_signature_verifies_and_rejects_tampering() {
+    let secret = SecretString::from("line-channel-secret");
+    let body = br#"{"events":[{"type":"message"}]}"#;
+    let sig = compute_line_signature(&secret, body).unwrap();
+
+    assert!(verify_line_signature(&secret, body, &sig));
+    assert!(!verify_line_signature(&secret, br#"{"events":[]}"#, &sig));
+    assert!(!verify_line_signature(&secret, body, "not-valid-base64!!!"));
+    assert!(!verify_line_signature(
+        &SecretString::from("other-secret"),
+        body,
+        &sig
+    ));
+}
+
+#[test]
+fn canonical_json_is_key_order_invariant() {
+    let left: serde_json::Value =
+        serde_json::from_str(r#"{"b":1,"a":{"y":2,"x":[3,{"k":4,"j":5}]}}"#).unwrap();
+    let right: serde_json::Value =
+        serde_json::from_str(r#"{"a":{"x":[3,{"j":5,"k":4}],"y":2},"b":1}"#).unwrap();
+
+    assert_eq!(
+        canonicalize_json(&left).unwrap(),
+        canonicalize_json(&right).unwrap()
+    );
+}
+
+#[test]
+fn audit_pii_redaction_and_chain_tamper_detection() {
+    let raw = json!({
+        "order_no": "ORD-2026-001",
+        "customer_phone": "0912345678",
+        "api_key": "sk-secret",
+        "nested": {
+            "email": "user@example.com",
+            "reason": "duplicate charge"
+        }
+    });
+    let redacted = redact_pii(&raw);
+    assert_eq!(redacted["order_no"], "ORD-2026-001");
+    assert_eq!(redacted["customer_phone"], "[REDACTED]");
+    assert_eq!(redacted["api_key"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["email"], "[REDACTED]");
+    assert_eq!(redacted["nested"]["reason"], "duplicate charge");
+
+    let ts1 = DateTime::from_timestamp_millis(1_765_800_000_000).unwrap();
+    let ts2 = DateTime::from_timestamp_millis(1_765_800_001_000).unwrap();
+    let h1 = compute_entry_hash(&AuditHashInput {
+        prev_hash: GENESIS_HASH,
+        trace_id: "trace-1",
+        workflow_id: Some("wf-1"),
+        entity_type: "refund_case",
+        entity_id: "case-1",
+        actor_type: ActorType::Customer,
+        actor_id: "U123",
+        action: "LINE_MESSAGE_RECEIVED",
+        payload_json: &redacted,
+        created_at: ts1,
+    })
+    .unwrap();
+    let payload2 = json!({"decision": "APPROVE"});
+    let h2 = compute_entry_hash(&AuditHashInput {
+        prev_hash: &h1,
+        trace_id: "trace-1",
+        workflow_id: Some("wf-1"),
+        entity_type: "refund_case",
+        entity_id: "case-1",
+        actor_type: ActorType::Human,
+        actor_id: "reviewer-1",
+        action: "HUMAN_APPROVED",
+        payload_json: &payload2,
+        created_at: ts2,
+    })
+    .unwrap();
+
+    let mut entries = vec![
+        AuditLogEntry {
+            id: 1,
+            shard_id: 0,
+            trace_id: "trace-1".to_owned(),
+            workflow_id: Some("wf-1".to_owned()),
+            entity_type: "refund_case".to_owned(),
+            entity_id: "case-1".to_owned(),
+            actor_type: ActorType::Customer,
+            actor_id: "U123".to_owned(),
+            action: "LINE_MESSAGE_RECEIVED".to_owned(),
+            payload_json: redacted,
+            prev_hash: GENESIS_HASH.to_owned(),
+            entry_hash: h1.clone(),
+            created_at: ts1,
+        },
+        AuditLogEntry {
+            id: 2,
+            shard_id: 0,
+            trace_id: "trace-1".to_owned(),
+            workflow_id: Some("wf-1".to_owned()),
+            entity_type: "refund_case".to_owned(),
+            entity_id: "case-1".to_owned(),
+            actor_type: ActorType::Human,
+            actor_id: "reviewer-1".to_owned(),
+            action: "HUMAN_APPROVED".to_owned(),
+            payload_json: payload2,
+            prev_hash: h1,
+            entry_hash: h2,
+            created_at: ts2,
+        },
+    ];
+
+    assert!(verify_audit_chain(&entries).is_ok());
+    assert!(verify_audit_chain_from(&entries[1..], &entries[0].entry_hash).is_ok());
+
+    // Tamper entry 1 payload -> chain verification MUST fail
+    entries[0].payload_json = json!({"order_no": "ORD-TAMPERED"});
+    assert!(matches!(
+        verify_audit_chain(&entries),
+        Err(DomainError::TamperDetected { audit_id: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_idempotency_store_enforces_lock_mismatch_and_replay() {
+    let store = InMemoryIdempotencyStore::new();
+    let hash_a = sha256_hex(br#"{"amount":1000}"#);
+    let hash_b = sha256_hex(br#"{"amount":2000}"#);
+
+    assert_eq!(
+        store.begin("refund", "key-1", &hash_a, 300).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+
+    // Concurrent in-flight request rejected
+    assert!(matches!(
+        store.begin("refund", "key-1", &hash_a, 300).await,
+        Err(DomainError::IdempotencyInProgress { .. })
+    ));
+
+    // Same key with different payload rejected
+    assert!(matches!(
+        store.begin("refund", "key-1", &hash_b, 300).await,
+        Err(DomainError::IdempotencyPayloadMismatch { .. })
+    ));
+
+    // Complete -> replay cached response
+    store
+        .complete("refund", "key-1", 200, json!({"refunded": true}), 300)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.begin("refund", "key-1", &hash_a, 300).await.unwrap(),
+        IdempotencyBeginResult::Replay {
+            response_status: 200,
+            response_body: json!({"refunded": true}),
+        }
+    );
+
+    // Release allows fresh acquisition
+    store.release("refund", "key-2").await.unwrap();
+    assert_eq!(
+        store.begin("refund", "key-2", &hash_b, 300).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    store.release("refund", "key-2").await.unwrap();
+    assert_eq!(
+        store.begin("refund", "key-2", &hash_b, 300).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+}
+
+#[tokio::test]
+async fn payment_gateway_timeout_reconciliation_prevents_double_refund() {
+    let gateway = MockPaymentGateway::new();
+    let req = GatewayRefundRequest {
+        provider_idempotency_key: "prov-idem-001".to_owned(),
+        order_no: "ORD-2026-001".to_owned(),
+        amount: Money::new(3500, Currency::Twd).unwrap(),
+        reason: "customer requested".to_owned(),
+    };
+
+    // Scenario A: Timeout AFTER gateway committed refund
+    gateway.enqueue_fault(FaultMode::TimeoutAfterCommit);
+    let first = gateway.execute_refund(req.clone()).await;
+    assert!(matches!(first, Err(GatewayError::TimeoutUnknownOutcome(_))));
+
+    // Reconcile using the SAME provider_idempotency_key instead of blind retry
+    let reconciled = gateway
+        .query_refund_by_idempotency_key(&req.provider_idempotency_key)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reconciled,
+        GatewayQueryResult::FoundSucceeded {
+            amount_minor: 3500,
+            ..
+        }
+    ));
+    assert_eq!(gateway.committed_refund_count(), 1);
+
+    // Scenario B: Timeout BEFORE reaching gateway -> reconcile returns NotFound -> safe retry
+    let req2 = GatewayRefundRequest {
+        provider_idempotency_key: "prov-idem-002".to_owned(),
+        order_no: "ORD-2026-002".to_owned(),
+        amount: Money::new(1200, Currency::Twd).unwrap(),
+        reason: "wrong item".to_owned(),
+    };
+    gateway.enqueue_fault(FaultMode::TimeoutBeforeCommit);
+    assert!(matches!(
+        gateway.execute_refund(req2.clone()).await,
+        Err(GatewayError::TimeoutUnknownOutcome(_))
+    ));
+    assert_eq!(
+        gateway
+            .query_refund_by_idempotency_key(&req2.provider_idempotency_key)
+            .await
+            .unwrap(),
+        GatewayQueryResult::NotFound
+    );
+    assert!(gateway.execute_refund(req2).await.is_ok());
+    assert_eq!(gateway.committed_refund_count(), 2);
+}
+
+#[test]
+fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
+    let secret_str = "super-secret-signing-key-32bytes";
+    let svc = JwtService::new(SecretString::from(secret_str)).unwrap();
+    let user_id = Uuid::new_v4();
+
+    assert!(matches!(
+        svc.issue_token(user_id, "user@example.com", UserRole::Admin, u64::MAX),
+        Err(DomainError::Validation(_))
+    ));
+
+    let now = u64::try_from(Utc::now().timestamp()).unwrap();
+    let encoding_key = EncodingKey::from_secret(secret_str.as_bytes());
+    let header = Header::new(Algorithm::HS256);
+
+    let expired_claims = AuthClaims {
+        iss: JWT_ISSUER.to_owned(),
+        aud: JWT_AUDIENCE.to_owned(),
+        sub: user_id,
+        email: "user@example.com".to_owned(),
+        role: UserRole::Admin,
+        iat: now.saturating_sub(120),
+        exp: now.saturating_sub(60),
+    };
+    let expired_tok = encode(&header, &expired_claims, &encoding_key).unwrap();
+    assert!(matches!(
+        svc.verify_token(&expired_tok),
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    let wrong_iss_claims = AuthClaims {
+        iss: "other-issuer".to_owned(),
+        aud: JWT_AUDIENCE.to_owned(),
+        sub: user_id,
+        email: "user@example.com".to_owned(),
+        role: UserRole::Admin,
+        iat: now,
+        exp: now + 3600,
+    };
+    let wrong_iss_tok = encode(&header, &wrong_iss_claims, &encoding_key).unwrap();
+    assert!(matches!(
+        svc.verify_token(&wrong_iss_tok),
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    let wrong_aud_claims = AuthClaims {
+        iss: JWT_ISSUER.to_owned(),
+        aud: "other-audience".to_owned(),
+        sub: user_id,
+        email: "user@example.com".to_owned(),
+        role: UserRole::Admin,
+        iat: now,
+        exp: now + 3600,
+    };
+    let wrong_aud_tok = encode(&header, &wrong_aud_claims, &encoding_key).unwrap();
+    assert!(matches!(
+        svc.verify_token(&wrong_aud_tok),
+        Err(DomainError::Unauthorized(_))
+    ));
+}
+
+#[test]
+fn password_malformed_hash_and_line_signature_wrong_length() {
+    let secret = SecretString::from("StrongPassword!2026");
+    assert!(matches!(
+        PasswordService::verify_password(&secret, "not-a-phc-hash"),
+        Err(DomainError::Infrastructure(_))
+    ));
+
+    let line_secret = SecretString::from("line-channel-secret");
+    let short_sig = BASE64_STANDARD.encode([0u8; 16]);
+    assert!(!verify_line_signature(
+        &line_secret,
+        br#"{"events":[]}"#,
+        &short_sig
+    ));
+}
+
+#[test]
+fn audit_chain_detects_prev_hash_metadata_and_handles_empty_and_array_pii() {
+    assert!(verify_audit_chain(&[]).is_ok());
+
+    let raw = json!({
+        "API_KEY": "secret-1",
+        "Password": "pw",
+        "CreditCard": "4111",
+        "UserPhone": "0912",
+        "items": [
+            { "email": "a@b.com", "sku": "SKU-1" },
+            { "address": "Taipei", "qty": 2 }
+        ]
+    });
+    let redacted = redact_pii(&raw);
+    assert_eq!(redacted["API_KEY"], "[REDACTED]");
+    assert_eq!(redacted["Password"], "[REDACTED]");
+    assert_eq!(redacted["CreditCard"], "[REDACTED]");
+    assert_eq!(redacted["UserPhone"], "[REDACTED]");
+    assert_eq!(redacted["items"][0]["email"], "[REDACTED]");
+    assert_eq!(redacted["items"][0]["sku"], "SKU-1");
+    assert_eq!(redacted["items"][1]["address"], "[REDACTED]");
+    assert_eq!(redacted["items"][1]["qty"], 2);
+
+    let ts1 = DateTime::from_timestamp_millis(1_765_800_000_000).unwrap();
+    let payload = json!({"ok": true});
+    let h1 = compute_entry_hash(&AuditHashInput {
+        prev_hash: GENESIS_HASH,
+        trace_id: "trace-1",
+        workflow_id: None,
+        entity_type: "order",
+        entity_id: "ord-1",
+        actor_type: ActorType::System,
+        actor_id: "sys",
+        action: "ORDER_CHECKED",
+        payload_json: &payload,
+        created_at: ts1,
+    })
+    .unwrap();
+
+    let base = AuditLogEntry {
+        id: 1,
+        shard_id: 0,
+        trace_id: "trace-1".to_owned(),
+        workflow_id: None,
+        entity_type: "order".to_owned(),
+        entity_id: "ord-1".to_owned(),
+        actor_type: ActorType::System,
+        actor_id: "sys".to_owned(),
+        action: "ORDER_CHECKED".to_owned(),
+        payload_json: payload,
+        prev_hash: GENESIS_HASH.to_owned(),
+        entry_hash: h1,
+        created_at: ts1,
+    };
+
+    let mut wrong_prev = vec![base.clone()];
+    wrong_prev[0].prev_hash = "f".repeat(64);
+    assert!(matches!(
+        verify_audit_chain(&wrong_prev),
+        Err(DomainError::TamperDetected { audit_id: 1, .. })
+    ));
+
+    let mut tampered_action = vec![base.clone()];
+    tampered_action[0].action = "OTHER_ACTION".to_owned();
+    assert!(matches!(
+        verify_audit_chain(&tampered_action),
+        Err(DomainError::TamperDetected { audit_id: 1, .. })
+    ));
+
+    let mut tampered_actor = vec![base.clone()];
+    tampered_actor[0].actor_id = "attacker".to_owned();
+    assert!(matches!(
+        verify_audit_chain(&tampered_actor),
+        Err(DomainError::TamperDetected { audit_id: 1, .. })
+    ));
+
+    let mut tampered_ts = vec![base];
+    tampered_ts[0].created_at = DateTime::from_timestamp_millis(1_765_800_001_000).unwrap();
+    assert!(matches!(
+        verify_audit_chain(&tampered_ts),
+        Err(DomainError::TamperDetected { audit_id: 1, .. })
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_idempotency_ttl_expiry_and_scope_isolation() {
+    let store = InMemoryIdempotencyStore::new();
+    let hash_a = sha256_hex(b"payload-a");
+    let hash_b = sha256_hex(b"payload-b");
+
+    assert_eq!(
+        store.begin("scope-a", "k1", &hash_a, 0).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    // Expired entry allows fresh acquisition even with a different payload hash
+    assert_eq!(
+        store.begin("scope-a", "k1", &hash_b, 300).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+
+    // Scope isolation: same key in different scopes are independent
+    assert_eq!(
+        store
+            .begin("scope-a", "k-shared", &hash_a, 300)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    assert_eq!(
+        store
+            .begin("scope-b", "k-shared", &hash_b, 300)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+}
+
+#[tokio::test]
+async fn idempotency_expired_in_progress_lease_allows_reacquire_and_complete_extends_ttl() {
+    let store = InMemoryIdempotencyStore::new();
+    let hash = sha256_hex(br#"{"event":"evt-crash"}"#);
+
+    // Simulate a crashed worker whose short InProgress lease expired immediately.
+    assert_eq!(
+        store.begin("webhook", "evt-crash", &hash, 0).await.unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    assert_eq!(
+        store
+            .begin("webhook", "evt-crash", &hash, 60)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    store
+        .complete(
+            "webhook",
+            "evt-crash",
+            200,
+            json!({"workflow_id": "wf-1"}),
+            86_400,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .begin("webhook", "evt-crash", &hash, 60)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Replay {
+            response_status: 200,
+            response_body: json!({"workflow_id": "wf-1"}),
+        }
+    );
+
+    // Completing a key acquired with an expired lease promotes expires_at to the full TTL.
+    assert_eq!(
+        store
+            .begin("webhook", "evt-promote", &hash, 0)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Acquired
+    );
+    store
+        .complete(
+            "webhook",
+            "evt-promote",
+            200,
+            json!({"workflow_id": "wf-2"}),
+            86_400,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .begin("webhook", "evt-promote", &hash, 60)
+            .await
+            .unwrap(),
+        IdempotencyBeginResult::Replay {
+            response_status: 200,
+            response_body: json!({"workflow_id": "wf-2"}),
+        }
+    );
+}
+
+#[tokio::test]
+async fn in_memory_order_repo_enforces_uniqueness_and_idor() {
+    let orders = InMemoryOrderRepository::new();
+    orders
+        .create(
+            "ORD-UNIQ-1",
+            "U-CUST-1",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        orders
+            .create(
+                "ORD-UNIQ-1",
+                "U-CUST-1",
+                Money::new(1_000, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(
+        orders
+            .find_by_order_no_for_customer("ORD-UNIQ-1", "U-OTHER")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        orders
+            .find_by_order_no_for_customer("ORD-UNIQ-1", "U-CUST-1")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn in_memory_case_repo_enforces_optimistic_lock_and_queries() {
+    let order_id = Uuid::new_v4();
+    let cases = InMemoryRefundCaseRepository::new();
+    let c1 = cases
+        .create(sample_case_input(
+            "RC-1",
+            "wf-shared",
+            order_id,
+            RefundCaseStatus::EvaluatingEligibility,
+        ))
+        .await
+        .unwrap();
+    assert!(matches!(
+        cases
+            .create(sample_case_input(
+                "RC-1",
+                "wf-shared",
+                order_id,
+                RefundCaseStatus::Analyzing,
+            ))
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(matches!(
+        cases
+            .update_status_optimistic(c1.id, 99, RefundCaseStatus::PendingHumanApproval, None)
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(matches!(
+        cases
+            .update_status_optimistic(c1.id, 1, RefundCaseStatus::Refunded, None)
+            .await,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+    let updated = cases
+        .update_status_optimistic(
+            c1.id,
+            1,
+            RefundCaseStatus::PendingHumanApproval,
+            Some(RiskLevel::High),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.version, 2);
+    assert_eq!(updated.risk_level, RiskLevel::High);
+
+    let c2 = cases
+        .create(sample_case_input(
+            "RC-2",
+            "wf-shared",
+            order_id,
+            RefundCaseStatus::Analyzing,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        cases
+            .find_by_workflow_id("wf-shared")
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        c2.id
+    );
+    assert_eq!(
+        cases
+            .count_recent_by_customer("U-CUST-1", Utc::now() - Duration::minutes(1))
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        cases
+            .count_recent_by_customer("U-CUST-1", Utc::now() + Duration::minutes(1))
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn in_memory_approval_and_tx_repos_enforce_state_and_uniqueness() {
+    let approvals = InMemoryApprovalTaskRepository::new();
+    let now = Utc::now();
+    let case1 = Uuid::new_v4();
+    let case2 = Uuid::new_v4();
+    let t_later = approvals
+        .create(case1, UserRole::RefundReviewer, now + Duration::hours(4))
+        .await
+        .unwrap();
+    let t_sooner = approvals
+        .create(case2, UserRole::FinanceApprover, now + Duration::hours(1))
+        .await
+        .unwrap();
+
+    let esc = approvals.mark_escalated(t_later.id).await.unwrap();
+    assert_eq!(esc.status, ApprovalStatus::Escalated);
+    assert_eq!(
+        approvals.mark_escalated(t_later.id).await.unwrap().status,
+        ApprovalStatus::Escalated
+    );
+
+    let pending = approvals.list_pending().await.unwrap();
+    assert_eq!(pending.len(), 2);
+    assert_eq!(pending[0].id, t_sooner.id);
+    assert_eq!(pending[1].id, t_later.id);
+
+    let reviewer = Uuid::new_v4();
+    let decided = approvals
+        .record_decision(t_sooner.id, reviewer, ApprovalDecisionKind::Approve, None)
+        .await
+        .unwrap();
+    assert_eq!(decided.status, ApprovalStatus::Approved);
+    assert!(matches!(
+        approvals
+            .record_decision(t_sooner.id, reviewer, ApprovalDecisionKind::Reject, None)
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(matches!(
+        approvals.mark_escalated(t_sooner.id).await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert_eq!(approvals.list_pending().await.unwrap().len(), 1);
+
+    let txs = InMemoryRefundTransactionRepository::new();
+    let tx = txs
+        .create_pending(case1, "idem-tx-1", Money::new(500, Currency::Twd).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(tx.attempt_count, 1);
+    assert!(matches!(
+        txs.create_pending(case1, "idem-tx-1", Money::new(500, Currency::Twd).unwrap())
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let tx_timeout = txs
+        .update_status(
+            tx.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            Some("timeout".to_owned()),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tx_timeout.attempt_count, 1);
+    let tx_retry = txs
+        .update_status(tx.id, RefundTxStatus::Pending, None, None, true, Some(now))
+        .await
+        .unwrap();
+    assert_eq!(tx_retry.attempt_count, 2);
+    let tx_done = txs
+        .update_status(
+            tx.id,
+            RefundTxStatus::Succeeded,
+            Some("pgw-1".to_owned()),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tx_done.attempt_count, 2);
+    assert!(matches!(
+        txs.update_status(tx.id, RefundTxStatus::Failed, None, None, false, None)
+            .await,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+}
+
+#[tokio::test]
+async fn payment_gateway_hard_decline_transient_503_and_idempotent_replay() {
+    let gateway = MockPaymentGateway::new();
+
+    // HardDecline caches decline and reports FoundFailed on query
+    let decl_req = sample_gateway_req("key-decline", "ORD-D1", 500);
+    gateway.enqueue_fault(FaultMode::HardDecline("bank rejected".to_owned()));
+    assert!(matches!(
+        gateway.execute_refund(decl_req.clone()).await,
+        Err(GatewayError::PermanentDecline(ref msg)) if msg == "bank rejected"
+    ));
+    assert!(matches!(
+        gateway.execute_refund(decl_req).await,
+        Err(GatewayError::PermanentDecline(ref msg)) if msg == "bank rejected"
+    ));
+    assert_eq!(
+        gateway
+            .query_refund_by_idempotency_key("key-decline")
+            .await
+            .unwrap(),
+        GatewayQueryResult::FoundFailed {
+            reason: "bank rejected".to_owned()
+        }
+    );
+
+    // Transient503 does not commit or cache failure
+    let req_503 = sample_gateway_req("key-503", "ORD-503", 500);
+    gateway.enqueue_fault(FaultMode::Transient503);
+    assert!(matches!(
+        gateway.execute_refund(req_503.clone()).await,
+        Err(GatewayError::TransientUnavailable(_))
+    ));
+    assert_eq!(
+        gateway
+            .query_refund_by_idempotency_key("key-503")
+            .await
+            .unwrap(),
+        GatewayQueryResult::NotFound
+    );
+    assert_eq!(gateway.committed_refund_count(), 0);
+
+    // Success replays idempotently with same provider_tx_id
+    let first = gateway.execute_refund(req_503.clone()).await.unwrap();
+    let second = gateway.execute_refund(req_503).await.unwrap();
+    assert_eq!(first.provider_tx_id, second.provider_tx_id);
+    assert_eq!(gateway.committed_refund_count(), 1);
+}
+
+#[tokio::test]
+async fn line_notifiers_validate_token_and_record_messages() {
+    let http = HttpLineNotifier::new(SecretString::from("   ")).unwrap();
+    assert!(matches!(
+        http.push_text("U123", "hello").await,
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        http.reply_text("tok-1", "hello").await,
+        Err(DomainError::Validation(_))
+    ));
+
+    let mock = MockLineNotifier::new();
+    mock.reply_text("tok-1", "reply msg").await.unwrap();
+    mock.push_text("U-1", "push msg").await.unwrap();
+
+    let snap = mock.messages();
+    assert_eq!(snap.len(), 2);
+    assert_eq!(snap[0].kind, "reply");
+    assert_eq!(snap[0].target, "tok-1");
+    assert_eq!(snap[1].kind, "push");
+    assert_eq!(snap[1].target, "U-1");
+
+    let drained = mock.take_messages();
+    assert_eq!(drained.len(), 2);
+    assert_eq!(mock.messages(), []);
+}
+
+#[tokio::test]
+async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
+    let orders = InMemoryOrderRepository::new();
+    let cases = InMemoryRefundCaseRepository::new();
+    let txs = InMemoryRefundTransactionRepository::new();
+    let audit_logs = InMemoryAuditLogRepository::new();
+    let settlement =
+        InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone())
+            .with_audit_logs(audit_logs.clone());
+
+    let order = orders
+        .create(
+            "ORD-SETTLE-1",
+            "U-1",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    let case = cases
+        .create(CreateRefundCase {
+            case_no: "RC-SETTLE-1".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-settle-1".to_owned(),
+            customer_line_id: "U-1".to_owned(),
+            requested_amount: Some(Money::new(300, Currency::Twd).unwrap()),
+            reason: Some("partial".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let tx = txs
+        .create_pending(
+            case.id,
+            "refund-case-settle-1",
+            Money::new(300, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let make_audit = || NewAuditLog {
+        trace_id: "trace-settle-1".to_owned(),
+        workflow_id: Some(case.workflow_id.clone()),
+        entity_type: "refund_case".to_owned(),
+        entity_id: case.id.to_string(),
+        actor_type: ActorType::System,
+        actor_id: "test".to_owned(),
+        action: "REFUND_EXECUTED_SUCCEEDED".to_owned(),
+        payload_json: serde_json::json!({ "amount_minor": 300 }),
+    };
+
+    let first = settlement
+        .settle_succeeded_refund(SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-1".to_owned(),
+            reconciled_at: None,
+            audit_entry: Some(make_audit()),
+        })
+        .await
+        .unwrap();
+    assert!(!first.already_settled);
+    assert_eq!(first.order.as_ref().unwrap().refunded.minor(), 300);
+    assert_eq!(first.case.status, RefundCaseStatus::Refunded);
+
+    let second = settlement
+        .settle_succeeded_refund(SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-1".to_owned(),
+            reconciled_at: None,
+            audit_entry: Some(make_audit()),
+        })
+        .await
+        .unwrap();
+    assert!(second.already_settled);
+    assert_eq!(second.order.as_ref().unwrap().refunded.minor(), 300);
+
+    // Atomic audit entry written exactly once and hash-chain remains valid.
+    let entries = audit_logs.list_all_ordered(10).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].action, "REFUND_EXECUTED_SUCCEEDED");
+    verify_audit_chain(&entries).unwrap();
+}
+
+#[tokio::test]
+async fn in_memory_case_repo_updates_request_details() {
+    let cases = InMemoryRefundCaseRepository::new();
+    let orig_order = Uuid::new_v4();
+    let new_order = Uuid::new_v4();
+    let created = cases
+        .create(sample_case_input(
+            "RC-UPD-1",
+            "wf-upd-1",
+            orig_order,
+            RefundCaseStatus::WaitingCustomerInfo,
+        ))
+        .await
+        .unwrap();
+
+    let updated = cases
+        .update_request_details(
+            created.id,
+            Some(new_order),
+            Some(Money::new(1_800, Currency::Twd).unwrap()),
+            Some("updated reason".to_owned()),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(updated.order_id, Some(new_order));
+    assert_eq!(updated.requested_amount.unwrap().minor(), 1_800);
+    assert_eq!(updated.reason.as_deref(), Some("updated reason"));
+}
+
+#[tokio::test]
+async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
+    struct TamperingRepo {
+        inner: InMemoryAuditLogRepository,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditLogRepository for TamperingRepo {
+        async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+            self.inner.append(entry).await
+        }
+        async fn list_by_entity(
+            &self,
+            entity_type: &str,
+            entity_id: &str,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_by_entity(entity_type, entity_id).await
+        }
+        async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_all_ordered(limit).await
+        }
+        async fn list_after_id(
+            &self,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            let mut rows = self.inner.list_after_id(after_id, limit).await?;
+            if let Some(row) = rows.iter_mut().find(|r| r.id == 5) {
+                row.action = "TAMPERED".to_owned();
+            }
+            Ok(rows)
+        }
+    }
+
+    let repo = InMemoryAuditLogRepository::new();
+    for idx in 0..10 {
+        repo.append(NewAuditLog {
+            trace_id: format!("trace-stream-{idx}"),
+            workflow_id: None,
+            entity_type: "order".to_owned(),
+            entity_id: format!("ord-{idx}"),
+            actor_type: ActorType::System,
+            actor_id: "stream-test".to_owned(),
+            action: "CHECKED".to_owned(),
+            payload_json: json!({ "idx": idx }),
+        })
+        .await
+        .unwrap();
+    }
+
+    let checked = verify_audit_log_stream(&repo, 3).await.unwrap();
+    assert_eq!(checked, 10);
+
+    let tampered_repo = TamperingRepo { inner: repo };
+    assert!(matches!(
+        verify_audit_log_stream(&tampered_repo, 3).await,
+        Err(DomainError::TamperDetected { audit_id: 5, .. })
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_idempotency_purge_expired_respects_expiry_and_limit() {
+    let store = InMemoryIdempotencyStore::new();
+    let hash = sha256_hex(b"payload");
+    store.begin("gc", "exp-1", &hash, 0).await.unwrap();
+    store.begin("gc", "exp-2", &hash, 0).await.unwrap();
+    store.begin("gc", "exp-3", &hash, 0).await.unwrap();
+    store.begin("gc", "live-1", &hash, 600).await.unwrap();
+
+    let now = Utc::now() + Duration::seconds(1);
+    let removed_first = store.purge_expired(now, 2).await.unwrap();
+    assert_eq!(removed_first, 2);
+
+    let removed_second = store.purge_expired(now, 10).await.unwrap();
+    assert_eq!(removed_second, 1);
+
+    // Live entry still replays or conflicts as InProgress
+    assert!(matches!(
+        store.begin("gc", "live-1", &hash, 600).await,
+        Err(DomainError::IdempotencyInProgress { .. })
+    ));
+}
+
+#[test]
+fn http_payment_gateway_config_validates_required_fields() {
+    let missing_url = AppConfig::from_lookup(|k| match k {
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-gw".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        missing_url,
+        Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_BASE_URL"))
+    ));
+
+    let valid = AppConfig::from_lookup(|k| match k {
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-gw".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(valid.payment_gateway_provider, PaymentGatewayKind::Http);
+    assert!(build_payment_gateway(&valid).is_ok());
+}
+
+#[tokio::test]
+async fn refund_case_list_active_by_customer_excludes_terminal_and_orders_newest_first() {
+    let orders = InMemoryOrderRepository::new();
+    let cases = InMemoryRefundCaseRepository::new();
+    let order = orders
+        .create(
+            "ORD-ACTIVE-1",
+            "U-CUST-1",
+            Money::new(1000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let first = cases
+        .create(sample_case_input(
+            "CASE-ACT-1",
+            "wf-act-1",
+            order.id,
+            RefundCaseStatus::WaitingCustomerInfo,
+        ))
+        .await
+        .unwrap();
+    let second = cases
+        .create(sample_case_input(
+            "CASE-ACT-2",
+            "wf-act-2",
+            order.id,
+            RefundCaseStatus::PendingHumanApproval,
+        ))
+        .await
+        .unwrap();
+    for (idx, terminal_status) in [
+        RefundCaseStatus::Refunded,
+        RefundCaseStatus::AutoRejected,
+        RefundCaseStatus::HumanRejected,
+        RefundCaseStatus::FailedManualReview,
+        RefundCaseStatus::Expired,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cases
+            .create(sample_case_input(
+                &format!("CASE-TERM-{idx}"),
+                &format!("wf-term-{idx}"),
+                order.id,
+                terminal_status,
+            ))
+            .await
+            .unwrap();
+    }
+    // Other customer's active case must not leak.
+    let mut other_input = sample_case_input(
+        "CASE-OTHER",
+        "wf-other",
+        order.id,
+        RefundCaseStatus::Analyzing,
+    );
+    other_input.customer_line_id = "U-OTHER".to_owned();
+    cases.create(other_input).await.unwrap();
+
+    let active = cases.list_active_by_customer("U-CUST-1").await.unwrap();
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].id, second.id);
+    assert_eq!(active[1].id, first.id);
+
+    // Advancing `first` moves it ahead of `second`.
+    let updated_first = cases
+        .update_status_optimistic(first.id, first.version, RefundCaseStatus::Analyzing, None)
+        .await
+        .unwrap();
+    let reordered = cases.list_active_by_customer("U-CUST-1").await.unwrap();
+    assert_eq!(reordered[0].id, updated_first.id);
+    assert_eq!(reordered[1].id, second.id);
+}
+
+#[tokio::test]
+async fn local_file_storage_round_trips_and_rejects_path_traversal() {
+    use domain::AttachmentStorage;
+
+    let dir = std::env::temp_dir().join(format!("refund-att-test-{}", Uuid::new_v4()));
+    let storage = LocalFileAttachmentStorage::new(&dir);
+
+    assert!(matches!(
+        storage
+            .put("../escape.png", "image/png", vec![1, 2, 3])
+            .await,
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        storage.put(".", "image/png", vec![1, 2, 3]).await,
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        storage
+            .put("evidence/./img.png", "image/png", vec![1, 2, 3])
+            .await,
+        Err(DomainError::Validation(_))
+    ));
+    assert!(matches!(
+        storage.get("/abs/path.png").await,
+        Err(DomainError::Validation(_))
+    ));
+
+    let key = "evidence/U-TEST/img-1.png";
+    let payload = b"\x89PNG\r\n\x1A\nhello".to_vec();
+    storage
+        .put(key, "image/png", payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(storage.get(key).await.unwrap(), Some(payload));
+    assert_eq!(
+        storage.get("evidence/U-TEST/missing.png").await.unwrap(),
+        None
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn in_memory_case_attachment_repo_links_workflow_attachments() {
+    use domain::{CaseAttachmentRepository, CreateCaseAttachment};
+
+    let repo = InMemoryCaseAttachmentRepository::new();
+    let created = repo
+        .create(CreateCaseAttachment {
+            case_id: None,
+            workflow_id: "wf-att-1".to_owned(),
+            customer_line_id: "U-1".to_owned(),
+            line_message_id: "msg-att-1".to_owned(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 12,
+            sha256: "abc123".to_owned(),
+            storage_key: "evidence/U-1/a.png".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repo.find_by_line_message_id("msg-att-1")
+            .await
+            .unwrap()
+            .map(|a| a.id),
+        Some(created.id)
+    );
+    let case_id = Uuid::new_v4();
+    assert_eq!(repo.list_by_case(case_id).await.unwrap().len(), 0);
+    assert_eq!(
+        repo.link_workflow_attachments_to_case("wf-att-1", case_id)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(repo.list_by_case(case_id).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn sharded_audit_chain_verifies_across_multiple_shards_and_detects_shard_tampering() {
+    let repo = InMemoryAuditLogRepository::with_shards(4);
+    let mut seen_shards = std::collections::BTreeSet::new();
+    for idx in 0..24 {
+        let entry = repo
+            .append(NewAuditLog {
+                trace_id: format!("trace-{idx}"),
+                workflow_id: Some(format!("wf-{idx}")),
+                entity_type: "refund_case".to_owned(),
+                entity_id: format!("case-{idx}"),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "SHARD_TEST".to_owned(),
+                payload_json: json!({ "idx": idx }),
+            })
+            .await
+            .unwrap();
+        assert!((0..4).contains(&entry.shard_id));
+        seen_shards.insert(entry.shard_id);
+    }
+    assert!(seen_shards.len() > 1, "expected entries across >1 shard");
+    assert_eq!(verify_audit_log_stream(&repo, 7).await.unwrap(), 24);
+
+    let mut all = repo.list_all_ordered(50).await.unwrap();
+    let target_idx = all.iter().position(|e| e.shard_id != 0).unwrap();
+    all[target_idx].shard_id = 0;
+    assert!(matches!(
+        verify_audit_chain(&all),
+        Err(DomainError::TamperDetected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn in_memory_rate_limit_store_enforces_atomic_multi_bucket_and_purge() {
+    use domain::{RateLimitDecision, RateLimitStore};
+
+    let store = InMemoryRateLimitStore::new();
+    let pair = "pair:10.0.0.1:alice@example.com";
+    let ip = "ip:10.0.0.1";
+
+    assert_eq!(
+        store
+            .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+            .await
+            .unwrap(),
+        RateLimitDecision::Allowed
+    );
+    assert_eq!(
+        store
+            .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+            .await
+            .unwrap(),
+        RateLimitDecision::Allowed
+    );
+    // Pair bucket is full; ip bucket must NOT increment on rejection.
+    assert!(matches!(
+        store
+            .check_and_record_many(&[(pair, 2), (ip, 5)], 60)
+            .await
+            .unwrap(),
+        RateLimitDecision::Limited { .. }
+    ));
+    // Another email from the same IP still has 3 attempts remaining on ip bucket (5 - 2 = 3).
+    let other_pair = "pair:10.0.0.1:bob@example.com";
+    for _ in 0..3 {
+        assert_eq!(
+            store
+                .check_and_record_many(&[(other_pair, 10), (ip, 5)], 60)
+                .await
+                .unwrap(),
+            RateLimitDecision::Allowed
+        );
+    }
+    assert!(matches!(
+        store
+            .check_and_record_many(&[(other_pair, 10), (ip, 5)], 60)
+            .await
+            .unwrap(),
+        RateLimitDecision::Limited { .. }
+    ));
+
+    let future = Utc::now() + Duration::seconds(120);
+    assert_eq!(store.purge_expired(future, 10).await.unwrap(), 3);
+}
+
+#[tokio::test]
+async fn hmac_audit_chain_verifies_with_matching_key_and_rejects_wrong_or_missing_key() {
+    let key = SecretString::from("audit-hmac-secret-key-at-least-32-bytes-long");
+    let wrong_key = SecretString::from("different-audit-hmac-secret-key-32-bytes-min");
+    let repo = InMemoryAuditLogRepository::with_shards(4).with_hmac_key(Some(key.clone()));
+
+    for idx in 0..8 {
+        repo.append(NewAuditLog {
+            trace_id: format!("trace-hmac-{idx}"),
+            workflow_id: Some(format!("wf-hmac-{idx}")),
+            entity_type: "refund_case".to_owned(),
+            entity_id: format!("hmac-case-{idx}"),
+            actor_type: ActorType::System,
+            actor_id: "sys".to_owned(),
+            action: "HMAC_TEST".to_owned(),
+            payload_json: json!({ "idx": idx }),
+        })
+        .await
+        .unwrap();
+    }
+
+    assert_eq!(
+        verify_audit_log_stream_with_key(&repo, 3, Some(&key))
+            .await
+            .unwrap(),
+        8
+    );
+    let all = repo.list_all_ordered(20).await.unwrap();
+    verify_audit_chain_with_key(&all, Some(&key)).unwrap();
+
+    assert!(matches!(
+        verify_audit_chain_with_key(&all, None),
+        Err(DomainError::TamperDetected { .. })
+    ));
+    assert!(matches!(
+        verify_audit_chain_with_key(&all, Some(&wrong_key)),
+        Err(DomainError::TamperDetected { .. })
+    ));
+
+    let mut tampered = all;
+    tampered[2].action = "TAMPERED".to_owned();
+    assert!(matches!(
+        verify_audit_chain_with_key(&tampered, Some(&key)),
+        Err(DomainError::TamperDetected { .. })
+    ));
+}
+
+#[tokio::test]
+async fn settlement_rejects_disallowed_case_status_without_deducting_order() {
+    let orders = InMemoryOrderRepository::new();
+    let order = orders
+        .create(
+            "ORD-GUARD-1",
+            "U-GUARD-1",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    let cases = InMemoryRefundCaseRepository::new();
+    let case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-GUARD-1".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-guard-1".to_owned(),
+            customer_line_id: "U-GUARD-1".to_owned(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("test".to_owned()),
+            status: RefundCaseStatus::FailedManualReview,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let txs = InMemoryRefundTransactionRepository::new();
+    let tx = txs
+        .create_pending(
+            case.id,
+            "refund-case-guard-1",
+            Money::new(500, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let audit_logs = InMemoryAuditLogRepository::new();
+    let settlement =
+        InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone())
+            .with_audit_logs(audit_logs.clone());
+
+    let err = settlement
+        .settle_succeeded_refund(SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-guard-1".to_owned(),
+            reconciled_at: None,
+            audit_entry: Some(NewAuditLog {
+                trace_id: "t-guard".to_owned(),
+                workflow_id: Some(case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: case.id.to_string(),
+                actor_type: ActorType::System,
+                actor_id: "test".to_owned(),
+                action: "SHOULD_NOT_WRITE".to_owned(),
+                payload_json: json!({}),
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DomainError::InvalidStateTransition { .. }));
+
+    let fresh_order = orders
+        .find_by_order_no("ORD-GUARD-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh_order.refunded.minor(), 0);
+    assert_eq!(fresh_order.status, OrderStatus::Paid);
+    let fresh_tx = txs.find_by_id(tx.id).await.unwrap().unwrap();
+    assert_eq!(fresh_tx.status, RefundTxStatus::Pending);
+    assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn transition_tx_and_case_is_atomic_and_enforces_state_machines() {
+    let orders = InMemoryOrderRepository::new();
+    let cases = InMemoryRefundCaseRepository::new();
+    let txs = InMemoryRefundTransactionRepository::new();
+    let audit_logs = InMemoryAuditLogRepository::new();
+    let settlement = InMemoryRefundSettlementRepository::new(orders, cases.clone(), txs.clone())
+        .with_audit_logs(audit_logs.clone());
+
+    let case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-ATOM-1".to_owned(),
+            order_id: None,
+            workflow_id: "wf-atom-1".to_owned(),
+            customer_line_id: "U-ATOM-1".to_owned(),
+            requested_amount: Some(Money::new(800, Currency::Twd).unwrap()),
+            reason: Some("test".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let tx = txs
+        .create_pending(
+            case.id,
+            "refund-case-atom-1",
+            Money::new(800, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let ok = settlement
+        .transition_tx_and_case(TransitionRefundTxCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            next_tx_status: RefundTxStatus::UnknownTimeout,
+            failure_reason: Some("timeout".to_owned()),
+            increment_attempt: false,
+            reconciled_at: None,
+            next_case_status: RefundCaseStatus::Reconciling,
+            audit_entry: Some(NewAuditLog {
+                trace_id: "t-atom-1".to_owned(),
+                workflow_id: Some(case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: case.id.to_string(),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "ATOMIC_TIMEOUT".to_owned(),
+                payload_json: json!({ "tx_id": tx.id }),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(ok.tx.status, RefundTxStatus::UnknownTimeout);
+    assert_eq!(ok.case.status, RefundCaseStatus::Reconciling);
+    assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 1);
+
+    // Invalid case transition must leave tx untouched.
+    let invalid = settlement
+        .transition_tx_and_case(TransitionRefundTxCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            next_tx_status: RefundTxStatus::Failed,
+            failure_reason: Some("fail".to_owned()),
+            increment_attempt: false,
+            reconciled_at: None,
+            next_case_status: RefundCaseStatus::AutoRejected,
+            audit_entry: Some(NewAuditLog {
+                trace_id: "t-atom-2".to_owned(),
+                workflow_id: Some(case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: case.id.to_string(),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "SHOULD_NOT_WRITE".to_owned(),
+                payload_json: json!({}),
+            }),
+        })
+        .await;
+    assert!(matches!(
+        invalid,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+    assert_eq!(
+        txs.find_by_id(tx.id).await.unwrap().unwrap().status,
+        RefundTxStatus::UnknownTimeout
+    );
+    assert_eq!(audit_logs.list_all_ordered(10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn refund_execution_rejects_disallowed_case_status_without_calling_gateway() {
+    let orders = std::sync::Arc::new(InMemoryOrderRepository::new());
+    let order = orders
+        .create(
+            "ORD-EXEC-GUARD",
+            "U-EXEC-GUARD",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    let cases = std::sync::Arc::new(InMemoryRefundCaseRepository::new());
+    let case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-EXEC-GUARD".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-exec-guard".to_owned(),
+            customer_line_id: "U-EXEC-GUARD".to_owned(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("test".to_owned()),
+            status: RefundCaseStatus::FailedManualReview,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let txs = std::sync::Arc::new(InMemoryRefundTransactionRepository::new());
+    let audit_logs = std::sync::Arc::new(InMemoryAuditLogRepository::new());
+    let settlement = std::sync::Arc::new(
+        InMemoryRefundSettlementRepository::new(
+            orders.as_ref().clone(),
+            cases.as_ref().clone(),
+            txs.as_ref().clone(),
+        )
+        .with_audit_logs(audit_logs.as_ref().clone()),
+    );
+    let gateway = std::sync::Arc::new(MockPaymentGateway::new());
+    let executor =
+        RefundExecutionService::new(orders, cases, txs, settlement, audit_logs, gateway.clone());
+
+    let err = executor
+        .execute_refund(ExecuteRefundCommand {
+            trace_id: "t-exec-guard".to_owned(),
+            case_id: case.id,
+            order_no: "ORD-EXEC-GUARD".to_owned(),
+            amount: Money::new(500, Currency::Twd).unwrap(),
+            reason: "should reject".to_owned(),
+            provider_idempotency_key: None,
+            actor_type: ActorType::System,
+            actor_id: "sys".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RefundExecutionError::Domain(DomainError::InvalidStateTransition { .. })
+    ));
+    assert_eq!(gateway.committed_refund_count(), 0);
+}
+
+#[tokio::test]
+async fn in_memory_customer_session_lock_serializes_same_customer_and_allows_parallel_customers() {
+    use domain::CustomerSessionLock;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    assert_eq!(
+        compute_session_lock_key("U-LOCK-1"),
+        compute_session_lock_key("U-LOCK-1")
+    );
+    assert_ne!(
+        compute_session_lock_key("U-LOCK-1"),
+        compute_session_lock_key("U-LOCK-2")
+    );
+
+    let lock = Arc::new(InMemoryCustomerSessionLock::new());
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let l = Arc::clone(&lock);
+        let inf = Arc::clone(&in_flight);
+        let max_inf = Arc::clone(&max_in_flight);
+        handles.push(tokio::spawn(async move {
+            let guard = l.acquire("U-SAME").await.unwrap();
+            let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+            max_inf.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            inf.fetch_sub(1, Ordering::SeqCst);
+            guard.release().await;
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+    // Distinct customers can hold locks simultaneously.
+    let g_a = lock.acquire("U-A").await.unwrap();
+    let g_b = tokio::time::timeout(std::time::Duration::from_millis(200), lock.acquire("U-B"))
+        .await
+        .expect("different customers must not block each other")
+        .unwrap();
+    g_a.release().await;
+    g_b.release().await;
+}
+
+#[test]
+fn sign_s3_request_emits_deterministic_sigv4_headers() {
+    let fixed_now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let signed_a = sign_s3_request(&S3SignInput {
+        method: "PUT",
+        canonical_uri: "/refund-evidence/evidence/U1/a.png",
+        host: "s3.example.com",
+        payload_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        content_type: Some("image/png"),
+        now: fixed_now,
+        region: "us-east-1",
+        access_key_id: "AKIAEXAMPLE",
+        secret_access_key: "SECRETEXAMPLE",
+    })
+    .unwrap();
+    let signed_b = sign_s3_request(&S3SignInput {
+        method: "PUT",
+        canonical_uri: "/refund-evidence/evidence/U1/a.png",
+        host: "s3.example.com",
+        payload_sha256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        content_type: Some("image/png"),
+        now: fixed_now,
+        region: "us-east-1",
+        access_key_id: "AKIAEXAMPLE",
+        secret_access_key: "SECRETEXAMPLE",
+    })
+    .unwrap();
+    assert_eq!(signed_a, signed_b);
+    assert_eq!(signed_a.amz_date, "20261219T120000Z");
+    assert!(
+        signed_a.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261219/us-east-1/s3/aws4_request"
+        )
+    );
+    assert!(signed_a.authorization.contains("Signature="));
+}
+
+#[tokio::test]
+async fn s3_compatible_attachment_storage_put_get_404_500_and_key_validation() {
+    use domain::AttachmentStorage;
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stored = Arc::new(Mutex::new(
+        std::collections::HashMap::<String, Vec<u8>>::new(),
+    ));
+    let stored_srv = Arc::clone(&stored);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let db = Arc::clone(&stored_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < header_end + content_len {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                let method = parts.next().unwrap_or_default();
+                let path = parts.next().unwrap_or_default().to_owned();
+                let body = buf[header_end..(header_end + content_len).min(buf.len())].to_vec();
+
+                let (status, resp_body) = if path.ends_with("/fail.png") {
+                    ("500 Internal Server Error", b"boom".to_vec())
+                } else if method == "PUT" {
+                    db.lock().unwrap().insert(path, body);
+                    ("200 OK", Vec::new())
+                } else if method == "GET" {
+                    match db.lock().unwrap().get(&path).cloned() {
+                        Some(b) => ("200 OK", b),
+                        None => ("404 Not Found", Vec::new()),
+                    }
+                } else {
+                    ("405 Method Not Allowed", Vec::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.write_all(&resp_body).await;
+            });
+        }
+    });
+
+    let storage = S3CompatibleAttachmentStorage::new(S3StorageConfig {
+        endpoint_url: format!("http://{addr}"),
+        bucket: "refund-evidence".to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: SecretString::from("test-ak"),
+        secret_access_key: SecretString::from("test-sk"),
+    })
+    .unwrap();
+
+    assert!(storage.get("../escape.png").await.is_err());
+    storage
+        .put("evidence/U1/ok.png", "image/png", b"png-bytes".to_vec())
+        .await
+        .unwrap();
+    assert_eq!(
+        storage.get("evidence/U1/ok.png").await.unwrap(),
+        Some(b"png-bytes".to_vec())
+    );
+    assert_eq!(storage.get("evidence/U1/missing.png").await.unwrap(), None);
+    assert!(storage.get("evidence/U1/fail.png").await.is_err());
+
+    server.abort();
+}
+
+#[test]
+fn s3_storage_rejects_blank_credentials_and_endpoint_path_or_query() {
+    let make_cfg = |endpoint: &str, ak: &str, sk: &str| S3StorageConfig {
+        endpoint_url: endpoint.to_owned(),
+        bucket: "refund-evidence".to_owned(),
+        region: "auto".to_owned(),
+        access_key_id: SecretString::from(ak.to_owned()),
+        secret_access_key: SecretString::from(sk.to_owned()),
+    };
+
+    assert!(matches!(
+        S3CompatibleAttachmentStorage::new(make_cfg("https://s3.example.com/prefix", "ak", "sk")),
+        Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_S3_ENDPOINT",
+            ..
+        })
+    ));
+    assert!(matches!(
+        S3CompatibleAttachmentStorage::new(make_cfg("https://s3.example.com?foo=bar", "ak", "sk")),
+        Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_S3_ENDPOINT",
+            ..
+        })
+    ));
+    assert!(matches!(
+        S3CompatibleAttachmentStorage::new(make_cfg("https://s3.example.com", "   ", "sk")),
+        Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_S3_ACCESS_KEY_ID",
+            ..
+        })
+    ));
+    assert!(matches!(
+        S3CompatibleAttachmentStorage::new(make_cfg("https://s3.example.com", "ak", "")),
+        Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_S3_SECRET_ACCESS_KEY",
+            ..
+        })
+    ));
+    assert!(
+        S3CompatibleAttachmentStorage::new(make_cfg("http://127.0.0.1:9000/", "ak", "sk")).is_ok()
+    );
+}

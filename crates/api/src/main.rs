@@ -8,13 +8,14 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::{IdempotencyStore, RateLimitStore};
+use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore};
 use infrastructure::{
-    AppConfig, AppEnvironment, JwtService, LocalFileAttachmentStorage, PgApprovalTaskRepository,
-    PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository,
+    AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
+    PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore, PgOrderRepository,
     PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, build_line_content_fetcher,
-    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
+    PgRefundTransactionRepository, PgUserRepository, build_attachment_storage,
+    build_line_content_fetcher, build_payment_gateway, connect_database, init_tracing,
+    seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -60,10 +61,11 @@ async fn main() -> anyhow::Result<()> {
         build_payment_gateway(&config).context("failed to initialize payment gateway")?;
     let line_content_fetcher =
         build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
-    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
-        &config.attachment_storage_dir,
-    ));
+    let attachment_storage =
+        build_attachment_storage(&config).context("failed to initialize attachment storage")?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
+    let session_lock: Arc<dyn CustomerSessionLock> =
+        Arc::new(PgCustomerSessionLock::new(db.clone()));
     let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
@@ -91,6 +93,7 @@ async fn main() -> anyhow::Result<()> {
                 .with_audit_hmac_key(config.audit_hmac_key.clone()),
         ),
         idempotency,
+        session_lock,
         audit_logs: Arc::new(
             PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
                 .with_hmac_key(config.audit_hmac_key.clone()),

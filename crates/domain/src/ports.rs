@@ -417,3 +417,21 @@ pub trait RateLimitStore: Send + Sync {
     async fn purge_expired(&self, now: DateTime<Utc>, batch_limit: u64)
     -> Result<u64, DomainError>;
 }
+
+/// Guard holding a per-customer distributed routing lock until released or dropped.
+#[async_trait]
+pub trait SessionLockGuard: Send + Sync {
+    /// Explicitly releases the underlying lock cleanly (for example rolling back a PG advisory-lock tx).
+    async fn release(self: Box<Self>);
+}
+
+/// Pluggable per-customer distributed mutex serializing `session_router` + workflow dispatch
+/// across replicas so concurrent LINE messages for the same customer do not split workflows.
+#[async_trait]
+pub trait CustomerSessionLock: Send + Sync {
+    /// Acquires an exclusive lock scoped to `customer_line_id`.
+    async fn acquire(
+        &self,
+        customer_line_id: &str,
+    ) -> Result<Box<dyn SessionLockGuard>, DomainError>;
+}
