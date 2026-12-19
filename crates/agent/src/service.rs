@@ -163,6 +163,22 @@ impl RefundAgent for RigRefundAgent {
 }
 
 impl RigRefundAgent {
+    async fn call_model_with_timeout(
+        &self,
+        request: CompletionRequest,
+        stage: &str,
+    ) -> Result<rig_core::completion::CompletionResponse, AgentError> {
+        tokio::time::timeout(
+            Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
+            self.model.call(request),
+        )
+        .await
+        .map_err(|_| {
+            AgentError::Provider(format!("{stage} timed out after {LLM_CALL_TIMEOUT_SECS}s"))
+        })?
+        .map_err(|err| AgentError::Provider(format!("{stage} failed: {err}")))
+    }
+
     async fn run_tool_loop(
         &self,
         lookup_tool: &LookupOrderTool,
@@ -183,20 +199,11 @@ impl RigRefundAgent {
                 .preamble(SYSTEM_PREAMBLE)
                 .messages(earlier.to_vec())
                 .tools(tool_defs.clone())
-                .output_schema(schema.clone())
                 .temperature(0.0);
 
-            let response = tokio::time::timeout(
-                Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
-                self.model.call(request),
-            )
-            .await
-            .map_err(|_| {
-                AgentError::Provider(format!(
-                    "LLM request timed out after {LLM_CALL_TIMEOUT_SECS}s"
-                ))
-            })?
-            .map_err(|err| AgentError::Provider(format!("rig model call failed: {err}")))?;
+            let response = self
+                .call_model_with_timeout(request, "rig model call")
+                .await?;
 
             let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
             if let Some(assistant_msg) = response.message() {
@@ -204,7 +211,26 @@ impl RigRefundAgent {
             }
 
             if calls.is_empty() {
-                return Ok(parse_decision_or_clarify(&response.text()));
+                let raw_text = response.text();
+                if let Some(decision) = try_parse_decision(&raw_text) {
+                    return Ok(decision);
+                }
+
+                // Providers such as Gemini reject `output_schema` (`response_mime_type`)
+                // when combined with `tools`; issue a tool-free structured pass if needed.
+                let finalize_request = CompletionRequest::new(Message::user(
+                    "Convert your previous response into a valid RefundIntentDecision JSON object.",
+                ))
+                .preamble(SYSTEM_PREAMBLE)
+                .messages(messages.clone())
+                .output_schema(schema)
+                .temperature(0.0);
+
+                let finalize_response = self
+                    .call_model_with_timeout(finalize_request, "rig structured finalization")
+                    .await?;
+
+                return Ok(parse_decision_or_clarify(&finalize_response.text()));
             }
 
             let tool_results = execute_read_only_calls(lookup_tool, policy_tool, &calls).await?;
@@ -278,15 +304,22 @@ async fn execute_read_only_calls(
     Ok(results)
 }
 
-fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
+fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
     let trimmed = raw_text.trim();
     if let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(trimmed) {
-        return parsed;
+        return Some(parsed);
     }
     if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
         && start < end
         && let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(&trimmed[start..=end])
     {
+        return Some(parsed);
+    }
+    None
+}
+
+fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
+    if let Some(parsed) = try_parse_decision(raw_text) {
         return parsed;
     }
     warn!("LLM returned non-JSON or invalid RefundIntentDecision; falling back to clarification");
