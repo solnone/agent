@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Generate a production .env.prod file from .env.prod.example with strong random secrets.
+
+Uses Python 3 standard library only (compatible with Windows, macOS, and Linux).
+Auto-generates URL-safe hexadecimal secrets for internal credentials:
+  - POSTGRES_PASSWORD (48 hex chars / 24 bytes)
+  - TEMPORAL_POSTGRES_PASSWORD (48 hex chars / 24 bytes)
+  - JWT_SECRET (64 hex chars / 32 bytes)
+  - AUDIT_HMAC_KEY (64 hex chars / 32 bytes)
+  - METRICS_BEARER_TOKEN (64 hex chars / 32 bytes)
+
+Refuses to overwrite an existing output file unless --force is supplied.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import secrets
+import sys
+from pathlib import Path
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_TEMPLATE = ROOT_DIR / ".env.prod.example"
+DEFAULT_OUTPUT = ROOT_DIR / ".env.prod"
+
+AUTO_GENERATED_BYTES: dict[str, int] = {
+    "POSTGRES_PASSWORD": 24,
+    "TEMPORAL_POSTGRES_PASSWORD": 24,
+    "JWT_SECRET": 32,
+    "AUDIT_HMAC_KEY": 32,
+    "METRICS_BEARER_TOKEN": 32,
+}
+
+MANUAL_REQUIRED_KEYS: list[str] = [
+    "LINE_CHANNEL_SECRET",
+    "LINE_CHANNEL_ACCESS_TOKEN",
+    "LLM_PROVIDER (and matching OPENAI_API_KEY / GEMINI_API_KEY / SIDRUNE_API_KEY)",
+    "PAYMENT_GATEWAY_BASE_URL (must be https://) & PAYMENT_GATEWAY_API_KEY",
+    "ATTACHMENT_S3_ENDPOINT / BUCKET / ACCESS_KEY_ID / SECRET_ACCESS_KEY (or set ATTACHMENT_STORAGE_PROVIDER=local)",
+    "CORS_ALLOWED_ORIGINS & TRUSTED_PROXY_CIDRS (if fronted by a browser UI or non-loopback proxy)",
+]
+
+
+def render_env_file(template_text: str) -> tuple[str, list[str]]:
+    """Populate auto-generated secret keys in the template while keeping structure/comments."""
+    generated_keys: list[str] = []
+    output_lines: list[str] = []
+
+    for line in template_text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            output_lines.append(line)
+            continue
+
+        newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        key, _, value = line.rstrip("\r\n").partition("=")
+        key_clean = key.strip()
+
+        if key_clean in AUTO_GENERATED_BYTES and value.strip() == "":
+            token = secrets.token_hex(AUTO_GENERATED_BYTES[key_clean])
+            output_lines.append(f"{key_clean}={token}{newline}")
+            generated_keys.append(key_clean)
+        else:
+            output_lines.append(line)
+
+    return "".join(output_lines), generated_keys
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Bootstrap .env.prod from .env.prod.example with cryptographically random secrets."
+    )
+    parser.add_argument(
+        "--template",
+        type=Path,
+        default=DEFAULT_TEMPLATE,
+        help=f"Path to env template (default: {DEFAULT_TEMPLATE})",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help=f"Path to write generated env file (default: {DEFAULT_OUTPUT})",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite output file if it already exists.",
+    )
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if not args.template.is_file():
+        print(f"Error: template file not found: {args.template}", file=sys.stderr)
+        return 1
+
+    if args.output.exists() and not args.force:
+        print(
+            f"Error: output file already exists: {args.output}\n"
+            "Refusing to overwrite. Pass --force to replace it.",
+            file=sys.stderr,
+        )
+        return 1
+
+    template_text = args.template.read_text(encoding="utf-8")
+    rendered, generated_keys = render_env_file(template_text)
+
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(rendered, encoding="utf-8")
+
+    # Restrict file permissions to owner read/write on POSIX hosts.
+    if os.name == "posix":
+        os.chmod(args.output, 0o600)
+
+    print(f"Generated production env file: {args.output}")
+    print("\nAuto-generated random secrets (do NOT commit or share):")
+    for key in generated_keys:
+        print(f"  - {key}")
+
+    print("\nExternal credentials / settings still required before deployment:")
+    for item in MANUAL_REQUIRED_KEYS:
+        print(f"  - {item}")
+
+    print(
+        "\nNext steps:\n"
+        f"  1. Edit {args.output} and fill the external values above.\n"
+        f"  2. Validate: docker compose -f docker-compose.prod.yml --env-file {args.output} config\n"
+        f"  3. Start:    docker compose -f docker-compose.prod.yml --env-file {args.output} up -d --build --wait"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

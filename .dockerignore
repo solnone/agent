@@ -4,7 +4,9 @@ target/
 .env
 .env.*
 !.env.example
+!.env.prod.example
 data/
+deploy/
 docs/
 scripts/
 *.log

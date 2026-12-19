@@ -6,6 +6,7 @@
 - LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
 - LLM Provider 連線測試指南：[docs/LLM_PROVIDER_TESTING.md](docs/LLM_PROVIDER_TESTING.md)
 - Payment Gateway 架構與整合指南：[docs/PAYMENT_GATEWAY.md](docs/PAYMENT_GATEWAY.md)
+- Production Docker Compose 部署指南：[docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md)
 - 端對端演示腳本（跨平台 Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)
 - LLM Provider 模型列表查詢腳本（跨平台 Windows / macOS / Linux）：[scripts/list_llm_models.py](scripts/list_llm_models.py)
 
@@ -83,6 +84,14 @@ python3 scripts/list_llm_models.py --provider openai --json
 ```
 
 ## 生產環境設定與硬化設計重點
+
+```bash
+# 使用獨立的生產環境 Docker Compose 堆疊（詳細說明見 docs/PRODUCTION_DEPLOYMENT.md）
+python3 scripts/init_prod_env.py
+# 編輯 .env.prod 填入 LINE / LLM / 金流 / S3 憑證後驗證與啟動
+docker compose -f docker-compose.prod.yml --env-file .env.prod config
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build --wait
+```
 
 - **金流介面切換**：透過 `PAYMENT_GATEWAY_PROVIDER=http` 與 `PAYMENT_GATEWAY_BASE_URL` / `PAYMENT_GATEWAY_API_KEY` 啟用 `HttpPaymentGateway`（預設 `mock` 供開發/測試）；API 與 Worker 共用同一份 `RefundExecutionService` 與 `refund-case-{case_id}` 冪等鍵，並在單一 DB Transaction 內完成原子結算。
 - **HTTP 與 Auth 防護**：掛載請求逾時（30s）、Gzip 壓縮、Panic 防護、`/api/v1/auth/login` 限流，以及即時查詢使用者啟用狀態與角色的 JWT 驗證。

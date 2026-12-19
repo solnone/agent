@@ -32,13 +32,16 @@ RUN cargo build --release --locked --bin api --bin worker
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl libssl3 \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --create-home --uid 10001 appuser
+    && useradd --system --create-home --uid 10001 appuser \
+    && mkdir -p /var/lib/refund-agent/attachments \
+    && chown -R appuser:appuser /var/lib/refund-agent
 
 COPY --from=builder /app/target/release/api /usr/local/bin/refund-api
 COPY --from=builder /app/target/release/worker /usr/local/bin/refund-worker
 
+WORKDIR /var/lib/refund-agent
 USER appuser
 EXPOSE 3000
 

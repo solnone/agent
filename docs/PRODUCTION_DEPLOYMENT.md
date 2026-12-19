@@ -1,0 +1,154 @@
+# Production 部署指南（Docker Compose）
+
+本文件說明如何使用獨立的 [docker-compose.prod.yml](file:///d:/sol/zeamtechz/agent/docker-compose.prod.yml) 與 [.env.prod.example](file:///d:/sol/zeamtechz/agent/.env.prod.example) 部署硬化後的生產環境。
+
+> [!IMPORTANT]
+> 本棧完全獨立於本地開發用 `docker-compose.yml`；`APP_ENV=production` 會強制拒絕預設金鑰、`mock` LLM / 金流、開發用模擬器與缺失的 `LINE_CHANNEL_ACCESS_TOKEN` / `METRICS_BEARER_TOKEN`。
+
+---
+
+## 架構與網路隔離
+
+```mermaid
+flowchart LR
+    Internet["LINE / 使用者 HTTPS"] --> Proxy["Nginx / TLS Reverse Proxy"]
+    Proxy -->|"127.0.0.1:3000 (edge-net)"| API["api (refund-api)"]
+    API -->|"internal-net (internal: true)"| PG["postgres (Business Ledger)"]
+    API -->|"internal-net"| Temporal["temporal (auto-setup)"]
+    Worker["worker (refund-worker)"] -->|"internal-net"| PG
+    Worker -->|"internal-net"| Temporal
+    Temporal -->|"internal-net"| TPG["temporal-postgres (Isolated DB)"]
+    Admin["維運人員 (SSH Tunnel)"] -.->|"--profile ops, 127.0.0.1:8080"| TUI["temporal-ui"]
+    TUI -.->|"internal-net"| Temporal
+```
+
+| 元件 | 網路 | 對外埠口 | 持久化 Volume / 掛載 | 硬化設計重點 |
+| :--- | :--- | :--- | :--- | :--- |
+| `postgres` | `internal-net` | 無 | `postgres_data:/var/lib/postgresql` | 業務帳本與稽核鏈獨立資料庫；`no-new-privileges` |
+| `temporal-postgres` | `internal-net` | 無 | `temporal_postgres_data:/var/lib/postgresql` | 與業務資料庫實體隔離 |
+| `temporal` | `internal-net` | 無 | `./deploy/temporal/dynamicconfig:ro` | `temporalio/auto-setup`，啟用 Workflow Update |
+| `api` | `internal-net`, `edge-net` | `127.0.0.1:3000:3000` | `attachments_data:/var/lib/refund-agent/attachments` | `read_only: true`、`cap_drop: [ALL]`、`/readyz` 健康檢查 |
+| `worker` | `internal-net`, `edge-net` | 無（內部 `9091`） | `attachments_data:/var/lib/refund-agent/attachments` | 無 `container_name` 可水平擴展；`/readyz` 健康檢查 |
+| `temporal-ui` | `internal-net`, `edge-net` | `127.0.0.1:8080:8080` | 無 | `profiles: ["ops"]` 預設不啟動，需透過 SSH Tunnel 存取 |
+
+---
+
+## 快速部署步驟
+
+### 1. 產生 `.env.prod` 與隨機金鑰
+
+使用 [init_prod_env.py](file:///d:/sol/zeamtechz/agent/scripts/init_prod_env.py)（僅需 Python 3 標準函式庫）從 [.env.prod.example](file:///d:/sol/zeamtechz/agent/.env.prod.example) 自動生成高強度 URL-safe Hex 金鑰：
+
+```bash
+python3 scripts/init_prod_env.py
+```
+
+腳本會自動填入 `POSTGRES_PASSWORD`、`TEMPORAL_POSTGRES_PASSWORD`、`JWT_SECRET`、`AUDIT_HMAC_KEY`、`METRICS_BEARER_TOKEN`，並在 POSIX 系統自動將檔案權限設為 `0600`。
+
+### 2. 填寫外部服務憑證
+
+編輯 `.env.prod`（此檔案已被 `.gitignore` 忽略，**嚴禁提交至 Git**），補齊以下欄位：
+
+- **LINE Messaging API**：`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`
+- **LLM Provider**：設定 `LLM_PROVIDER`（`openai` / `gemini` / `sidrune`）與對應 `*_API_KEY`
+- **Payment Gateway**：`PAYMENT_GATEWAY_BASE_URL`（須為 `https://`）、`PAYMENT_GATEWAY_API_KEY`
+- **附件儲存**：
+  - 多主機高可用推薦 `ATTACHMENT_STORAGE_PROVIDER=s3`，並填入 `ATTACHMENT_S3_ENDPOINT`、`ATTACHMENT_S3_BUCKET`、`ATTACHMENT_S3_ACCESS_KEY_ID`、`ATTACHMENT_S3_SECRET_ACCESS_KEY`
+  - 單機部署可改為 `ATTACHMENT_STORAGE_PROVIDER=local`（沿用共享 `attachments_data` volume）
+- **反向代理與跨域**：若部署於非本機 Nginx / LB 後方，調整 `TRUSTED_PROXY_CIDRS` 與 `CORS_ALLOWED_ORIGINS`
+
+> [!TIP]
+> 若使用外部託管資料庫（RDS / Cloud SQL），可取消註解並填入 `DATABASE_URL` 以覆寫 Compose 預設的 `postgres:5432` 連線字串。
+
+### 3. 驗證 Compose 設定
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod config
+```
+
+若必填環境變數缺失，Compose 會立即报错中止，防止誤以範本啟動。
+
+### 4. 建置映像並啟動服務
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build --wait
+```
+
+確認服務狀態與健康檢查：
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod ps
+curl -fsS http://127.0.0.1:3000/readyz
+```
+
+### 5. 設定 TLS 反向代理
+
+參考 [refund-api.conf.example](file:///d:/sol/zeamtechz/agent/deploy/nginx/refund-api.conf.example) 設定 Nginx TLS 終端：
+
+- 強制 HTTP → HTTPS 並啟用 HSTS。
+- 設定 `proxy_read_timeout` / `proxy_send_timeout` 為 `35s`（略大於 `refund-api` 的 30s 逾時）。
+- 阻斷外部存取 `/metrics`（或僅放行內網監控 CIDR），並建議將 `/ops` 限制於 VPN／管理員 CIDR。
+
+---
+
+## 維運與安全操作
+
+### 安全開啟 Temporal Web UI
+
+`temporal-ui` 預設不會啟動，僅綁定 `127.0.0.1:8080`：
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod --profile ops up -d temporal-ui
+```
+
+從本機透過 SSH Tunnel 安全檢視：
+
+```bash
+ssh -L 8080:127.0.0.1:8080 <user>@<prod-host>
+```
+
+### 水平擴展 Worker
+
+`worker` 未固定 `container_name`，可直接擴展副本數：
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --scale worker=3
+```
+
+多主機部署時務必設定 `ATTACHMENT_STORAGE_PROVIDER=s3`，避免附件儲存在單機 volume 導致其他節點無法讀取。
+
+### 初始管理員 / 審核員帳號建立
+
+`APP_ENV=production` 時**不會**執行 `seed_demo_data`，啟動後 `users` 資料表為空。請透過資料庫手動寫入包含真實 Argon2id 雜湊的 `users` 紀錄（例如建立 `RefundReviewer` 與 `FinanceApprover` 角色帳號），並妥善控管存取權限。
+
+### 資料庫備份與還原
+
+```bash
+# 備份業務帳本資料庫
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
+  sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > backup_refund_$(date +%F).dump
+
+# 備份 Temporal 資料庫
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T temporal-postgres \
+  sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > backup_temporal_$(date +%F).dump
+
+# 還原業務帳本資料庫（請先停止 api / worker）
+docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
+  sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < backup_refund_YYYY-MM-DD.dump
+```
+
+### 零停機 JWT 金鑰輪替
+
+1. 將舊金鑰移至 `JWT_PREVIOUS_SECRETS`（例如 `JWT_PREVIOUS_SECRETS=v1=<old-secret>`）。
+2. 更新 `JWT_KEY_ID=v2` 並填入新的 `JWT_SECRET=<new-secret>`（至少 32 bytes）。
+3. 重新部署 `api` 與 `worker`：
+   ```bash
+   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --no-deps api worker
+   ```
+4. 待所有舊 JWT 自然過期後，再自 `JWT_PREVIOUS_SECRETS` 移除 `v1`。
+
+### 檢視結構化 JSON 日誌
+
+```bash
+docker compose -f docker-compose.prod.yml --env-file .env.prod logs -f --tail 100 api worker
+```

@@ -1,0 +1,241 @@
+# ==============================================================================
+# AI Agent Refund System - Production Docker Compose Stack
+#
+# Quick start:
+#   1. python3 scripts/init_prod_env.py
+#   2. Edit .env.prod to fill LINE / LLM / Payment Gateway / S3 credentials
+#   3. docker compose -f docker-compose.prod.yml --env-file .env.prod config
+#   4. docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build --wait
+#
+# Optional Temporal Web UI (loopback-only, access via SSH tunnel):
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod --profile ops up -d temporal-ui
+#
+# Scale workers horizontally (no container_name conflict):
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --scale worker=3
+# ==============================================================================
+
+name: ${COMPOSE_PROJECT_NAME:-refund-agent-prod}
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: ${LOG_MAX_SIZE:-20m}
+    max-file: ${LOG_MAX_FILE:-5}
+
+x-app-common: &app-common
+  image: ${APP_IMAGE:-refund-agent:prod}
+  build:
+    context: .
+    dockerfile: Dockerfile
+  restart: unless-stopped
+  init: true
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,size=64m
+  env_file:
+    - path: ${ENV_FILE:-.env.prod}
+      required: true
+  volumes:
+    - attachments_data:/var/lib/refund-agent/attachments
+  networks:
+    - internal-net
+    - edge-net
+  logging: *default-logging
+
+services:
+  postgres:
+    image: postgres:${POSTGRES_VERSION:-19-alpine}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-refund_agent}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-refund_agent}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    shm_size: 256m
+    mem_limit: ${POSTGRES_MEM_LIMIT:-1g}
+    cpus: ${POSTGRES_CPUS:-1.0}
+    pids_limit: 256
+    networks:
+      - internal-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+
+  temporal-postgres:
+    image: postgres:${POSTGRES_VERSION:-19-alpine}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${TEMPORAL_POSTGRES_USER:-temporal}
+      POSTGRES_PASSWORD: ${TEMPORAL_POSTGRES_PASSWORD:?TEMPORAL_POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${TEMPORAL_POSTGRES_DB:-temporal}
+    volumes:
+      - temporal_postgres_data:/var/lib/postgresql
+    shm_size: 256m
+    mem_limit: ${TEMPORAL_POSTGRES_MEM_LIMIT:-1g}
+    cpus: ${TEMPORAL_POSTGRES_CPUS:-1.0}
+    pids_limit: 256
+    networks:
+      - internal-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+
+  temporal:
+    image: temporalio/auto-setup:${TEMPORAL_VERSION:-1.29.7}
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      temporal-postgres:
+        condition: service_healthy
+    environment:
+      DB: postgres12
+      DB_PORT: "5432"
+      POSTGRES_USER: ${TEMPORAL_POSTGRES_USER:-temporal}
+      POSTGRES_PWD: ${TEMPORAL_POSTGRES_PASSWORD:?TEMPORAL_POSTGRES_PASSWORD is required}
+      POSTGRES_SEEDS: temporal-postgres
+      DBNAME: ${TEMPORAL_POSTGRES_DB:-temporal}
+      VISIBILITY_DBNAME: ${TEMPORAL_VISIBILITY_DB:-temporal_visibility}
+      DEFAULT_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      DEFAULT_NAMESPACE_RETENTION: ${TEMPORAL_NAMESPACE_RETENTION:-30d}
+      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/production-sql.yaml
+    volumes:
+      - ./deploy/temporal/dynamicconfig:/etc/temporal/config/dynamicconfig:ro
+    mem_limit: ${TEMPORAL_MEM_LIMIT:-1g}
+    cpus: ${TEMPORAL_CPUS:-1.0}
+    pids_limit: 256
+    networks:
+      - internal-net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "temporal",
+          "operator",
+          "namespace",
+          "describe",
+          "--namespace",
+          "${TEMPORAL_NAMESPACE:-default}",
+          "--address",
+          "temporal:7233",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    logging: *default-logging
+
+  api:
+    <<: *app-common
+    command: ["/usr/local/bin/refund-api"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+    ports:
+      - "${API_LISTEN_HOST:-127.0.0.1}:${API_PORT:-3000}:3000"
+    environment:
+      APP_ENV: production
+      API_BIND_ADDR: 0.0.0.0:3000
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-refund_agent}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-refund_agent}}
+      TEMPORAL_ENABLED: ${TEMPORAL_ENABLED:-true}
+      TEMPORAL_TARGET_URL: ${TEMPORAL_TARGET_URL:-http://temporal:7233}
+      ATTACHMENT_STORAGE_DIR: /var/lib/refund-agent/attachments
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?LINE_CHANNEL_SECRET is required}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 15s
+    stop_grace_period: 30s
+    mem_limit: ${API_MEM_LIMIT:-512m}
+    cpus: ${API_CPUS:-1.0}
+    pids_limit: 256
+
+  worker:
+    <<: *app-common
+    command: ["/usr/local/bin/refund-worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      temporal:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      DATABASE_URL: ${DATABASE_URL:-postgres://${POSTGRES_USER:-refund_agent}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-refund_agent}}
+      TEMPORAL_ENABLED: ${TEMPORAL_ENABLED:-true}
+      TEMPORAL_TARGET_URL: ${TEMPORAL_TARGET_URL:-http://temporal:7233}
+      ATTACHMENT_STORAGE_DIR: /var/lib/refund-agent/attachments
+      WORKER_METRICS_BIND_ADDR: ${WORKER_METRICS_BIND_ADDR:-0.0.0.0:9091}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?LINE_CHANNEL_SECRET is required}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+    stop_grace_period: 60s
+    mem_limit: ${WORKER_MEM_LIMIT:-512m}
+    cpus: ${WORKER_CPUS:-1.0}
+    pids_limit: 256
+
+  temporal-ui:
+    profiles: ["ops"]
+    image: temporalio/ui:${TEMPORAL_UI_VERSION:-2.38.0}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    depends_on:
+      temporal:
+        condition: service_healthy
+    environment:
+      TEMPORAL_ADDRESS: temporal:7233
+      TEMPORAL_UI_PORT: "8080"
+      TEMPORAL_CORS_ORIGINS: ${TEMPORAL_UI_CORS_ORIGINS:-http://127.0.0.1:8080}
+    ports:
+      - "${TEMPORAL_UI_LISTEN_HOST:-127.0.0.1}:${TEMPORAL_UI_PORT:-8080}:8080"
+    networks:
+      - internal-net
+      - edge-net
+    logging: *default-logging
+
+volumes:
+  postgres_data:
+  temporal_postgres_data:
+  attachments_data:
+
+networks:
+  internal-net:
+    driver: bridge
+    internal: true
+  edge-net:
+    driver: bridge

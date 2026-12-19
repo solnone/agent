@@ -1,0 +1,9 @@
+# Production Temporal dynamic configuration (mounted read-only).
+# RefundWorkflow relies on Temporal Workflow Update (#[update] submit_human_decision).
+frontend.enableUpdateWorkflowExecution:
+  - value: true
+    constraints: {}
+
+limit.maxIDLength:
+  - value: 255
+    constraints: {}
