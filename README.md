@@ -5,6 +5,7 @@
 - 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
 - LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
 - LLM Provider 連線測試指南：[docs/LLM_PROVIDER_TESTING.md](docs/LLM_PROVIDER_TESTING.md)
+- Payment Gateway 架構與整合指南：[docs/PAYMENT_GATEWAY.md](docs/PAYMENT_GATEWAY.md)
 - 端對端演示腳本（跨平台 Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)
 - LLM Provider 模型列表查詢腳本（跨平台 Windows / macOS / Linux）：[scripts/list_llm_models.py](scripts/list_llm_models.py)
 
