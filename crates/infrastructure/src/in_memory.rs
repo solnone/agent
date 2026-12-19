@@ -51,8 +51,12 @@ impl InMemoryUserRepository {
 #[async_trait]
 impl UserRepository for InMemoryUserRepository {
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError> {
+        let normalized = email.trim().to_ascii_lowercase();
         let guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        Ok(guard.values().find(|u| u.email == email).cloned())
+        Ok(guard
+            .values()
+            .find(|u| u.email.trim().to_ascii_lowercase() == normalized)
+            .cloned())
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, DomainError> {
@@ -66,16 +70,20 @@ impl UserRepository for InMemoryUserRepository {
         password_hash: &str,
         role: UserRole,
     ) -> Result<User, DomainError> {
+        let normalized = email.trim().to_ascii_lowercase();
         let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        if guard.values().any(|u| u.email == email) {
+        if guard
+            .values()
+            .any(|u| u.email.trim().to_ascii_lowercase() == normalized)
+        {
             return Err(DomainError::Conflict(format!(
-                "user with email '{email}' already exists"
+                "user with email '{normalized}' already exists"
             )));
         }
         let now = Utc::now();
         let user = User {
             id: Uuid::now_v7(),
-            email: email.to_owned(),
+            email: normalized,
             password_hash: password_hash.to_owned(),
             role,
             is_active: true,

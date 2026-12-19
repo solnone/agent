@@ -2447,3 +2447,111 @@ async fn approval_queue_batch_enrichment_isolates_attachments_per_case() {
     assert_eq!(by_case_no.get("CASE-BATCH-A"), Some(&2)); // 1 bound + 1 unlinked
     assert_eq!(by_case_no.get("CASE-BATCH-B"), Some(&3)); // 2 bound + 1 unlinked
 }
+
+#[tokio::test]
+async fn security_headers_include_hsts_and_path_appropriate_csp() {
+    let (_ctx, router) = setup_app(false).unwrap();
+
+    let api_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/orders")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        api_resp
+            .headers()
+            .get("strict-transport-security")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000; includeSubDomains")
+    );
+    assert_eq!(
+        api_resp
+            .headers()
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("default-src 'none'; frame-ancestors 'none'")
+    );
+
+    let ops_resp = router
+        .oneshot(Request::builder().uri("/ops").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(ops_resp.status(), StatusCode::OK);
+    let ops_csp = ops_resp
+        .headers()
+        .get("content-security-policy")
+        .and_then(|v| v.to_str().ok())
+        .unwrap();
+    assert!(ops_csp.contains("default-src 'self'"));
+    assert!(ops_csp.contains("frame-ancestors 'none'"));
+}
+
+#[tokio::test]
+async fn login_normalizes_email_casing_consistently() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let (status, body, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": "  ADMIN@EXAMPLE.COM  ", "password": "Admin123!" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["role"], "ADMIN");
+}
+
+#[tokio::test]
+async fn metrics_endpoint_records_http_request_duration_histogram() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    if metrics::set_global_recorder(recorder).is_err() {
+        return;
+    }
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    let mut state = ctx.state.clone();
+    state.metrics_handle = Some(handle);
+    let router = build_router(state);
+
+    let health_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), StatusCode::OK);
+
+    let metrics_resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let text = String::from_utf8(
+        axum::body::to_bytes(metrics_resp.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(text.contains("http_requests_total"));
+    assert!(text.contains("http_request_duration_seconds"));
+}

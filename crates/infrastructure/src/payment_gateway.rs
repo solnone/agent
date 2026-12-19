@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
@@ -246,7 +246,56 @@ impl HttpPaymentGateway {
 
 #[async_trait]
 impl PaymentGateway for HttpPaymentGateway {
+    #[tracing::instrument(skip_all, fields(order_no = %req.order_no, idempotency_key = %req.provider_idempotency_key))]
     async fn execute_refund(
+        &self,
+        req: GatewayRefundRequest,
+    ) -> Result<GatewayRefundResponse, GatewayError> {
+        let started = Instant::now();
+        let result = self.execute_refund_http(req).await;
+        record_gateway_metrics("execute", started, &result);
+        result
+    }
+
+    #[tracing::instrument(skip_all, fields(idempotency_key = %provider_idempotency_key))]
+    async fn query_refund_by_idempotency_key(
+        &self,
+        provider_idempotency_key: &str,
+    ) -> Result<GatewayQueryResult, GatewayError> {
+        let started = Instant::now();
+        let result = self.query_refund_http(provider_idempotency_key).await;
+        record_gateway_metrics("query", started, &result);
+        result
+    }
+}
+
+fn record_gateway_metrics<T>(
+    operation: &'static str,
+    started: Instant,
+    result: &Result<T, GatewayError>,
+) {
+    let outcome = match result {
+        Ok(_) => "ok",
+        Err(GatewayError::TimeoutUnknownOutcome(_)) => "timeout",
+        Err(GatewayError::TransientUnavailable(_)) => "transient",
+        Err(GatewayError::PermanentDecline(_)) => "declined",
+    };
+    metrics::counter!(
+        "payment_gateway_requests_total",
+        "operation" => operation,
+        "outcome" => outcome
+    )
+    .increment(1);
+    metrics::histogram!(
+        "payment_gateway_duration_seconds",
+        "operation" => operation,
+        "outcome" => outcome
+    )
+    .record(started.elapsed().as_secs_f64());
+}
+
+impl HttpPaymentGateway {
+    async fn execute_refund_http(
         &self,
         req: GatewayRefundRequest,
     ) -> Result<GatewayRefundResponse, GatewayError> {
@@ -296,7 +345,7 @@ impl PaymentGateway for HttpPaymentGateway {
         )))
     }
 
-    async fn query_refund_by_idempotency_key(
+    async fn query_refund_http(
         &self,
         provider_idempotency_key: &str,
     ) -> Result<GatewayQueryResult, GatewayError> {

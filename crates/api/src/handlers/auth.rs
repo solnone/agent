@@ -100,7 +100,7 @@ pub async fn login(
 
     let maybe_user = state
         .users
-        .find_by_email(req.email.trim())
+        .find_by_email(&normalized_email)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 

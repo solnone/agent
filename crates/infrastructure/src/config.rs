@@ -285,13 +285,7 @@ impl AppConfig {
         let allow_prod_mocks = parse_bool_env(&get, "ALLOW_PROD_MOCKS", false)?;
         let operational_endpoints = parse_operational_endpoints(&get, app_env)?;
         let refund_policy = parse_refund_policy(&get)?;
-        let cors_allowed_origins: Vec<String> =
-            env_or_default(&get, "CORS_ALLOWED_ORIGINS", "http://localhost:3000")
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect();
+        let cors_allowed_origins = parse_cors_origins(&get, app_env);
         let trusted_proxy_cidrs = env_or_default(&get, "TRUSTED_PROXY_CIDRS", "")
             .split(',')
             .map(str::trim)
@@ -385,7 +379,15 @@ impl AppConfig {
             return Ok(());
         }
         match self.payment_gateway_base_url.as_deref() {
-            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {}
+            Some(url) if url.starts_with("https://") => {}
+            Some(url) if url.starts_with("http://") => {
+                if self.app_env == AppEnvironment::Production && !self.allow_prod_mocks {
+                    return Err(ConfigError::InsecureConfig {
+                        key: "PAYMENT_GATEWAY_BASE_URL",
+                        reason: "must use https:// in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                    });
+                }
+            }
             Some(_) => {
                 return Err(ConfigError::InvalidValue {
                     key: "PAYMENT_GATEWAY_BASE_URL",
@@ -465,6 +467,23 @@ impl AppConfig {
             _ => Ok(()),
         }
     }
+}
+
+fn parse_cors_origins<F>(get: &F, app_env: AppEnvironment) -> Vec<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let default_cors = if app_env == AppEnvironment::Production {
+        ""
+    } else {
+        "http://localhost:3000"
+    };
+    env_or_default(get, "CORS_ALLOWED_ORIGINS", default_cors)
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn parse_app_env<F>(get: &F) -> Result<AppEnvironment, ConfigError>
@@ -1070,5 +1089,44 @@ mod tests {
         })
         .unwrap();
         assert!(valid.audit_hmac_key.is_some());
+    }
+
+    #[test]
+    fn production_requires_https_gateway_and_empty_default_cors() {
+        let dev = AppConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(dev.cors_allowed_origins, vec!["http://localhost:3000"]);
+
+        let prod_lookup = |gw_url: &str, allow_mocks: Option<&str>| {
+            let url = gw_url.to_owned();
+            let allow = allow_mocks.map(str::to_owned);
+            AppConfig::from_lookup(move |key| match key {
+                "APP_ENV" => Some("production".to_owned()),
+                "JWT_SECRET" => {
+                    Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned())
+                }
+                "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+                "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+                "LLM_PROVIDER" => Some("openai".to_owned()),
+                "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+                "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+                "PAYMENT_GATEWAY_BASE_URL" => Some(url.clone()),
+                "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+                "ALLOW_PROD_MOCKS" => allow.clone(),
+                _ => None,
+            })
+        };
+
+        assert!(matches!(
+            prod_lookup("http://psp.example.com", None),
+            Err(ConfigError::InsecureConfig {
+                key: "PAYMENT_GATEWAY_BASE_URL",
+                ..
+            })
+        ));
+        let overridden = prod_lookup("http://psp.example.com", Some("true")).unwrap();
+        assert_eq!(overridden.cors_allowed_origins, Vec::<String>::new());
+
+        let secure = prod_lookup("https://psp.example.com", None).unwrap();
+        assert_eq!(secure.cors_allowed_origins, Vec::<String>::new());
     }
 }

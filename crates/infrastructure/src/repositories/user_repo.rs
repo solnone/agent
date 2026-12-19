@@ -26,8 +26,9 @@ impl PgUserRepository {
 #[async_trait]
 impl UserRepository for PgUserRepository {
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError> {
+        let normalized = email.trim().to_ascii_lowercase();
         let row = users::Entity::find()
-            .filter(users::Column::Email.eq(email))
+            .filter(users::Column::Email.eq(normalized))
             .one(&self.db)
             .await
             .map_err(|err| DomainError::Infrastructure(format!("user query failed: {err}")))?;
@@ -50,10 +51,11 @@ impl UserRepository for PgUserRepository {
         password_hash: &str,
         role: UserRole,
     ) -> Result<User, DomainError> {
+        let normalized = email.trim().to_ascii_lowercase();
         let now = Utc::now().fixed_offset();
         let active = users::ActiveModel {
             id: Set(Uuid::now_v7()),
-            email: Set(email.to_owned()),
+            email: Set(normalized),
             password_hash: Set(password_hash.to_owned()),
             role: Set(role.as_str().to_owned()),
             is_active: Set(true),

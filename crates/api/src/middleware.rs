@@ -225,8 +225,10 @@ pub fn require_role(
     .with_trace_id(trace_id))
 }
 
-/// Route-layer middleware recording Prometheus request counters keyed by matched route template.
+/// Route-layer middleware recording Prometheus request counters and latency histograms
+/// keyed by matched route template.
 pub async fn record_http_metrics(req: Request, next: Next) -> Response {
+    let start = std::time::Instant::now();
     let method = req.method().as_str().to_owned();
     let matched_path = req
         .extensions()
@@ -236,25 +238,43 @@ pub async fn record_http_metrics(req: Request, next: Next) -> Response {
 
     let response = next.run(req).await;
     let status = response.status().as_u16().to_string();
+    let duration_secs = start.elapsed().as_secs_f64();
 
     metrics::counter!(
         "http_requests_total",
+        "method" => method.clone(),
+        "path" => matched_path.clone(),
+        "status" => status.clone()
+    )
+    .increment(1);
+    metrics::histogram!(
+        "http_request_duration_seconds",
         "method" => method,
         "path" => matched_path,
         "status" => status
     )
-    .increment(1);
+    .record(duration_secs);
 
     response
 }
 
-/// Middleware attaching `x-request-id` and hardened HTTP security headers.
+const HSTS_HEADER_VALUE: HeaderValue =
+    HeaderValue::from_static("max-age=31536000; includeSubDomains");
+const STRICT_CSP_HEADER_VALUE: HeaderValue =
+    HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'");
+const UI_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'",
+);
+
+/// Middleware attaching `x-request-id`, recording `trace_id` on the request span,
+/// and applying hardened HTTP security headers.
 pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Response {
     let trace_id = extract_or_generate_trace_id(req.headers());
-    let is_sensitive_path = {
-        let raw_path = req.uri().path();
-        raw_path.starts_with("/api/") || raw_path.starts_with("/webhooks/")
-    };
+    tracing::Span::current().record("trace_id", trace_id.as_str());
+
+    let raw_path = req.uri().path();
+    let is_sensitive_path = raw_path.starts_with("/api/") || raw_path.starts_with("/webhooks/");
+    let is_html_ui_path = raw_path == "/ops" || raw_path.starts_with("/swagger-ui");
     req.extensions_mut().insert(TraceId(trace_id.clone()));
 
     let mut response = next.run(req).await;
@@ -274,6 +294,15 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
     headers.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::STRICT_TRANSPORT_SECURITY, HSTS_HEADER_VALUE);
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        if is_html_ui_path {
+            UI_CSP_HEADER_VALUE
+        } else {
+            STRICT_CSP_HEADER_VALUE
+        },
     );
 
     response

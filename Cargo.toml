@@ -103,6 +103,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 # LLM Agent (Rig 0.47)
 rig-core = { version = "0.47.2", default-features = true, features = ["reqwest"] }
 schemars = "1"
+unicode-normalization = "0.1"
 
 # Durable Workflow Engine (Temporal Rust SDK 1.4)
 temporalio-sdk = "1.4.0"

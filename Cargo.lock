@@ -16,6 +16,7 @@ dependencies = [
  "chrono",
  "domain",
  "infrastructure",
+ "metrics",
  "rig-core",
  "schemars",
  "secrecy",
@@ -24,6 +25,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2078,6 +2080,7 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "jsonwebtoken",
+ "metrics",
  "migration",
  "reqwest 0.12.28",
  "sea-orm",

@@ -3,7 +3,7 @@
 //! Used by both Role 3 HTTP handlers (`api`) and Role 2 Temporal activities (`workflows`)
 //! so idempotency keys, ledger settlement, amount checks, and audit trails are identical.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use chrono::{DateTime, Utc};
 use domain::{
@@ -150,7 +150,18 @@ impl RefundExecutionService {
     }
 
     /// Executes a two-phase refund using the canonical case idempotency key.
+    #[tracing::instrument(skip_all, fields(trace_id = %cmd.trace_id, case_id = %cmd.case_id, order_no = %cmd.order_no))]
     pub async fn execute_refund(
+        &self,
+        cmd: ExecuteRefundCommand,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let started = Instant::now();
+        let result = self.execute_refund_inner(cmd).await;
+        record_execution_metrics(started, &result);
+        result
+    }
+
+    async fn execute_refund_inner(
         &self,
         cmd: ExecuteRefundCommand,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
@@ -219,7 +230,17 @@ impl RefundExecutionService {
     }
 
     /// Reconciles an `UnknownTimeout` transaction by querying the gateway using its idempotency key.
+    #[tracing::instrument(skip_all, fields(trace_id = %cmd.trace_id, tx_id = %cmd.tx_id))]
     pub async fn reconcile_refund(
+        &self,
+        cmd: ReconcileRefundCommand,
+    ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let result = self.reconcile_refund_inner(cmd).await;
+        record_reconcile_metrics(&result);
+        result
+    }
+
+    async fn reconcile_refund_inner(
         &self,
         cmd: ReconcileRefundCommand,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
@@ -643,6 +664,35 @@ impl RefundExecutionService {
             warn!(case_id = %case.id, action, error = %err, "failed to append refund audit log");
         }
     }
+}
+
+fn record_execution_metrics(
+    started: Instant,
+    result: &Result<ExecuteRefundOutcome, RefundExecutionError>,
+) {
+    let outcome = match result {
+        Ok(ExecuteRefundOutcome::Succeeded { .. }) => "succeeded",
+        Ok(ExecuteRefundOutcome::TimeoutUnknown { .. }) => "timeout_unknown",
+        Ok(ExecuteRefundOutcome::HardDeclined { .. }) => "hard_declined",
+        Err(RefundExecutionError::Gateway(GatewayError::TransientUnavailable(_))) => {
+            "transient_unavailable"
+        }
+        Err(_) => "error",
+    };
+    metrics::counter!("refund_execution_total", "outcome" => outcome).increment(1);
+    metrics::histogram!("refund_execution_duration_seconds", "outcome" => outcome)
+        .record(started.elapsed().as_secs_f64());
+}
+
+fn record_reconcile_metrics(result: &Result<ReconcileRefundOutcome, RefundExecutionError>) {
+    let outcome = match result {
+        Ok(ReconcileRefundOutcome::AlreadySucceeded { .. }) => "already_succeeded",
+        Ok(ReconcileRefundOutcome::ConfirmedSucceeded { .. }) => "confirmed_succeeded",
+        Ok(ReconcileRefundOutcome::NotFoundSafeToRetry { .. }) => "not_found_retry",
+        Ok(ReconcileRefundOutcome::ConfirmedFailed { .. }) => "confirmed_failed",
+        Err(_) => "error",
+    };
+    metrics::counter!("refund_reconcile_total", "outcome" => outcome).increment(1);
 }
 
 fn order_status_label(order: Option<&Order>) -> String {

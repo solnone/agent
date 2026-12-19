@@ -1,7 +1,10 @@
 //! Agent service implementations: `rig-core` provider runner (`OpenAI` / Gemini / Sidrune AI)
 //! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use domain::{
@@ -24,7 +27,10 @@ use tracing::warn;
 
 use crate::{
     error::AgentError,
-    guardrails::{SYSTEM_PREAMBLE, detect_prompt_injection, wrap_untrusted_customer_prompt},
+    guardrails::{
+        SYSTEM_PREAMBLE, detect_prompt_injection, sanitize_agent_decision,
+        wrap_untrusted_customer_prompt,
+    },
     intent::{
         AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, ToolCallAuditRecord,
         TurnRole,
@@ -121,6 +127,7 @@ impl RigRefundAgent {
 
 #[async_trait]
 impl RefundAgent for RigRefundAgent {
+    #[tracing::instrument(skip_all, fields(trace_id = %input.trace_id, customer_line_id = %input.customer_line_id))]
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
         let history_flagged = match check_injection_disposition(
             &self.audit_logs,
@@ -144,9 +151,10 @@ impl RefundAgent for RigRefundAgent {
         let wrapped_prompt = wrap_untrusted_customer_prompt(&input.history, &input.latest_message);
         let mut messages: Vec<Message> = vec![Message::user(wrapped_prompt)];
 
-        let decision = self
-            .run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
-            .await?;
+        let decision = sanitize_agent_decision(
+            self.run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
+                .await?,
+        );
 
         Ok(finalize_analysis(
             &self.audit_logs,
@@ -166,15 +174,31 @@ impl RigRefundAgent {
         request: CompletionRequest,
         stage: &str,
     ) -> Result<rig_core::completion::CompletionResponse, AgentError> {
-        tokio::time::timeout(
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(
             Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
             self.model.call(request),
         )
-        .await
-        .map_err(|_| {
-            AgentError::Provider(format!("{stage} timed out after {LLM_CALL_TIMEOUT_SECS}s"))
-        })?
-        .map_err(|err| AgentError::Provider(format!("{stage} failed: {err}")))
+        .await;
+        let duration_secs = started.elapsed().as_secs_f64();
+        let (label, result) = match outcome {
+            Ok(Ok(resp)) => ("ok", Ok(resp)),
+            Ok(Err(err)) => (
+                "error",
+                Err(AgentError::Provider(format!("{stage} failed: {err}"))),
+            ),
+            Err(_) => (
+                "timeout",
+                Err(AgentError::Provider(format!(
+                    "{stage} timed out after {LLM_CALL_TIMEOUT_SECS}s"
+                ))),
+            ),
+        };
+        metrics::counter!("llm_calls_total", "stage" => stage.to_owned(), "outcome" => label)
+            .increment(1);
+        metrics::histogram!("llm_call_duration_seconds", "stage" => stage.to_owned(), "outcome" => label)
+            .record(duration_secs);
+        result
     }
 
     async fn run_tool_loop(
@@ -312,7 +336,7 @@ fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
 
 fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
     if let Some(parsed) = try_parse_decision(raw_text) {
-        return parsed;
+        return sanitize_agent_decision(parsed);
     }
     warn!("LLM returned non-JSON or invalid RefundIntentDecision; falling back to clarification");
     RefundIntentDecision::NeedClarification {
@@ -411,6 +435,7 @@ pub(crate) async fn check_injection_disposition(
     reply_text: &str,
 ) -> InjectionDisposition {
     if detect_prompt_injection(&input.latest_message) {
+        metrics::counter!("llm_prompt_injection_blocked_total").increment(1);
         append_agent_audit(
             audit_logs,
             input,

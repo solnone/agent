@@ -11,7 +11,10 @@ pub mod service;
 pub mod tools;
 
 pub use error::AgentError;
-pub use guardrails::{SYSTEM_PREAMBLE, detect_prompt_injection, wrap_untrusted_customer_prompt};
+pub use guardrails::{
+    SYSTEM_PREAMBLE, detect_prompt_injection, sanitize_agent_decision,
+    wrap_untrusted_customer_prompt,
+};
 pub use intent::{
     AgentAnalysisInput, AgentAnalysisOutput, ConversationTurn, RefundIntentDecision,
     ToolCallAuditRecord, TurnRole,

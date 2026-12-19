@@ -93,12 +93,21 @@ impl RefundWorkflow {
     #[signal]
     pub fn customer_message(
         &mut self,
-        _ctx: &mut SyncWorkflowContext<Self>,
+        ctx: &mut SyncWorkflowContext<Self>,
         msg: CustomerMessageSignal,
     ) {
-        if self.pending_messages.len() < MAX_PENDING_MESSAGES
-            && self.seen_event_ids.insert(msg.event_id.clone())
-        {
+        if self.pending_messages.len() >= MAX_PENDING_MESSAGES {
+            if !ctx.is_replaying() {
+                tracing::warn!(
+                    workflow_id = %self.workflow_id,
+                    event_id = %msg.event_id,
+                    max_pending = MAX_PENDING_MESSAGES,
+                    "dropping customer message signal because pending queue is full"
+                );
+            }
+            return;
+        }
+        if self.seen_event_ids.insert(msg.event_id.clone()) {
             self.pending_messages.push_back(msg);
         }
     }

@@ -21,7 +21,7 @@ services:
   # Note: For production deployment, replace this with temporalio/auto-setup + PostgreSQL persistence
   # and temporalio/ui as separate hardened containers.
   temporal:
-    image: temporalio/temporal:latest
+    image: temporalio/temporal:1.11.0
     container_name: refund-temporal
     command:
       - server
