@@ -1996,3 +1996,83 @@ async fn line_simulator_image_endpoint_and_case_attachment_isolation() {
     assert_eq!(ids, vec![new_att_id]);
     assert!(!ids.contains(&old_att.id.to_string().as_str()));
 }
+
+#[tokio::test]
+async fn line_image_webhook_dispatches_async_when_supported_by_workflow_engine() {
+    let (ctx, router) = setup_app(true).unwrap();
+    ctx.workflow_dispatcher.set_async_image_ingestion(true);
+    // Intentionally do NOT register content in line_content_fetcher:
+    // webhook must dispatch message_id asynchronously without downloading media inline.
+    let img_payload = image_webhook_bytes(
+        "evt-img-async-001",
+        "msg-img-async-001",
+        Some("reply-async"),
+    )
+    .unwrap();
+    let (st, res) = send_signed_line_webhook(&router, &img_payload)
+        .await
+        .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(res["processed"], 1);
+
+    let dispatched = ctx.workflow_dispatcher.line_messages();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(
+        dispatched[0].image_message_id.as_deref(),
+        Some("msg-img-async-001")
+    );
+    assert_eq!(dispatched[0].reply_token.as_deref(), Some("reply-async"));
+    assert!(
+        ctx.attachments
+            .find_by_line_message_id("msg-img-async-001")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn simulator_image_route_allows_large_png_while_text_route_keeps_256k_limit() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+
+    let (_ctx, router) = setup_app(true).unwrap();
+    let mut large_png = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    large_png.resize(300 * 1024, 0u8);
+    let large_b64 = BASE64_STANDARD.encode(&large_png);
+
+    let (img_st, img_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send-image",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-DEMO-CUSTOMER",
+            "content_type": "image/png",
+            "content_base64": large_b64,
+            "event_id": "evt-sim-large-img-1",
+            "message_id": "msg-sim-large-img-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(img_st, StatusCode::OK);
+    assert!(img_body["attachment_id"].as_str().is_some());
+
+    let oversized_text = "x".repeat(300 * 1024);
+    let (txt_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-DEMO-CUSTOMER",
+            "text": oversized_text,
+            "event_id": "evt-sim-large-txt-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(txt_st, StatusCode::PAYLOAD_TOO_LARGE);
+}

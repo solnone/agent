@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use domain::{
-    ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, DomainError, EligibilityOutcome,
-    GatewayRefundRequest, LineNotifier, OrderRepository, OrderStatus, PaymentGateway,
-    RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository, RefundTxStatus,
-    canonical_provider_idempotency_key,
+    ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogRepository,
+    CaseAttachmentRepository, DomainError, EligibilityOutcome, GatewayRefundRequest, LineNotifier,
+    OrderRepository, OrderStatus, PaymentGateway, RefundCaseRepository, RefundCaseStatus,
+    RefundTransactionRepository, RefundTxStatus, canonical_provider_idempotency_key,
 };
 use infrastructure::FaultMode;
 use temporalio_sdk::testing::ActivityEnvironment;
@@ -18,8 +18,9 @@ use workflows::{
     RefundActivities,
     types::{
         ApplyHumanDecisionInput, EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput,
-        ExecuteRefundActivityInput, ExecuteRefundActivityOutput, NotifyCustomerInput,
-        ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+        ExecuteRefundActivityInput, ExecuteRefundActivityOutput, IngestLineImageInput,
+        IngestLineImageOutput, NotifyCustomerInput, ReconcileRefundActivityInput,
+        ReconcileRefundActivityOutput,
     },
 };
 
@@ -928,4 +929,101 @@ async fn worker_reconcile_rejects_gateway_amount_mismatch() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not match expected"));
+}
+
+#[tokio::test]
+async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
+    let harness = common::setup_harness().await.unwrap();
+    let png_bytes = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    harness
+        .line_content_fetcher
+        .insert_content("msg-act-img-ok", "image/png", png_bytes.clone());
+    harness.line_content_fetcher.insert_content(
+        "msg-act-img-bad",
+        "image/png",
+        b"<html><script>alert(1)</script></html>".to_vec(),
+    );
+
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let ok_out = env
+        .run(
+            RefundActivities::ingest_line_image_attachment,
+            IngestLineImageInput {
+                trace_id: "trace-img-ok".to_owned(),
+                event_id: "evt-img-ok".to_owned(),
+                workflow_id: "wf-img-ok".to_owned(),
+                case_id: None,
+                customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+                message_id: "msg-act-img-ok".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    match ok_out {
+        IngestLineImageOutput::Stored {
+            attachment_id,
+            summary_text,
+        } => {
+            assert!(summary_text.contains(&attachment_id.to_string()));
+            let stored = harness
+                .attachments
+                .find_by_id(attachment_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.content_type, "image/png");
+            assert_eq!(stored.case_id, None);
+            let logs = harness.audit_logs.list_all_ordered(10).await.unwrap();
+            assert!(
+                logs.iter()
+                    .any(|l| l.action == "LINE_IMAGE_ATTACHMENT_RECEIVED")
+            );
+
+            // Evaluating a case on the same workflow links pre-case attachments to that case.
+            let eval = env
+                .run(
+                    RefundActivities::evaluate_eligibility_and_prepare_case,
+                    eval_input("img-ok", "ORD-2026-002", 500),
+                )
+                .await
+                .unwrap();
+            let linked = harness
+                .attachments
+                .find_by_id(attachment_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(linked.case_id, Some(eval.case_id));
+        }
+        IngestLineImageOutput::Rejected { reason } => {
+            panic!("expected Stored outcome, got Rejected({reason})");
+        }
+    }
+
+    let bad_out = env
+        .run(
+            RefundActivities::ingest_line_image_attachment,
+            IngestLineImageInput {
+                trace_id: "trace-img-bad".to_owned(),
+                event_id: "evt-img-bad".to_owned(),
+                workflow_id: "wf-img-bad".to_owned(),
+                case_id: None,
+                customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+                message_id: "msg-act-img-bad".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(bad_out, IngestLineImageOutput::Rejected { .. }));
+    assert!(
+        harness
+            .attachments
+            .find_by_line_message_id("msg-act-img-bad")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

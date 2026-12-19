@@ -8,17 +8,16 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::{IdempotencyStore, LineContentFetcher, RateLimitStore};
+use domain::{IdempotencyStore, RateLimitStore};
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineContentFetcher, JwtService, LocalFileAttachmentStorage,
-    MockLineContentFetcher, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository, PgRateLimitStore,
-    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
-    PgUserRepository, build_payment_gateway, connect_database, init_tracing, seed_demo_data,
+    AppConfig, AppEnvironment, JwtService, LocalFileAttachmentStorage, PgApprovalTaskRepository,
+    PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository,
+    PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository, build_line_content_fetcher,
+    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
-use secrecy::ExposeSecret;
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
 use workflows::connect_temporal_client;
@@ -55,29 +54,12 @@ async fn main() -> anyhow::Result<()> {
     let jwt_service =
         JwtService::new(config.jwt_secret.clone()).context("invalid JWT secret configuration")?;
 
-    let workflow_dispatcher: Arc<dyn WorkflowDispatcher> = if config.temporal_enabled {
-        let client =
-            connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
-                .await
-                .context("failed to connect API to Temporal")?;
-        info!(
-            temporal_target = %config.temporal_target_url,
-            namespace = %config.temporal_namespace,
-            task_queue = %config.temporal_task_queue,
-            "connected API WorkflowDispatcher to Temporal"
-        );
-        Arc::new(TemporalWorkflowDispatcher::new(
-            client,
-            config.temporal_task_queue.clone(),
-        ))
-    } else {
-        info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
-        Arc::new(RecordingWorkflowDispatcher::new())
-    };
+    let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
 
     let payment_gateway =
         build_payment_gateway(&config).context("failed to initialize payment gateway")?;
-    let line_content_fetcher = build_line_content_fetcher(&config)?;
+    let line_content_fetcher =
+        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
     let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
         &config.attachment_storage_dir,
     ));
@@ -100,7 +82,10 @@ async fn main() -> anyhow::Result<()> {
         line_content_fetcher,
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
-        settlement: Arc::new(PgRefundSettlementRepository::new(db.clone())),
+        settlement: Arc::new(PgRefundSettlementRepository::with_audit_shards(
+            db.clone(),
+            config.audit_chain_shards,
+        )),
         idempotency,
         audit_logs: Arc::new(PgAuditLogRepository::with_shards(
             db,
@@ -141,24 +126,28 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn build_line_content_fetcher(config: &AppConfig) -> anyhow::Result<Arc<dyn LineContentFetcher>> {
-    if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
-    {
-        if config.app_env == AppEnvironment::Production {
-            warn!(
-                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineContentFetcher"
-            );
-        }
-        return Ok(Arc::new(MockLineContentFetcher::new()));
+async fn build_workflow_dispatcher(
+    config: &AppConfig,
+) -> anyhow::Result<Arc<dyn WorkflowDispatcher>> {
+    if config.temporal_enabled {
+        let client =
+            connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
+                .await
+                .context("failed to connect API to Temporal")?;
+        info!(
+            temporal_target = %config.temporal_target_url,
+            namespace = %config.temporal_namespace,
+            task_queue = %config.temporal_task_queue,
+            "connected API WorkflowDispatcher to Temporal"
+        );
+        Ok(Arc::new(TemporalWorkflowDispatcher::new(
+            client,
+            config.temporal_task_queue.clone(),
+        )))
+    } else {
+        info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
+        Ok(Arc::new(RecordingWorkflowDispatcher::new()))
     }
-    Ok(Arc::new(
-        HttpLineContentFetcher::new(config.line_channel_access_token.clone())
-            .context("failed to initialize LINE HTTP content fetcher")?,
-    ))
 }
 
 fn spawn_background_gc_task(

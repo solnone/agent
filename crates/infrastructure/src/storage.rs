@@ -2,7 +2,6 @@
 
 use std::{
     collections::HashMap,
-    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -10,6 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use domain::{AttachmentStorage, DomainError};
+use tokio::fs;
 use uuid::Uuid;
 
 /// Validates a relative storage key against path traversal and unsafe characters.
@@ -61,7 +61,7 @@ impl AttachmentStorage for LocalFileAttachmentStorage {
     ) -> Result<(), DomainError> {
         let path = self.resolve_path(storage_key)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
+            fs::create_dir_all(parent).await.map_err(|err| {
                 DomainError::Infrastructure(format!(
                     "failed to create attachment directory '{}': {err}",
                     parent.display()
@@ -69,14 +69,14 @@ impl AttachmentStorage for LocalFileAttachmentStorage {
             })?;
         }
         let tmp_path = path.with_extension(format!("tmp-{}", Uuid::now_v7()));
-        fs::write(&tmp_path, bytes).map_err(|err| {
+        fs::write(&tmp_path, bytes).await.map_err(|err| {
             DomainError::Infrastructure(format!(
                 "failed to write temp attachment '{}': {err}",
                 tmp_path.display()
             ))
         })?;
-        if let Err(err) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = fs::rename(&tmp_path, &path).await {
+            let _ = fs::remove_file(&tmp_path).await;
             return Err(DomainError::Infrastructure(format!(
                 "failed to finalize attachment '{}': {err}",
                 path.display()
@@ -87,7 +87,7 @@ impl AttachmentStorage for LocalFileAttachmentStorage {
 
     async fn get(&self, storage_key: &str) -> Result<Option<Vec<u8>>, DomainError> {
         let path = self.resolve_path(storage_key)?;
-        match fs::read(&path) {
+        match fs::read(&path).await {
             Ok(bytes) => Ok(Some(bytes)),
             Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
             Err(err) => Err(DomainError::Infrastructure(format!(

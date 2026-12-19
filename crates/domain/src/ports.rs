@@ -212,6 +212,16 @@ pub trait RefundTransactionRepository: Send + Sync {
     ) -> Result<RefundTransaction, DomainError>;
 }
 
+/// Command for atomically settling a confirmed gateway refund and optionally writing its audit entry.
+#[derive(Debug, Clone)]
+pub struct SettleRefundCommand {
+    pub tx_id: Uuid,
+    pub case_id: Uuid,
+    pub provider_tx_id: String,
+    pub reconciled_at: Option<DateTime<Utc>>,
+    pub audit_entry: Option<NewAuditLog>,
+}
+
 /// Result of atomically settling a confirmed gateway refund across transaction, order, and case.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettleRefundOutcome {
@@ -225,13 +235,11 @@ pub struct SettleRefundOutcome {
 #[async_trait]
 pub trait RefundSettlementRepository: Send + Sync {
     /// Atomically marks `tx_id` as `SUCCEEDED`, deducts order refundable balance once,
-    /// and transitions `case_id` to `REFUNDED` within a single transaction boundary.
+    /// transitions `case_id` to `REFUNDED`, and appends `audit_entry` (when provided and not a replay)
+    /// within a single transaction boundary.
     async fn settle_succeeded_refund(
         &self,
-        tx_id: Uuid,
-        case_id: Uuid,
-        provider_tx_id: String,
-        reconciled_at: Option<DateTime<Utc>>,
+        cmd: SettleRefundCommand,
     ) -> Result<SettleRefundOutcome, DomainError>;
 }
 

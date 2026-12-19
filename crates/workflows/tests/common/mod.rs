@@ -7,10 +7,11 @@ use std::{future::Future, sync::Arc, time::Duration};
 use agent::MockRefundAgent;
 use domain::{RefundCaseStatus, RefundPolicyConfig};
 use infrastructure::{
-    InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
-    InMemoryRefundTransactionRepository, InMemoryUserRepository, MockLineNotifier,
-    MockPaymentGateway, seed_demo_data,
+    InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
+    InMemoryCaseAttachmentRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+    InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
+    InMemoryUserRepository, MockLineContentFetcher, MockLineNotifier, MockPaymentGateway,
+    seed_demo_data,
 };
 use temporalio_client::{
     Client, WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions,
@@ -32,6 +33,9 @@ pub struct WorkflowTestHarness {
     pub approvals: Arc<InMemoryApprovalTaskRepository>,
     pub refund_txs: Arc<InMemoryRefundTransactionRepository>,
     pub audit_logs: Arc<InMemoryAuditLogRepository>,
+    pub attachments: Arc<InMemoryCaseAttachmentRepository>,
+    pub attachment_storage: Arc<InMemoryAttachmentStorage>,
+    pub line_content_fetcher: Arc<MockLineContentFetcher>,
     pub gateway: Arc<MockPaymentGateway>,
     pub line_notifier: Arc<MockLineNotifier>,
 }
@@ -50,12 +54,18 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
     let cases = Arc::new(InMemoryRefundCaseRepository::new());
     let approvals = Arc::new(InMemoryApprovalTaskRepository::new());
     let refund_txs = Arc::new(InMemoryRefundTransactionRepository::new());
-    let settlement = Arc::new(InMemoryRefundSettlementRepository::new(
-        orders.as_ref().clone(),
-        cases.as_ref().clone(),
-        refund_txs.as_ref().clone(),
-    ));
     let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let attachments = Arc::new(InMemoryCaseAttachmentRepository::new());
+    let attachment_storage = Arc::new(InMemoryAttachmentStorage::new());
+    let line_content_fetcher = Arc::new(MockLineContentFetcher::new());
+    let settlement = Arc::new(
+        InMemoryRefundSettlementRepository::new(
+            orders.as_ref().clone(),
+            cases.as_ref().clone(),
+            refund_txs.as_ref().clone(),
+        )
+        .with_audit_logs(audit_logs.as_ref().clone()),
+    );
     let gateway = Arc::new(MockPaymentGateway::new());
     let line_notifier = Arc::new(MockLineNotifier::new());
     let policy = RefundPolicyConfig::default();
@@ -74,6 +84,9 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
         refund_txs: refund_txs.clone(),
         settlement,
         audit_logs: audit_logs.clone(),
+        attachments: attachments.clone(),
+        attachment_storage: attachment_storage.clone(),
+        line_content_fetcher: line_content_fetcher.clone(),
         payment_gateway: gateway.clone(),
         line_notifier: line_notifier.clone(),
         policy,
@@ -86,6 +99,9 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
         approvals,
         refund_txs,
         audit_logs,
+        attachments,
+        attachment_storage,
+        line_content_fetcher,
         gateway,
         line_notifier,
     })
@@ -165,6 +181,7 @@ pub async fn send_customer_signal(
                 event_id: event_id.to_owned(),
                 text: text.to_owned(),
                 reply_token: reply_token.map(str::to_owned),
+                image_message_id: None,
             },
             start_opts,
         )

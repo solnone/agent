@@ -489,7 +489,22 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
         .await?;
 
     let s1 = settlement_repo
-        .settle_succeeded_refund(tx.id, case.id, "pgw-set-1".to_owned(), None)
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-set-1".to_owned(),
+            reconciled_at: None,
+            audit_entry: Some(NewAuditLog {
+                trace_id: "trace-set-1".to_owned(),
+                workflow_id: Some(case.workflow_id.clone()),
+                entity_type: "refund_case".to_owned(),
+                entity_id: case.id.to_string(),
+                actor_type: ActorType::System,
+                actor_id: "it-test".to_owned(),
+                action: "REFUND_EXECUTED_SUCCEEDED".to_owned(),
+                payload_json: serde_json::json!({ "amount_minor": 350 }),
+            }),
+        })
         .await?;
     assert!(!s1.already_settled);
     assert_eq!(
@@ -499,7 +514,13 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
     assert_eq!(s1.case.status, RefundCaseStatus::Refunded);
 
     let s2 = settlement_repo
-        .settle_succeeded_refund(tx.id, case.id, "pgw-set-1".to_owned(), None)
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-set-1".to_owned(),
+            reconciled_at: None,
+            audit_entry: None,
+        })
         .await?;
     assert!(s2.already_settled);
     assert_eq!(

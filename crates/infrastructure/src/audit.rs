@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{ActorType, AuditLogEntry, AuditLogRepository, DomainError, NewAuditLog};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -308,62 +308,71 @@ impl PgAuditLogRepository {
     }
 }
 
+pub(crate) async fn append_audit_in_tx(
+    tx: &DatabaseTransaction,
+    shard_count: u16,
+    entry: NewAuditLog,
+) -> Result<AuditLogEntry, DomainError> {
+    let shard_id = compute_audit_shard_id(&entry.entity_type, &entry.entity_id, shard_count);
+    let lock_key = ADVISORY_LOCK_KEY.saturating_add(i64::from(shard_id));
+
+    tx.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "SELECT pg_advisory_xact_lock($1)",
+        [lock_key.into()],
+    ))
+    .await
+    .map_err(|err| DomainError::Infrastructure(format!("audit advisory lock failed: {err}")))?;
+
+    let prev_hash = audit_logs::Entity::find()
+        .filter(audit_logs::Column::ShardId.eq(shard_id))
+        .order_by_desc(audit_logs::Column::Id)
+        .one(tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("audit query failed: {err}")))?
+        .map_or_else(|| GENESIS_HASH.to_owned(), |row| row.entry_hash);
+
+    let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry, shard_id)?;
+
+    let active = audit_logs::ActiveModel {
+        id: sea_orm::ActiveValue::NotSet,
+        shard_id: Set(shard_id),
+        trace_id: Set(entry.trace_id),
+        workflow_id: Set(entry.workflow_id),
+        entity_type: Set(entry.entity_type),
+        entity_id: Set(entry.entity_id),
+        actor_type: Set(entry.actor_type.as_str().to_owned()),
+        actor_id: Set(entry.actor_id),
+        action: Set(entry.action),
+        payload_json: Set(redacted),
+        prev_hash: Set(prev_hash),
+        entry_hash: Set(entry_hash),
+        created_at: Set(now_millis.fixed_offset()),
+    };
+
+    let inserted = active
+        .insert(tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("audit insert failed: {err}")))?;
+
+    model_to_domain(inserted)
+}
+
 #[async_trait]
 impl AuditLogRepository for PgAuditLogRepository {
     async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
-        let shard_id =
-            compute_audit_shard_id(&entry.entity_type, &entry.entity_id, self.shard_count);
-        let lock_key = ADVISORY_LOCK_KEY.saturating_add(i64::from(shard_id));
-
         let tx =
             self.db.begin().await.map_err(|err| {
                 DomainError::Infrastructure(format!("audit tx begin failed: {err}"))
             })?;
 
-        tx.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT pg_advisory_xact_lock($1)",
-            [lock_key.into()],
-        ))
-        .await
-        .map_err(|err| DomainError::Infrastructure(format!("audit advisory lock failed: {err}")))?;
-
-        let prev_hash = audit_logs::Entity::find()
-            .filter(audit_logs::Column::ShardId.eq(shard_id))
-            .order_by_desc(audit_logs::Column::Id)
-            .one(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("audit query failed: {err}")))?
-            .map_or_else(|| GENESIS_HASH.to_owned(), |row| row.entry_hash);
-
-        let (now_millis, redacted, entry_hash) = prepare_audit_entry(&prev_hash, &entry, shard_id)?;
-
-        let active = audit_logs::ActiveModel {
-            id: sea_orm::ActiveValue::NotSet,
-            shard_id: Set(shard_id),
-            trace_id: Set(entry.trace_id),
-            workflow_id: Set(entry.workflow_id),
-            entity_type: Set(entry.entity_type),
-            entity_id: Set(entry.entity_id),
-            actor_type: Set(entry.actor_type.as_str().to_owned()),
-            actor_id: Set(entry.actor_id),
-            action: Set(entry.action),
-            payload_json: Set(redacted),
-            prev_hash: Set(prev_hash),
-            entry_hash: Set(entry_hash),
-            created_at: Set(now_millis.fixed_offset()),
-        };
-
-        let inserted = active
-            .insert(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("audit insert failed: {err}")))?;
+        let record = append_audit_in_tx(&tx, self.shard_count, entry).await?;
 
         tx.commit()
             .await
             .map_err(|err| DomainError::Infrastructure(format!("audit commit failed: {err}")))?;
 
-        model_to_domain(inserted)
+        Ok(record)
     }
 
     async fn list_by_entity(

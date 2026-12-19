@@ -2,7 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,6 +25,11 @@ use workflows::{
 /// Port used by HTTP handlers to start/signal/query workflows and submit human decisions.
 #[async_trait]
 pub trait WorkflowDispatcher: Send + Sync {
+    /// Returns `true` when this dispatcher delegates LINE image downloads to a durable worker activity.
+    fn supports_async_image_ingestion(&self) -> bool {
+        false
+    }
+
     /// Starts (or signals) the target customer refund workflow with an incoming LINE message.
     async fn dispatch_line_message(
         &self,
@@ -31,6 +39,26 @@ pub trait WorkflowDispatcher: Send + Sync {
         text: &str,
         reply_token: Option<&str>,
     ) -> Result<String, DomainError>;
+
+    /// Starts (or signals) the target workflow to download and persist a LINE image asynchronously.
+    async fn dispatch_line_image_message(
+        &self,
+        workflow_id: &str,
+        event_id: &str,
+        customer_line_id: &str,
+        message_id: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let fallback_text = format!("[顧客已上傳佐證圖片] line_message_id={message_id}");
+        self.dispatch_line_message(
+            workflow_id,
+            event_id,
+            customer_line_id,
+            &fallback_text,
+            reply_token,
+        )
+        .await
+    }
 
     /// Submits a validated human-in-the-loop approval decision to a waiting workflow.
     async fn dispatch_human_decision(
@@ -71,17 +99,13 @@ impl TemporalWorkflowDispatcher {
             timings: RefundWorkflowTimings::default(),
         }
     }
-}
 
-#[async_trait]
-impl WorkflowDispatcher for TemporalWorkflowDispatcher {
-    async fn dispatch_line_message(
+    async fn signal_with_start_customer(
         &self,
         workflow_id: &str,
         event_id: &str,
         customer_line_id: &str,
-        text: &str,
-        reply_token: Option<&str>,
+        signal_input: CustomerMessageSignal,
     ) -> Result<String, DomainError> {
         let start_opts = WorkflowStartOptions::new(self.task_queue.clone(), workflow_id.to_owned())
             .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
@@ -91,11 +115,6 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             customer_line_id: customer_line_id.to_owned(),
             trace_id: format!("line-{event_id}"),
             timings: self.timings.clone(),
-        };
-        let signal_input = CustomerMessageSignal {
-            event_id: event_id.to_owned(),
-            text: text.to_owned(),
-            reply_token: reply_token.map(str::to_owned),
         };
 
         self.client
@@ -114,6 +133,57 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             })?;
 
         Ok(workflow_id.to_owned())
+    }
+}
+
+#[async_trait]
+impl WorkflowDispatcher for TemporalWorkflowDispatcher {
+    fn supports_async_image_ingestion(&self) -> bool {
+        true
+    }
+
+    async fn dispatch_line_message(
+        &self,
+        workflow_id: &str,
+        event_id: &str,
+        customer_line_id: &str,
+        text: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        self.signal_with_start_customer(
+            workflow_id,
+            event_id,
+            customer_line_id,
+            CustomerMessageSignal {
+                event_id: event_id.to_owned(),
+                text: text.to_owned(),
+                reply_token: reply_token.map(str::to_owned),
+                image_message_id: None,
+            },
+        )
+        .await
+    }
+
+    async fn dispatch_line_image_message(
+        &self,
+        workflow_id: &str,
+        event_id: &str,
+        customer_line_id: &str,
+        message_id: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        self.signal_with_start_customer(
+            workflow_id,
+            event_id,
+            customer_line_id,
+            CustomerMessageSignal {
+                event_id: event_id.to_owned(),
+                text: String::new(),
+                reply_token: reply_token.map(str::to_owned),
+                image_message_id: Some(message_id.to_owned()),
+            },
+        )
+        .await
     }
 
     async fn dispatch_human_decision(
@@ -209,6 +279,7 @@ pub struct DispatchedLineMessage {
     pub customer_line_id: String,
     pub text: String,
     pub reply_token: Option<String>,
+    pub image_message_id: Option<String>,
 }
 
 /// Recorded human decision dispatch event for tests and local non-Temporal operation.
@@ -228,12 +299,18 @@ pub struct RecordingWorkflowDispatcher {
     decisions: Arc<Mutex<Vec<DispatchedHumanDecision>>>,
     health_error: Arc<Mutex<Option<String>>>,
     status_snapshots: Arc<Mutex<HashMap<String, WorkflowStatusSnapshot>>>,
+    async_image_ingestion: Arc<AtomicBool>,
 }
 
 impl RecordingWorkflowDispatcher {
     /// Creates an empty recording dispatcher.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Toggles whether `supports_async_image_ingestion` returns `true` (mimicking `Temporal`).
+    pub fn set_async_image_ingestion(&self, enabled: bool) {
+        self.async_image_ingestion.store(enabled, Ordering::Relaxed);
     }
 
     /// Configures a synthetic health error returned by `check_health` for readiness failure tests.
@@ -278,6 +355,10 @@ impl RecordingWorkflowDispatcher {
 
 #[async_trait]
 impl WorkflowDispatcher for RecordingWorkflowDispatcher {
+    fn supports_async_image_ingestion(&self) -> bool {
+        self.async_image_ingestion.load(Ordering::Relaxed)
+    }
+
     async fn dispatch_line_message(
         &self,
         workflow_id: &str,
@@ -295,6 +376,29 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
             customer_line_id: customer_line_id.to_owned(),
             text: text.to_owned(),
             reply_token: reply_token.map(str::to_owned),
+            image_message_id: None,
+        });
+        Ok(workflow_id.to_owned())
+    }
+
+    async fn dispatch_line_image_message(
+        &self,
+        workflow_id: &str,
+        event_id: &str,
+        customer_line_id: &str,
+        message_id: &str,
+        reply_token: Option<&str>,
+    ) -> Result<String, DomainError> {
+        let mut guard = self.messages.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("workflow dispatcher lock poisoned: {err}"))
+        })?;
+        guard.push(DispatchedLineMessage {
+            workflow_id: workflow_id.to_owned(),
+            event_id: event_id.to_owned(),
+            customer_line_id: customer_line_id.to_owned(),
+            text: String::new(),
+            reply_token: reply_token.map(str::to_owned),
+            image_message_id: Some(message_id.to_owned()),
         });
         Ok(workflow_id.to_owned())
     }

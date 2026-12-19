@@ -6,9 +6,10 @@ use agent::build_refund_agent;
 use anyhow::Context;
 use domain::LineNotifier;
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
-    PgApprovalTaskRepository, PgAuditLogRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    AppConfig, AppEnvironment, HttpLineNotifier, LocalFileAttachmentStorage, MockLineNotifier,
+    PaymentGatewayKind, PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository,
+    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository, build_line_content_fetcher,
     build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use migration::run_locked_migrations;
@@ -42,7 +43,14 @@ async fn main() -> anyhow::Result<()> {
     let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
     let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
     let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
-    let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
+    let settlement = Arc::new(PgRefundSettlementRepository::with_audit_shards(
+        db.clone(),
+        config.audit_chain_shards,
+    ));
+    let attachments = Arc::new(PgCaseAttachmentRepository::new(db.clone()));
+    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
+        &config.attachment_storage_dir,
+    ));
     let audit_logs = Arc::new(PgAuditLogRepository::with_shards(
         db,
         config.audit_chain_shards,
@@ -59,6 +67,8 @@ async fn main() -> anyhow::Result<()> {
     .context("failed to initialize LLM RefundAgent")?;
 
     let line_notifier = build_line_notifier(&config)?;
+    let line_content_fetcher =
+        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
 
     if config.app_env == AppEnvironment::Production
         && config.payment_gateway_provider == PaymentGatewayKind::Mock
@@ -76,6 +86,9 @@ async fn main() -> anyhow::Result<()> {
         refund_txs,
         settlement,
         audit_logs,
+        attachments,
+        attachment_storage,
+        line_content_fetcher,
         payment_gateway,
         line_notifier,
         policy,

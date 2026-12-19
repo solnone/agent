@@ -39,6 +39,18 @@ pub(super) async fn run_evaluate_and_prepare(
         .map_err(map_domain_error)?;
 
     let case = prepare_evaluating_case(&act.cases, input, &order, amount).await?;
+    if let Err(err) = act
+        .attachments
+        .link_workflow_attachments_to_case(&input.workflow_id, case.id)
+        .await
+    {
+        tracing::warn!(
+            workflow_id = %input.workflow_id,
+            case_id = %case.id,
+            error = %err,
+            "failed to link pre-case workflow attachments to refund case"
+        );
+    }
     let (final_case, approval_task_id, customer_message) =
         finalize_evaluation_state(act, input, &case, &eligibility, now).await?;
 

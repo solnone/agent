@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     DomainError, Order, RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus,
-    SettleRefundOutcome,
+    SettleRefundCommand, SettleRefundOutcome,
 };
 use sea_orm::{
     ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QuerySelect, Set,
@@ -13,20 +13,33 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::{
+    audit::{MAX_AUDIT_CHAIN_SHARDS, append_audit_in_tx},
     entities::{orders, refund_cases, refund_transactions},
     repositories::{order_repo, refund_case_repo, refund_tx_repo},
 };
 
-/// `SeaORM`-backed atomic settlement repository locking tx, case, and order in one DB transaction.
+/// `SeaORM`-backed atomic settlement repository locking tx, case, order, and audit chain in one DB transaction.
 #[derive(Clone)]
 pub struct PgRefundSettlementRepository {
     db: DatabaseConnection,
+    audit_shard_count: u16,
 }
 
 impl PgRefundSettlementRepository {
-    /// Creates a new `PgRefundSettlementRepository`.
+    /// Creates a new `PgRefundSettlementRepository` using a single audit chain shard (`1`).
     pub const fn new(db: DatabaseConnection) -> Self {
-        Self { db }
+        Self {
+            db,
+            audit_shard_count: 1,
+        }
+    }
+
+    /// Creates a new `PgRefundSettlementRepository` matching `audit_shard_count` (`1..=64`).
+    pub fn with_audit_shards(db: DatabaseConnection, audit_shard_count: u16) -> Self {
+        Self {
+            db,
+            audit_shard_count: audit_shard_count.clamp(1, MAX_AUDIT_CHAIN_SHARDS),
+        }
     }
 }
 
@@ -34,11 +47,10 @@ impl PgRefundSettlementRepository {
 impl RefundSettlementRepository for PgRefundSettlementRepository {
     async fn settle_succeeded_refund(
         &self,
-        tx_id: Uuid,
-        case_id: Uuid,
-        provider_tx_id: String,
-        reconciled_at: Option<DateTime<Utc>>,
+        cmd: SettleRefundCommand,
     ) -> Result<SettleRefundOutcome, DomainError> {
+        let tx_id = cmd.tx_id;
+        let case_id = cmd.case_id;
         let db_tx = self.db.begin().await.map_err(|err| {
             DomainError::Infrastructure(format!("settlement tx begin failed: {err}"))
         })?;
@@ -84,10 +96,21 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let next_tx_status = domain_tx.status.transition_to(RefundTxStatus::Succeeded)?;
         let updated_order = apply_order_refund_in_tx(&db_tx, &domain_case, &domain_tx).await?;
-        let updated_tx =
-            mark_tx_succeeded_in_tx(&db_tx, tx_id, next_tx_status, provider_tx_id, reconciled_at)
-                .await?;
+        let updated_tx = mark_tx_succeeded_in_tx(
+            &db_tx,
+            tx_id,
+            next_tx_status,
+            cmd.provider_tx_id,
+            cmd.reconciled_at,
+        )
+        .await?;
         let final_case = mark_case_refunded_in_tx(&db_tx, domain_case).await?;
+
+        // Acquire the audit advisory lock strictly AFTER row locks on tx, case, and order
+        // to preserve a consistent global lock order and prevent deadlocks.
+        if let Some(audit_entry) = cmd.audit_entry {
+            append_audit_in_tx(&db_tx, self.audit_shard_count, audit_entry).await?;
+        }
 
         db_tx.commit().await.map_err(|err| {
             DomainError::Infrastructure(format!("settlement tx commit failed: {err}"))

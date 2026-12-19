@@ -10,6 +10,10 @@ const fn default_escalated_approval_timeout_secs() -> u64 {
     86_400
 }
 
+const fn default_max_request_info_rounds() -> u32 {
+    5
+}
+
 /// Configurable durable workflow timers and retry bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefundWorkflowTimings {
@@ -24,6 +28,9 @@ pub struct RefundWorkflowTimings {
     pub reconcile_backoff_secs: u64,
     /// Maximum conversational clarification turns before expiring.
     pub max_clarification_turns: u32,
+    /// Maximum times a human reviewer may send a case back for `REQUEST_INFO`.
+    #[serde(default = "default_max_request_info_rounds")]
+    pub max_request_info_rounds: u32,
     /// Maximum payment execution / reconciliation cycles before escalating to manual review.
     pub max_payment_attempts: u32,
 }
@@ -36,6 +43,7 @@ impl Default for RefundWorkflowTimings {
             escalated_approval_timeout_secs: default_escalated_approval_timeout_secs(),
             reconcile_backoff_secs: 5,
             max_clarification_turns: 5,
+            max_request_info_rounds: default_max_request_info_rounds(),
             max_payment_attempts: 3,
         }
     }
@@ -51,6 +59,7 @@ impl RefundWorkflowTimings {
             escalated_approval_timeout_secs: 30,
             reconcile_backoff_secs: 1,
             max_clarification_turns: 5,
+            max_request_info_rounds: default_max_request_info_rounds(),
             max_payment_attempts: 3,
         }
     }
@@ -71,6 +80,8 @@ pub struct CustomerMessageSignal {
     pub event_id: String,
     pub text: String,
     pub reply_token: Option<String>,
+    #[serde(default)]
+    pub image_message_id: Option<String>,
 }
 
 /// Temporal update payload sent when a human reviewer submits a decision.
@@ -117,6 +128,29 @@ pub struct RefundWorkflowOutput {
     pub order_no: Option<String>,
     pub provider_tx_id: Option<String>,
     pub summary: String,
+}
+
+/// Input for `RefundActivities::ingest_line_image_attachment`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestLineImageInput {
+    pub trace_id: String,
+    pub event_id: String,
+    pub workflow_id: String,
+    pub case_id: Option<Uuid>,
+    pub customer_line_id: String,
+    pub message_id: String,
+}
+
+/// Outcome of asynchronously downloading, validating, and persisting a LINE image attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IngestLineImageOutput {
+    /// Image passed validation and was persisted (or reused idempotently).
+    Stored {
+        attachment_id: Uuid,
+        summary_text: String,
+    },
+    /// Image failed deterministic validation (MIME, magic bytes, or size limit).
+    Rejected { reason: String },
 }
 
 /// Input for `RefundActivities::analyze_customer_message`.
@@ -261,6 +295,7 @@ mod tests {
         }"#;
         let parsed: RefundWorkflowTimings = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(parsed.escalated_approval_timeout_secs, 86_400);
+        assert_eq!(parsed.max_request_info_rounds, 5);
         assert_eq!(parsed.approval_sla_secs, 200);
     }
 }

@@ -8,9 +8,13 @@ use std::sync::Arc;
 
 use agent::RefundAgent;
 use domain::{
-    ActorType, ApprovalTaskRepository, AuditLogRepository, LineNotifier, NewAuditLog,
+    ActorType, ApprovalTaskRepository, AttachmentStorage, AuditLogRepository,
+    CaseAttachmentRepository, DomainError, LineContentFetcher, LineNotifier, NewAuditLog,
     OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundPolicyConfig,
     RefundSettlementRepository, RefundTransactionRepository,
+};
+use infrastructure::{
+    AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -20,8 +24,8 @@ use uuid::Uuid;
 use crate::types::{
     AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, EscalateApprovalInput,
     EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput, ExecuteRefundActivityOutput,
-    MarkCaseTerminalInput, NotifyCustomerInput, ReconcileRefundActivityInput,
-    ReconcileRefundActivityOutput,
+    IngestLineImageInput, IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
+    ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
 };
 
 use errors::{map_agent_error, map_domain_error, non_retryable};
@@ -36,6 +40,9 @@ pub struct RefundActivities {
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
     pub settlement: Arc<dyn RefundSettlementRepository>,
     pub audit_logs: Arc<dyn AuditLogRepository>,
+    pub attachments: Arc<dyn CaseAttachmentRepository>,
+    pub attachment_storage: Arc<dyn AttachmentStorage>,
+    pub line_content_fetcher: Arc<dyn LineContentFetcher>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub line_notifier: Arc<dyn LineNotifier>,
     pub policy: RefundPolicyConfig,
@@ -43,6 +50,51 @@ pub struct RefundActivities {
 
 #[activities]
 impl RefundActivities {
+    /// Downloads, validates, stores, and audits a customer-uploaded `LINE` image evidence message.
+    #[activity]
+    pub async fn ingest_line_image_attachment(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: IngestLineImageInput,
+    ) -> Result<IngestLineImageOutput, ActivityError> {
+        let downloaded = match self
+            .line_content_fetcher
+            .fetch_message_content(&input.message_id)
+            .await
+        {
+            Ok(content) => content,
+            Err(DomainError::Validation(reason)) => {
+                return Ok(IngestLineImageOutput::Rejected { reason });
+            }
+            Err(err) => return Err(map_domain_error(err)),
+        };
+
+        let ingestion = AttachmentIngestionService::new(
+            Arc::clone(&self.attachments),
+            Arc::clone(&self.attachment_storage),
+            Arc::clone(&self.audit_logs),
+        );
+        match ingestion
+            .store_or_reuse_image(IngestImageCommand {
+                trace_id: &input.trace_id,
+                event_id: &input.event_id,
+                workflow_id: &input.workflow_id,
+                case_id: input.case_id,
+                customer_line_id: &input.customer_line_id,
+                message_id: &input.message_id,
+                downloaded,
+            })
+            .await
+        {
+            Ok(attachment) => Ok(IngestLineImageOutput::Stored {
+                attachment_id: attachment.id,
+                summary_text: format_image_evidence_summary(&attachment),
+            }),
+            Err(DomainError::Validation(reason)) => Ok(IngestLineImageOutput::Rejected { reason }),
+            Err(err) => Err(map_domain_error(err)),
+        }
+    }
+
     /// Invokes Role 1 (`RefundAgent`) to interpret customer intent with read-only tools.
     #[activity]
     pub async fn analyze_customer_message(

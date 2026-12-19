@@ -15,6 +15,8 @@ use reqwest::{Client, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
+use crate::config::{AppConfig, AppEnvironment};
+
 const LINE_REPLY_ENDPOINT: &str = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_ENDPOINT: &str = "https://api.line.me/v2/bot/message/push";
 const LINE_DATA_CONTENT_BASE: &str = "https://api-data.line.me/v2/bot/message";
@@ -318,4 +320,26 @@ impl LineContentFetcher for MockLineContentFetcher {
             DomainError::NotFound(format!("LINE message content '{message_id}' not found"))
         })
     }
+}
+
+/// Builds the configured [`LineContentFetcher`] adapter from [`AppConfig`].
+pub fn build_line_content_fetcher(
+    config: &AppConfig,
+) -> Result<Arc<dyn LineContentFetcher>, DomainError> {
+    if config
+        .line_channel_access_token
+        .expose_secret()
+        .trim()
+        .is_empty()
+    {
+        if config.app_env == AppEnvironment::Production {
+            tracing::warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineContentFetcher"
+            );
+        }
+        return Ok(Arc::new(MockLineContentFetcher::new()));
+    }
+    Ok(Arc::new(HttpLineContentFetcher::new(
+        config.line_channel_access_token.clone(),
+    )?))
 }

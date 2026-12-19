@@ -24,9 +24,10 @@ use crate::{
     types::{
         AnalyzeMessageInput, ApplyHumanDecisionInput, CustomerMessageSignal, EscalateApprovalInput,
         EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput,
-        ExecuteRefundActivityOutput, HumanDecisionAck, HumanDecisionUpdate, MarkCaseTerminalInput,
-        NotifyCustomerInput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
-        RefundWorkflowInput, RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
+        ExecuteRefundActivityOutput, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
+        IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
+        ReconcileRefundActivityInput, ReconcileRefundActivityOutput, RefundWorkflowInput,
+        RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
     },
 };
 
@@ -54,6 +55,7 @@ pub struct RefundWorkflow {
     pending_decision: Option<HumanDecisionUpdate>,
     sla_escalated: bool,
     clarification_turns: u32,
+    request_info_rounds: u32,
     reconcile_attempts: u32,
     last_message: Option<String>,
 }
@@ -81,6 +83,7 @@ impl RefundWorkflow {
             pending_decision: None,
             sla_escalated: false,
             clarification_turns: 0,
+            request_info_rounds: 0,
             reconcile_attempts: 0,
             last_message: None,
         }
@@ -126,6 +129,11 @@ impl RefundWorkflow {
                 self.approval_task_id, input.task_id
             )
             .into());
+        }
+        if input.decision == ApprovalDecisionKind::RequestInfo
+            && self.request_info_rounds >= self.timings.max_request_info_rounds
+        {
+            return Err("maximum request-info rounds exceeded; approve or reject this case".into());
         }
         Ok(())
     }
@@ -229,6 +237,7 @@ impl RefundWorkflow {
                                 s.approval_task_id = None;
                                 s.sla_escalated = false;
                                 s.clarification_turns = 0;
+                                s.request_info_rounds += 1;
                                 s.history.push(ConversationTurn {
                                     role: TurnRole::Assistant,
                                     text: prompt.clone(),
@@ -348,6 +357,10 @@ async fn collect_and_analyze_intent(
             .await;
         };
 
+        let Some(message_text) = resolve_signal_message_text(ctx, signal.clone()).await? else {
+            continue;
+        };
+
         let analysis_input = ctx.state_mut(|s| {
             s.phase = RefundCaseStatus::Analyzing;
             s.clarification_turns += 1;
@@ -357,11 +370,11 @@ async fn collect_and_analyze_intent(
                 trace_id: s.trace_id.clone(),
                 workflow_id: Some(s.workflow_id.clone()),
                 history: s.history.clone(),
-                latest_message: signal.text.clone(),
+                latest_message: message_text.clone(),
             };
             s.history.push(ConversationTurn {
                 role: TurnRole::Customer,
-                text: signal.text,
+                text: message_text,
             });
             input
         });
@@ -403,6 +416,52 @@ async fn collect_and_analyze_intent(
                 });
                 notify_customer(ctx, &reply_text).await?;
             }
+        }
+    }
+}
+
+async fn resolve_signal_message_text(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    signal: CustomerMessageSignal,
+) -> WorkflowResult<Option<String>> {
+    let Some(message_id) = signal.image_message_id else {
+        return Ok(Some(signal.text));
+    };
+
+    let ingest_input = ctx.state_mut(|s| {
+        s.last_reply_token.clone_from(&signal.reply_token);
+        IngestLineImageInput {
+            trace_id: s.trace_id.clone(),
+            event_id: signal.event_id,
+            workflow_id: s.workflow_id.clone(),
+            case_id: s.case_id,
+            customer_line_id: s.customer_line_id.clone(),
+            message_id,
+        }
+    });
+
+    match ctx
+        .execute_activity(
+            RefundActivities::ingest_line_image_attachment,
+            ingest_input,
+            standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+        )
+        .await?
+    {
+        IngestLineImageOutput::Stored { summary_text, .. } => Ok(Some(summary_text)),
+        IngestLineImageOutput::Rejected { reason } => {
+            let reply = format!(
+                "您上傳的圖片無法處理（{reason}），請重新上傳 5MB 以內的 JPEG / PNG / WebP 圖片。"
+            );
+            ctx.state_mut(|s| {
+                s.phase = RefundCaseStatus::WaitingCustomerInfo;
+                s.history.push(ConversationTurn {
+                    role: TurnRole::Assistant,
+                    text: reply.clone(),
+                });
+            });
+            notify_customer(ctx, &reply).await?;
+            Ok(None)
         }
     }
 }

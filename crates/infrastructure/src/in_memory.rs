@@ -11,8 +11,8 @@ use domain::{
     ApprovalDecisionKind, ApprovalStatus, ApprovalTask, ApprovalTaskRepository, AuditLogEntry,
     AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
     OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-    RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundOutcome,
-    User, UserRepository, UserRole,
+    RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand,
+    SettleRefundOutcome, User, UserRepository, UserRole,
 };
 use uuid::Uuid;
 
@@ -551,11 +551,8 @@ impl InMemoryAuditLogRepository {
             shard_count: shard_count.clamp(1, crate::audit::MAX_AUDIT_CHAIN_SHARDS),
         }
     }
-}
 
-#[async_trait]
-impl AuditLogRepository for InMemoryAuditLogRepository {
-    async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+    pub(crate) fn append_sync(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
         let shard_id = crate::audit::compute_audit_shard_id(
             &entry.entity_type,
             &entry.entity_id,
@@ -589,6 +586,13 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
         };
         guard.push(record.clone());
         Ok(record)
+    }
+}
+
+#[async_trait]
+impl AuditLogRepository for InMemoryAuditLogRepository {
+    async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+        self.append_sync(entry)
     }
 
     async fn list_by_entity(
@@ -632,6 +636,7 @@ pub struct InMemoryRefundSettlementRepository {
     orders: InMemoryOrderRepository,
     cases: InMemoryRefundCaseRepository,
     refund_txs: InMemoryRefundTransactionRepository,
+    audit_logs: Option<InMemoryAuditLogRepository>,
     settlement_lock: Arc<Mutex<()>>,
 }
 
@@ -646,8 +651,16 @@ impl InMemoryRefundSettlementRepository {
             orders,
             cases,
             refund_txs,
+            audit_logs: None,
             settlement_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Attaches an audit log repository so settlement audit entries append atomically under the lock.
+    #[must_use]
+    pub fn with_audit_logs(mut self, audit_logs: InMemoryAuditLogRepository) -> Self {
+        self.audit_logs = Some(audit_logs);
+        self
     }
 }
 
@@ -655,11 +668,10 @@ impl InMemoryRefundSettlementRepository {
 impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
     async fn settle_succeeded_refund(
         &self,
-        tx_id: Uuid,
-        case_id: Uuid,
-        provider_tx_id: String,
-        reconciled_at: Option<DateTime<Utc>>,
+        cmd: SettleRefundCommand,
     ) -> Result<SettleRefundOutcome, DomainError> {
+        let tx_id = cmd.tx_id;
+        let case_id = cmd.case_id;
         let _guard = self.settlement_lock.lock().map_err(|e| lock_err(&e))?;
         let mut txs_guard = self.refund_txs.txs.lock().map_err(|e| lock_err(&e))?;
         let mut cases_guard = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
@@ -717,9 +729,9 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
 
         let now = Utc::now();
         tx.status = next_tx_status;
-        tx.provider_tx_id = Some(provider_tx_id);
+        tx.provider_tx_id = Some(cmd.provider_tx_id);
         tx.failure_reason = None;
-        if let Some(ts) = reconciled_at {
+        if let Some(ts) = cmd.reconciled_at {
             tx.last_reconciled_at = Some(ts);
         }
         tx.updated_at = now;
@@ -733,6 +745,10 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                 .checked_add(1)
                 .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
             case.updated_at = now;
+        }
+
+        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
+            audit_repo.append_sync(audit_entry)?;
         }
 
         Ok(SettleRefundOutcome {

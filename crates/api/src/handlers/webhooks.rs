@@ -1,12 +1,14 @@
 //! LINE Messaging API webhook ingress (HMAC-SHA256 + event dedup) and local simulator.
 
+use std::sync::Arc;
+
 use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use domain::{
-    ActorType, CaseAttachment, CreateCaseAttachment, DownloadedLineContent, IdempotencyBeginResult,
-    NewAuditLog, validate_image_attachment,
+use domain::{ActorType, DownloadedLineContent, IdempotencyBeginResult, NewAuditLog};
+use infrastructure::{
+    AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary, sha256_hex,
+    verify_line_signature,
 };
-use infrastructure::{sha256_hex, verify_line_signature};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use utoipa::ToSchema;
@@ -372,89 +374,6 @@ fn parse_replay_event(response_body: &serde_json::Value) -> IngestedEvent {
     }
 }
 
-fn sanitize_key_segment(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(64)
-        .collect();
-    if cleaned.is_empty() {
-        "unknown".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-async fn store_or_reuse_image_attachment(
-    state: &AppState,
-    workflow_id: &str,
-    case_id: Option<Uuid>,
-    customer_line_id: &str,
-    message_id: &str,
-    downloaded: DownloadedLineContent,
-) -> Result<CaseAttachment, domain::DomainError> {
-    let (canonical_mime, ext) =
-        validate_image_attachment(&downloaded.content_type, &downloaded.bytes)?;
-
-    if let Some(existing) = state
-        .attachments
-        .find_by_line_message_id(message_id)
-        .await?
-    {
-        return Ok(existing);
-    }
-
-    let size_bytes = i64::try_from(downloaded.bytes.len()).map_err(|_| {
-        domain::DomainError::Validation("image attachment size exceeds i64 range".to_owned())
-    })?;
-    let sha256 = sha256_hex(&downloaded.bytes);
-    let storage_key = format!(
-        "evidence/{}/{}.{ext}",
-        sanitize_key_segment(customer_line_id),
-        Uuid::now_v7()
-    );
-    state
-        .attachment_storage
-        .put(&storage_key, canonical_mime, downloaded.bytes)
-        .await?;
-
-    match state
-        .attachments
-        .create(CreateCaseAttachment {
-            case_id,
-            workflow_id: workflow_id.to_owned(),
-            customer_line_id: customer_line_id.to_owned(),
-            line_message_id: message_id.to_owned(),
-            content_type: canonical_mime.to_owned(),
-            size_bytes,
-            sha256,
-            storage_key,
-        })
-        .await
-    {
-        Ok(created) => Ok(created),
-        Err(domain::DomainError::Conflict(_)) => {
-            if let Some(existing) = state
-                .attachments
-                .find_by_line_message_id(message_id)
-                .await?
-            {
-                return Ok(existing);
-            }
-            Err(domain::DomainError::Conflict(format!(
-                "attachment conflict for LINE message '{message_id}'"
-            )))
-        }
-        Err(err) => Err(err),
-    }
-}
-
 async fn ingest_line_image_event(
     state: &AppState,
     trace_id: &str,
@@ -485,6 +404,40 @@ async fn process_acquired_image_event(
     trace_id: &str,
     input: &ImageEventInput<'_>,
 ) -> Result<IngestedEvent, ApiError> {
+    let workflow_id = crate::session_router::resolve_workflow_id(state, input.customer_line_id, "")
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+    // Offload LINE media download and storage to the durable Temporal worker activity
+    // so webhook ingress responds immediately without risking LINE retry timeouts.
+    if input.inline_content.is_none() && state.workflow_dispatcher.supports_async_image_ingestion()
+    {
+        let dispatched_workflow_id = state
+            .workflow_dispatcher
+            .dispatch_line_image_message(
+                &workflow_id,
+                input.event_id,
+                input.customer_line_id,
+                input.message_id,
+                input.reply_token,
+            )
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+        complete_webhook_idempotency(
+            state,
+            trace_id,
+            input.event_id,
+            json!({ "workflow_id": dispatched_workflow_id }),
+        )
+        .await;
+
+        return Ok(IngestedEvent::Processed {
+            workflow_id: dispatched_workflow_id,
+            attachment_id: None,
+        });
+    }
+
     let downloaded = match input.inline_content.clone() {
         Some(inline) => inline,
         None => state
@@ -494,9 +447,6 @@ async fn process_acquired_image_event(
             .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?,
     };
 
-    let workflow_id = crate::session_router::resolve_workflow_id(state, input.customer_line_id, "")
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
     let case_id = state
         .cases
         .find_by_workflow_id(&workflow_id)
@@ -505,21 +455,25 @@ async fn process_acquired_image_event(
         .filter(|c| !c.status.is_terminal())
         .map(|c| c.id);
 
-    let attachment = store_or_reuse_image_attachment(
-        state,
-        &workflow_id,
-        case_id,
-        input.customer_line_id,
-        input.message_id,
-        downloaded,
-    )
-    .await
-    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
-    let summary_text = format!(
-        "[顧客已上傳佐證圖片] attachment_id={} content_type={} size_bytes={}",
-        attachment.id, attachment.content_type, attachment.size_bytes
+    let ingestion = AttachmentIngestionService::new(
+        Arc::clone(&state.attachments),
+        Arc::clone(&state.attachment_storage),
+        Arc::clone(&state.audit_logs),
     );
+    let attachment = ingestion
+        .store_or_reuse_image(IngestImageCommand {
+            trace_id,
+            event_id: input.event_id,
+            workflow_id: &workflow_id,
+            case_id,
+            customer_line_id: input.customer_line_id,
+            message_id: input.message_id,
+            downloaded,
+        })
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+    let summary_text = format_image_evidence_summary(&attachment);
     let dispatched_workflow_id = state
         .workflow_dispatcher
         .dispatch_line_message(
@@ -531,28 +485,6 @@ async fn process_acquired_image_event(
         )
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
-    append_audit_logged(
-        state,
-        NewAuditLog {
-            trace_id: trace_id.to_owned(),
-            workflow_id: Some(dispatched_workflow_id.clone()),
-            entity_type: "case_attachment".to_owned(),
-            entity_id: attachment.id.to_string(),
-            actor_type: ActorType::Customer,
-            actor_id: input.customer_line_id.to_owned(),
-            action: "LINE_IMAGE_ATTACHMENT_RECEIVED".to_owned(),
-            payload_json: json!({
-                "event_id": input.event_id,
-                "line_message_id": input.message_id,
-                "case_id": attachment.case_id,
-                "content_type": attachment.content_type,
-                "size_bytes": attachment.size_bytes,
-                "sha256": attachment.sha256,
-            }),
-        },
-    )
-    .await;
 
     complete_webhook_idempotency(
         state,

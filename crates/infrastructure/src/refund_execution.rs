@@ -10,7 +10,7 @@ use domain::{
     ActorType, AuditLogRepository, DomainError, GatewayError, GatewayQueryResult,
     GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog, Order, OrderRepository,
     PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-    RefundTransaction, RefundTransactionRepository, RefundTxStatus,
+    RefundTransaction, RefundTransactionRepository, RefundTxStatus, SettleRefundCommand,
     canonical_provider_idempotency_key,
 };
 use serde_json::json;
@@ -244,12 +244,13 @@ impl RefundExecutionService {
         if tx.status == RefundTxStatus::Succeeded {
             let settled = self
                 .settlement
-                .settle_succeeded_refund(
-                    tx.id,
-                    case.id,
-                    tx.provider_tx_id.clone().unwrap_or_default(),
-                    None,
-                )
+                .settle_succeeded_refund(SettleRefundCommand {
+                    tx_id: tx.id,
+                    case_id: case.id,
+                    provider_tx_id: tx.provider_tx_id.clone().unwrap_or_default(),
+                    reconciled_at: None,
+                    audit_entry: None,
+                })
                 .await?;
             return Ok(ReconcileRefundOutcome::AlreadySucceeded {
                 tx: settled.tx,
@@ -309,12 +310,13 @@ impl RefundExecutionService {
                 RefundTxStatus::Succeeded => {
                     let settled = self
                         .settlement
-                        .settle_succeeded_refund(
-                            existing.id,
-                            case.id,
-                            existing.provider_tx_id.clone().unwrap_or_default(),
-                            None,
-                        )
+                        .settle_succeeded_refund(SettleRefundCommand {
+                            tx_id: existing.id,
+                            case_id: case.id,
+                            provider_tx_id: existing.provider_tx_id.clone().unwrap_or_default(),
+                            reconciled_at: None,
+                            audit_entry: None,
+                        })
                         .await?;
                     let settled_at = settled.tx.updated_at;
                     Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::Succeeded {
@@ -376,23 +378,28 @@ impl RefundExecutionService {
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
         let settled = self
             .settlement
-            .settle_succeeded_refund(pending_tx.id, case.id, resp.provider_tx_id.clone(), None)
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: pending_tx.id,
+                case_id: case.id,
+                provider_tx_id: resp.provider_tx_id.clone(),
+                reconciled_at: None,
+                audit_entry: Some(NewAuditLog {
+                    trace_id: cmd.trace_id.clone(),
+                    workflow_id: Some(case.workflow_id.clone()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: case.id.to_string(),
+                    actor_type: cmd.actor_type,
+                    actor_id: cmd.actor_id.clone(),
+                    action: "REFUND_EXECUTED_SUCCEEDED".to_owned(),
+                    payload_json: json!({
+                        "tx_id": pending_tx.id,
+                        "provider_tx_id": resp.provider_tx_id,
+                        "amount_minor": pending_tx.amount.minor(),
+                        "currency": pending_tx.amount.currency().as_str(),
+                    }),
+                }),
+            })
             .await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &settled.case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_EXECUTED_SUCCEEDED",
-            json!({
-                "tx_id": settled.tx.id,
-                "provider_tx_id": resp.provider_tx_id,
-                "amount_minor": pending_tx.amount.minor(),
-                "currency": pending_tx.amount.currency().as_str(),
-            }),
-        )
-        .await;
 
         Ok(ExecuteRefundOutcome::Succeeded {
             tx: settled.tx,
@@ -511,21 +518,26 @@ impl RefundExecutionService {
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let settled = self
             .settlement
-            .settle_succeeded_refund(tx.id, case.id, provider_tx_id.clone(), Some(Utc::now()))
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                provider_tx_id: provider_tx_id.clone(),
+                reconciled_at: Some(Utc::now()),
+                audit_entry: Some(NewAuditLog {
+                    trace_id: cmd.trace_id.clone(),
+                    workflow_id: Some(case.workflow_id.clone()),
+                    entity_type: "refund_case".to_owned(),
+                    entity_id: case.id.to_string(),
+                    actor_type: cmd.actor_type,
+                    actor_id: cmd.actor_id.clone(),
+                    action: "REFUND_RECONCILED_CONFIRMED_SUCCEEDED".to_owned(),
+                    payload_json: json!({
+                        "tx_id": tx.id,
+                        "provider_tx_id": provider_tx_id,
+                    }),
+                }),
+            })
             .await?;
-
-        self.append_audit(
-            &cmd.trace_id,
-            &settled.case,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_RECONCILED_CONFIRMED_SUCCEEDED",
-            json!({
-                "tx_id": settled.tx.id,
-                "provider_tx_id": provider_tx_id,
-            }),
-        )
-        .await;
 
         Ok(ReconcileRefundOutcome::ConfirmedSucceeded {
             tx: settled.tx,

@@ -38,6 +38,7 @@ pub use workflow_port::{
 };
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_SIMULATOR_IMAGE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Builds the full Axum application router with security headers, limits, `OpenAPI`, and routes.
 pub fn build_router(state: AppState) -> Router {
@@ -103,7 +104,8 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route(
                 "/dev/line-simulator/send-image",
-                post(webhooks::line_simulator_send_image),
+                post(webhooks::line_simulator_send_image)
+                    .layer(DefaultBodyLimit::max(MAX_SIMULATOR_IMAGE_BODY_BYTES)),
             );
     }
 

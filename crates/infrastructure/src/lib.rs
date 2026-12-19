@@ -1,6 +1,7 @@
 //! Infrastructure layer: `SeaORM` repositories, idempotency store,
 //! tamper-evident audit log, auth/JWT, LINE Messaging API adapter, and payment gateway.
 
+pub mod attachment_ingestion;
 pub mod audit;
 pub mod auth;
 pub mod config;
@@ -17,6 +18,9 @@ pub mod seed;
 pub mod storage;
 pub mod telemetry;
 
+pub use attachment_ingestion::{
+    AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
+};
 pub use audit::{
     AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, PgAuditLogRepository, canonicalize_json,
     compute_audit_shard_id, compute_entry_hash, compute_entry_hash_for_shard, redact_pii,
@@ -39,7 +43,7 @@ pub use in_memory::{
 };
 pub use line::{
     HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,
-    RecordedLineMessage,
+    RecordedLineMessage, build_line_content_fetcher,
 };
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
@@ -68,7 +72,7 @@ mod tests {
         GatewayQueryResult, GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore,
         LineNotifier, Money, NewAuditLog, OrderRepository, OrderStatus, PaymentGateway,
         RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-        RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRole,
+        RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand, UserRole,
     };
     use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
     use secrecy::SecretString;
@@ -862,8 +866,10 @@ mod tests {
         let orders = InMemoryOrderRepository::new();
         let cases = InMemoryRefundCaseRepository::new();
         let txs = InMemoryRefundTransactionRepository::new();
+        let audit_logs = InMemoryAuditLogRepository::new();
         let settlement =
-            InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone());
+            InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone())
+                .with_audit_logs(audit_logs.clone());
 
         let order = orders
             .create(
@@ -898,8 +904,25 @@ mod tests {
             .await
             .unwrap();
 
+        let make_audit = || NewAuditLog {
+            trace_id: "trace-settle-1".to_owned(),
+            workflow_id: Some(case.workflow_id.clone()),
+            entity_type: "refund_case".to_owned(),
+            entity_id: case.id.to_string(),
+            actor_type: ActorType::System,
+            actor_id: "test".to_owned(),
+            action: "REFUND_EXECUTED_SUCCEEDED".to_owned(),
+            payload_json: serde_json::json!({ "amount_minor": 300 }),
+        };
+
         let first = settlement
-            .settle_succeeded_refund(tx.id, case.id, "pgw-1".to_owned(), None)
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                provider_tx_id: "pgw-1".to_owned(),
+                reconciled_at: None,
+                audit_entry: Some(make_audit()),
+            })
             .await
             .unwrap();
         assert!(!first.already_settled);
@@ -907,11 +930,23 @@ mod tests {
         assert_eq!(first.case.status, RefundCaseStatus::Refunded);
 
         let second = settlement
-            .settle_succeeded_refund(tx.id, case.id, "pgw-1".to_owned(), None)
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: tx.id,
+                case_id: case.id,
+                provider_tx_id: "pgw-1".to_owned(),
+                reconciled_at: None,
+                audit_entry: Some(make_audit()),
+            })
             .await
             .unwrap();
         assert!(second.already_settled);
         assert_eq!(second.order.as_ref().unwrap().refunded.minor(), 300);
+
+        // Atomic audit entry written exactly once and hash-chain remains valid.
+        let entries = audit_logs.list_all_ordered(10).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].action, "REFUND_EXECUTED_SUCCEEDED");
+        verify_audit_chain(&entries).unwrap();
     }
 
     #[tokio::test]

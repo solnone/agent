@@ -83,13 +83,14 @@ impl AppState {
         let line_content_fetcher = MockLineContentFetcher::new();
         let approvals = InMemoryApprovalTaskRepository::new();
         let refund_txs = InMemoryRefundTransactionRepository::new();
+        let idempotency = InMemoryIdempotencyStore::new();
+        let audit_logs = InMemoryAuditLogRepository::new();
         let settlement = InMemoryRefundSettlementRepository::new(
             orders.clone(),
             cases.clone(),
             refund_txs.clone(),
-        );
-        let idempotency = InMemoryIdempotencyStore::new();
-        let audit_logs = InMemoryAuditLogRepository::new();
+        )
+        .with_audit_logs(audit_logs.clone());
         let payment_gateway = MockPaymentGateway::new();
         let workflow_dispatcher = RecordingWorkflowDispatcher::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
