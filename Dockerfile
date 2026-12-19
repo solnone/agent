@@ -1,13 +1,28 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm AS chef
 
 WORKDIR /app
 
-# Build dependencies required by vendored protobuf/crypto crates if needed.
+# Build dependencies required by vendored protobuf/crypto crates and cargo-chef.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && cargo install cargo-chef --locked
+
+FROM chef AS planner
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+
+COPY --from=planner /app/recipe.json recipe.json
+
+# Pre-compile and cache workspace dependencies independently from application source.
+RUN cargo chef cook --release --locked --recipe-path recipe.json --bin api --bin worker
 
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates

@@ -1,6 +1,11 @@
 target/
 .git/
+.github/
 .env
+.env.*
+!.env.example
+data/
 docs/
 scripts/
 *.log
+*.bak

@@ -65,6 +65,37 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p infrastructure --test postgres_integration -- --ignored --nocapture
 
+  temporal-e2e:
+    name: Temporal E2E & Chaos Tests
+    runs-on: ubuntu-latest
+    env:
+      TEMPORAL_TARGET_URL: http://127.0.0.1:7233
+      TEMPORAL_NAMESPACE: default
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start Temporal Dev Server
+        run: |
+          docker run -d --rm --name refund-temporal-ci -p 7233:7233 \
+            temporalio/temporal:latest \
+            server start-dev --ip 0.0.0.0 --port 7233
+          for i in $(seq 1 30); do
+            if docker exec refund-temporal-ci temporal operator namespace describe --namespace default --address 127.0.0.1:7233 >/dev/null 2>&1; then
+              echo "Temporal is ready after ${i}s"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Temporal failed to become ready in 30s"
+          docker logs refund-temporal-ci || true
+          exit 1
+      - name: Run Temporal E2E & Chaos Workflow Tests
+        run: cargo test -p workflows -- --ignored --nocapture
+      - name: Stop Temporal Dev Server
+        if: always()
+        run: docker stop refund-temporal-ci || true
+
   security:
     name: Security & License Audit
     runs-on: ubuntu-latest
