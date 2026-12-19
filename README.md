@@ -39,8 +39,26 @@ cargo bench -p infrastructure --bench critical_paths -- --quick
 
 # 6. 建置生產用多階段容器映像（內含 refund-api 與 refund-worker）
 docker build -t refund-agent:latest .
-# 啟動 API: docker run --rm -p 3000:3000 --env-file .env refund-agent:latest
-# 啟動 Worker: docker run --rm --env-file .env refund-agent:latest /usr/local/bin/refund-worker
+
+# 啟動 API（加入 docker-compose.yml 固定的 refund-agent-net 網路，覆寫 .env 內的 localhost）
+# 若同時開啟 TEMPORAL_ENABLED=true，請一併加上 -e TEMPORAL_TARGET_URL=http://temporal:7233
+docker run --rm -p 3000:3000 \
+  --network refund-agent-net \
+  --env-file .env \
+  -e DATABASE_URL=postgres://refund_agent:refund_agent_dev@postgres:5432/refund_agent \
+  refund-agent:latest
+
+# 啟動 Worker（需同時連線 PostgreSQL 與 Temporal）
+docker run --rm \
+  --network refund-agent-net \
+  --env-file .env \
+  -e DATABASE_URL=postgres://refund_agent:refund_agent_dev@postgres:5432/refund_agent \
+  -e TEMPORAL_TARGET_URL=http://temporal:7233 \
+  refund-agent:latest /usr/local/bin/refund-worker
+
+# （僅限 Linux 本機快捷寫法：使用 --network host 可直接沿用 .env 內的 localhost）
+# docker run --rm --network host --env-file .env refund-agent:latest
+# docker run --rm --network host --env-file .env refund-agent:latest /usr/local/bin/refund-worker
 ```
 
 ### 查詢 LLM Provider 設定與可用模型

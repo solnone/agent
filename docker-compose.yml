@@ -49,3 +49,7 @@ services:
 volumes:
   postgres_data:
   temporal_data:
+
+networks:
+  default:
+    name: refund-agent-net
