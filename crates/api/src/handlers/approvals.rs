@@ -15,8 +15,9 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
-    handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case,
+    handlers::{
+        cases_audit::collect_case_attachments,
+        common::{APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case},
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -38,6 +39,20 @@ pub struct ApprovalTaskDto {
     pub decided_at: Option<DateTime<Utc>>,
     pub sla_due_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub case_no: Option<String>,
+    #[serde(default)]
+    pub customer_line_id: Option<String>,
+    #[serde(default)]
+    pub requested_minor: Option<i64>,
+    #[serde(default)]
+    pub currency: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub risk_level: Option<String>,
+    #[serde(default)]
+    pub attachment_count: usize,
 }
 
 impl From<ApprovalTask> for ApprovalTaskDto {
@@ -53,6 +68,13 @@ impl From<ApprovalTask> for ApprovalTaskDto {
             decided_at: t.decided_at,
             sla_due_at: t.sla_due_at,
             created_at: t.created_at,
+            case_no: None,
+            customer_line_id: None,
+            requested_minor: None,
+            currency: None,
+            reason: None,
+            risk_level: None,
+            attachment_count: 0,
         }
     }
 }
@@ -88,7 +110,30 @@ pub async fn list_pending_approvals(
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    Ok(Json(tasks.into_iter().map(ApprovalTaskDto::from).collect()))
+    let mut dtos = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        let mut dto = ApprovalTaskDto::from(task);
+        if let Some(case) = state
+            .cases
+            .find_by_id(dto.case_id)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        {
+            let attachments = collect_case_attachments(&state, &case, &trace_id).await?;
+            dto.case_no = Some(case.case_no);
+            dto.customer_line_id = Some(case.customer_line_id);
+            dto.requested_minor = case.requested_amount.map(domain::Money::minor);
+            dto.currency = case
+                .requested_amount
+                .map(|m| m.currency().as_str().to_owned());
+            dto.reason = case.reason;
+            dto.risk_level = Some(case.risk_level.as_str().to_owned());
+            dto.attachment_count = attachments.len();
+        }
+        dtos.push(dto);
+    }
+
+    Ok(Json(dtos))
 }
 
 /// Submits a human approval decision (`APPROVE`, `REJECT`, `REQUEST_INFO`) with RBAC, Maker-Checker, and idempotency.

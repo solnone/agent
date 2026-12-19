@@ -317,6 +317,33 @@ impl From<CaseAttachment> for CaseAttachmentDto {
     }
 }
 
+pub(crate) async fn collect_case_attachments(
+    state: &AppState,
+    case: &RefundCase,
+    trace_id: &str,
+) -> Result<Vec<CaseAttachment>, ApiError> {
+    let mut combined = state
+        .attachments
+        .list_by_case(case.id)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let wf_attachments = state
+        .attachments
+        .list_by_workflow(&case.workflow_id)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+    let mut seen: HashSet<Uuid> = combined.iter().map(|a| a.id).collect();
+    for att in wf_attachments {
+        // Include unlinked workflow attachments without leaking files explicitly bound to other cases.
+        if (att.case_id.is_none() || att.case_id == Some(case.id)) && seen.insert(att.id) {
+            combined.push(att);
+        }
+    }
+    combined.sort_by_key(|a| (a.created_at, a.id));
+    Ok(combined)
+}
+
 /// Lists evidence attachments linked to a refund case or its originating workflow.
 #[utoipa::path(
     get,
@@ -337,26 +364,7 @@ pub async fn list_case_attachments(
 ) -> Result<Json<Vec<CaseAttachmentDto>>, ApiError> {
     require_role(&user, ORDER_READ_ROLES, &trace_id)?;
     let case = load_case(&state, case_id, &trace_id).await?;
-
-    let mut combined = state
-        .attachments
-        .list_by_case(case.id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    let wf_attachments = state
-        .attachments
-        .list_by_workflow(&case.workflow_id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-
-    let mut seen: HashSet<Uuid> = combined.iter().map(|a| a.id).collect();
-    for att in wf_attachments {
-        // Include unlinked workflow attachments without leaking files explicitly bound to other cases.
-        if (att.case_id.is_none() || att.case_id == Some(case.id)) && seen.insert(att.id) {
-            combined.push(att);
-        }
-    }
-    combined.sort_by_key(|a| (a.created_at, a.id));
+    let combined = collect_case_attachments(&state, &case, &trace_id).await?;
 
     Ok(Json(
         combined.into_iter().map(CaseAttachmentDto::from).collect(),

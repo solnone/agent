@@ -521,6 +521,16 @@ async fn refund_execute_rejects_idempotency_payload_mismatch() {
     );
 }
 
+async fn fetch_ops_html(router: &Router) -> TestResult<String> {
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().uri("/ops").body(Body::empty())?)
+        .await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+    Ok(String::from_utf8(bytes.to_vec())?)
+}
+
 #[tokio::test]
 async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     let (ctx, router) = setup_app(true).unwrap();
@@ -583,29 +593,18 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     .unwrap();
     assert_eq!(aud_elig_st, StatusCode::FORBIDDEN);
 
-    let ops_resp = router
-        .clone()
-        .oneshot(Request::builder().uri("/ops").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(ops_resp.status(), StatusCode::OK);
+    let dev_ops_html = fetch_ops_html(&router).await.unwrap();
+    assert!(dev_ops_html.contains("caseDetailCard"));
+    assert!(dev_ops_html.contains("/api/v1/attachments/"));
+    assert!(dev_ops_html.contains("sendSimImage"));
 
     let (_prod_ctx, prod_router) = setup_app(false).unwrap();
-    let prod_ops_resp = prod_router
-        .clone()
-        .oneshot(Request::builder().uri("/ops").body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(prod_ops_resp.status(), StatusCode::OK);
-    let prod_ops_html = String::from_utf8(
-        axum::body::to_bytes(prod_ops_resp.into_body(), usize::MAX)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
+    let prod_ops_html = fetch_ops_html(&prod_router).await.unwrap();
+    assert!(prod_ops_html.contains("caseDetailCard"));
+    assert!(prod_ops_html.contains("/api/v1/attachments/"));
     assert!(!prod_ops_html.contains("Reviewer123!"));
     assert!(!prod_ops_html.contains("Local LINE Simulator"));
+    assert!(!prod_ops_html.contains("/dev/line-simulator/"));
 
     let (prod_sim_status, _, headers) = send_json(
         &prod_router,
@@ -2075,4 +2074,78 @@ async fn simulator_image_route_allows_large_png_while_text_route_keeps_256k_limi
     .await
     .unwrap();
     assert_eq!(txt_st, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn approvals_list_includes_case_context_and_attachment_count() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let ord = ctx
+        .orders
+        .find_by_order_no("ORD-2026-001")
+        .await
+        .unwrap()
+        .unwrap();
+    let case = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: "CASE-CTX-001".to_owned(),
+            order_id: Some(ord.id),
+            workflow_id: "wf-ctx-001".to_owned(),
+            customer_line_id: "U-CTX-CUSTOMER".to_owned(),
+            requested_amount: Some(Money::new(3_500, Currency::Twd).unwrap()),
+            reason: Some("外包裝破損".to_owned()),
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    ctx.approvals
+        .create(
+            case.id,
+            UserRole::RefundReviewer,
+            Utc::now() + Duration::hours(4),
+        )
+        .await
+        .unwrap();
+    ctx.attachments
+        .create(domain::CreateCaseAttachment {
+            case_id: Some(case.id),
+            workflow_id: case.workflow_id.clone(),
+            customer_line_id: case.customer_line_id.clone(),
+            line_message_id: "msg-ctx-img-1".to_owned(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 1234,
+            sha256: "abc123".to_owned(),
+            storage_key: "evidence/U-CTX-CUSTOMER/ctx.png".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (st, body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let items = body.as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let item = &items[0];
+    assert_eq!(item["case_no"], "CASE-CTX-001");
+    assert_eq!(item["customer_line_id"], "U-CTX-CUSTOMER");
+    assert_eq!(item["requested_minor"], 3_500);
+    assert_eq!(item["currency"], "TWD");
+    assert_eq!(item["reason"], "外包裝破損");
+    assert_eq!(item["risk_level"], "HIGH");
+    assert_eq!(item["attachment_count"], 1);
 }
