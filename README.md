@@ -67,17 +67,18 @@ docker run --rm \
 使用 [scripts/list_llm_models.py](scripts/list_llm_models.py)（僅需 Python 3 標準函式庫）檢查 `.env` / 環境變數設定並向對應 provider 查詢可用模型列表：
 
 ```bash
+# 跨平台 (Windows / macOS / Linux；Windows 亦可用 python 或 py)
 # 顯示目前設定並查詢啟用中的 LLM_PROVIDER 可用模型
-python scripts/list_llm_models.py
+python3 scripts/list_llm_models.py
 
 # 僅顯示本地設定（不發出 API 請求，API key 會自動遮罩）
-python scripts/list_llm_models.py --config-only
+python3 scripts/list_llm_models.py --config-only
 
 # 查詢所有已設定 API key 的 provider，並依關鍵字過濾模型
-python scripts/list_llm_models.py --all --filter flash
+python3 scripts/list_llm_models.py --all --filter flash
 
 # 指定單一 provider 並以 JSON 格式輸出
-python scripts/list_llm_models.py --provider openai --json
+python3 scripts/list_llm_models.py --provider openai --json
 ```
 
 ## 生產環境設定與硬化設計重點
