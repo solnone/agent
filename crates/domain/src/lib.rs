@@ -12,10 +12,11 @@ pub mod state_machine;
 
 pub use error::DomainError;
 pub use model::{
-    ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry,
-    IdempotencyRecord, IdempotencyStatus, NewAuditLog, Order, OrderStatus, RefundCase,
-    RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
-    canonical_provider_idempotency_key, extract_order_no,
+    ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, CaseAttachment,
+    CreateCaseAttachment, DownloadedLineContent, IdempotencyRecord, IdempotencyStatus,
+    MAX_ATTACHMENT_BYTES, NewAuditLog, Order, OrderStatus, RefundCase, RefundCaseStatus,
+    RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+    canonical_provider_idempotency_key, extract_order_no, validate_image_attachment,
 };
 pub use money::{Currency, Money};
 pub use policy::{
@@ -23,8 +24,9 @@ pub use policy::{
     validate_human_decision,
 };
 pub use ports::{
-    ApprovalTaskRepository, AuditLogRepository, CreateRefundCase, GatewayError, GatewayQueryResult,
-    GatewayRefundRequest, GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore,
+    ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
+    CreateRefundCase, GatewayError, GatewayQueryResult, GatewayRefundRequest,
+    GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore, LineContentFetcher,
     LineNotifier, OrderRepository, PaymentGateway, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SettleRefundOutcome, UserRepository,
 };
@@ -931,5 +933,56 @@ mod tests {
         assert!(RefundCaseStatus::WaitingCustomerInfo.is_awaiting_customer_input());
         assert!(!RefundCaseStatus::PendingHumanApproval.is_awaiting_customer_input());
         assert!(!RefundCaseStatus::Refunded.is_awaiting_customer_input());
+    }
+
+    #[test]
+    fn validate_image_attachment_enforces_magic_bytes_mime_and_size() {
+        let png = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR";
+        assert_eq!(
+            validate_image_attachment("image/png; charset=binary", png).unwrap(),
+            ("image/png", "png")
+        );
+        assert_eq!(
+            validate_image_attachment("application/octet-stream", png).unwrap(),
+            ("image/png", "png")
+        );
+
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        assert_eq!(
+            validate_image_attachment("image/jpg", &jpeg).unwrap(),
+            ("image/jpeg", "jpg")
+        );
+
+        let gif = b"GIF89a\x01\x00\x01\x00";
+        assert_eq!(
+            validate_image_attachment("image/gif", gif).unwrap(),
+            ("image/gif", "gif")
+        );
+
+        let webp = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+        assert_eq!(
+            validate_image_attachment("image/webp", webp).unwrap(),
+            ("image/webp", "webp")
+        );
+
+        assert!(matches!(
+            validate_image_attachment("image/png", b""),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_image_attachment("image/png", b"<html><script>alert(1)</script></html>"),
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_image_attachment("image/jpeg", png),
+            Err(DomainError::Validation(_))
+        ));
+
+        let mut oversized = vec![0u8; MAX_ATTACHMENT_BYTES + 1];
+        oversized[..8].copy_from_slice(b"\x89PNG\r\n\x1A\n");
+        assert!(matches!(
+            validate_image_attachment("image/png", &oversized),
+            Err(DomainError::Validation(_))
+        ));
     }
 }

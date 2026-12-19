@@ -11,10 +11,10 @@ use domain::{
     UserRepository, UserRole,
 };
 use infrastructure::{
-    PgApprovalTaskRepository, PgAuditLogRepository, PgIdempotencyStore, PgOrderRepository,
-    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
-    PgUserRepository, connect_database_url, sha256_hex, verify_audit_chain,
-    verify_audit_log_stream,
+    PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore,
+    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository, connect_database_url, sha256_hex,
+    verify_audit_chain, verify_audit_log_stream,
 };
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
@@ -38,6 +38,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     let order = verify_order_locking(&db).await.unwrap();
     verify_idempotency_and_race(&db).await.unwrap();
     let case_id = verify_case_and_approval(&db, order.id).await.unwrap();
+    verify_case_attachments(&db, case_id).await.unwrap();
     verify_refund_transactions(&db, case_id).await.unwrap();
     verify_atomic_partial_settlement(&db).await.unwrap();
     verify_immutable_audit_chain(&db, order.id).await.unwrap();
@@ -171,6 +172,41 @@ async fn verify_active_cases_query(
     assert!(active_ids.contains(&first_active_id));
     assert!(active_ids.contains(&second_active_id));
     assert!(!active_ids.contains(&terminal_case.id));
+    Ok(())
+}
+
+async fn verify_case_attachments(db: &DatabaseConnection, case_id: Uuid) -> TestResult {
+    use domain::{CaseAttachmentRepository, CreateCaseAttachment};
+
+    let repo = PgCaseAttachmentRepository::new(db.clone());
+    let workflow_id = format!("wf-att-it-{}", Uuid::new_v4());
+    let line_msg_id = format!("msg-att-it-{}", Uuid::new_v4());
+    let created = repo
+        .create(CreateCaseAttachment {
+            case_id: None,
+            workflow_id: workflow_id.clone(),
+            customer_line_id: "U-IT-001".to_owned(),
+            line_message_id: line_msg_id.clone(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 24,
+            sha256: sha256_hex(b"png-bytes"),
+            storage_key: format!("evidence/U-IT-001/{}.png", Uuid::now_v7()),
+        })
+        .await?;
+
+    assert_eq!(
+        repo.find_by_line_message_id(&line_msg_id)
+            .await?
+            .map(|a| a.id),
+        Some(created.id)
+    );
+    assert_eq!(
+        repo.link_workflow_attachments_to_case(&workflow_id, case_id)
+            .await?,
+        1
+    );
+    let linked = repo.list_by_case(case_id).await?;
+    assert!(linked.iter().any(|a| a.id == created.id));
     Ok(())
 }
 

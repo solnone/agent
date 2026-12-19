@@ -1,19 +1,23 @@
 //! LINE Messaging API adapter and thread-safe mock notifier for tests and simulation.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use domain::{DomainError, LineNotifier};
-use reqwest::Client;
+use domain::{
+    DomainError, DownloadedLineContent, LineContentFetcher, LineNotifier, MAX_ATTACHMENT_BYTES,
+};
+use reqwest::{Client, StatusCode, header};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
 const LINE_REPLY_ENDPOINT: &str = "https://api.line.me/v2/bot/message/reply";
 const LINE_PUSH_ENDPOINT: &str = "https://api.line.me/v2/bot/message/push";
+const LINE_DATA_CONTENT_BASE: &str = "https://api-data.line.me/v2/bot/message";
 
 #[derive(Serialize)]
 struct LineTextMessage<'a> {
@@ -164,5 +168,154 @@ impl LineNotifier for MockLineNotifier {
 
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError> {
         self.record("push", customer_line_id, text)
+    }
+}
+
+/// Production LINE Messaging API binary content client (downloads uploaded images with strict size cap).
+#[derive(Clone)]
+pub struct HttpLineContentFetcher {
+    client: Client,
+    channel_access_token: SecretString,
+}
+
+impl HttpLineContentFetcher {
+    /// Constructs a content fetcher with a 15-second request timeout.
+    pub fn new(channel_access_token: SecretString) -> Result<Self, DomainError> {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("failed to build LINE content client: {err}"))
+            })?;
+        Ok(Self {
+            client,
+            channel_access_token,
+        })
+    }
+}
+
+#[async_trait]
+impl LineContentFetcher for HttpLineContentFetcher {
+    async fn fetch_message_content(
+        &self,
+        message_id: &str,
+    ) -> Result<DownloadedLineContent, DomainError> {
+        let token = self.channel_access_token.expose_secret();
+        if token.trim().is_empty() {
+            return Err(DomainError::Validation(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty".to_owned(),
+            ));
+        }
+        let id = message_id.trim();
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(DomainError::Validation(format!(
+                "invalid LINE message_id '{message_id}'"
+            )));
+        }
+
+        let url = format!("{LINE_DATA_CONTENT_BASE}/{id}/content");
+        let mut resp = self
+            .client
+            .get(&url)
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("LINE content API request failed: {err}"))
+            })?;
+
+        if resp.status() == StatusCode::NOT_FOUND {
+            return Err(DomainError::NotFound(format!(
+                "LINE message content '{id}' not found"
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(DomainError::Infrastructure(format!(
+                "LINE content API returned HTTP {}",
+                resp.status()
+            )));
+        }
+
+        if let Some(len) = resp.content_length()
+            && len > MAX_ATTACHMENT_BYTES as u64
+        {
+            return Err(DomainError::Validation(format!(
+                "image attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes"
+            )));
+        }
+
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/octet-stream")
+            .to_owned();
+
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            DomainError::Infrastructure(format!("failed reading LINE content stream: {err}"))
+        })? {
+            if bytes.len().saturating_add(chunk.len()) > MAX_ATTACHMENT_BYTES {
+                return Err(DomainError::Validation(format!(
+                    "image attachment exceeds maximum size of {MAX_ATTACHMENT_BYTES} bytes"
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+
+        Ok(DownloadedLineContent {
+            content_type,
+            bytes,
+        })
+    }
+}
+
+/// Thread-safe in-memory [`LineContentFetcher`] for tests and local simulator mode.
+#[derive(Debug, Default, Clone)]
+pub struct MockLineContentFetcher {
+    contents: Arc<Mutex<HashMap<String, DownloadedLineContent>>>,
+}
+
+impl MockLineContentFetcher {
+    /// Creates an empty mock content fetcher.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers synthetic binary content returned for `message_id`.
+    pub fn insert_content(
+        &self,
+        message_id: impl Into<String>,
+        content_type: impl Into<String>,
+        bytes: Vec<u8>,
+    ) {
+        if let Ok(mut guard) = self.contents.lock() {
+            guard.insert(
+                message_id.into(),
+                DownloadedLineContent {
+                    content_type: content_type.into(),
+                    bytes,
+                },
+            );
+        }
+    }
+}
+
+#[async_trait]
+impl LineContentFetcher for MockLineContentFetcher {
+    async fn fetch_message_content(
+        &self,
+        message_id: &str,
+    ) -> Result<DownloadedLineContent, DomainError> {
+        let guard = self.contents.lock().map_err(|err| {
+            DomainError::Infrastructure(format!("mock line content lock poisoned: {err}"))
+        })?;
+        guard.get(message_id).cloned().ok_or_else(|| {
+            DomainError::NotFound(format!("LINE message content '{message_id}' not found"))
+        })
     }
 }

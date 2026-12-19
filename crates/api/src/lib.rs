@@ -70,6 +70,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
         .route(
+            "/api/v1/cases/{case_id}/attachments",
+            get(cases_audit::list_case_attachments),
+        )
+        .route(
+            "/api/v1/attachments/{attachment_id}/content",
+            get(cases_audit::get_attachment_content),
+        )
+        .route(
             "/api/v1/workflows/{workflow_id}/status",
             get(cases_audit::get_workflow_status),
         )
@@ -88,16 +96,22 @@ pub fn build_router(state: AppState) -> Router {
     }
 
     if state.enable_line_simulator {
-        router = router.route(
-            "/dev/line-simulator/send",
-            post(webhooks::line_simulator_send),
-        );
+        router = router
+            .route(
+                "/dev/line-simulator/send",
+                post(webhooks::line_simulator_send),
+            )
+            .route(
+                "/dev/line-simulator/send-image",
+                post(webhooks::line_simulator_send_image),
+            );
     }
 
     if state.operational_endpoints.swagger_ui {
         let mut openapi = ApiDoc::openapi();
         if !state.enable_line_simulator {
             openapi.paths.paths.remove("/dev/line-simulator/send");
+            openapi.paths.paths.remove("/dev/line-simulator/send-image");
         }
         router = router.merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi));
     }

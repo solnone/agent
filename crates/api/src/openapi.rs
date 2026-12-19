@@ -10,11 +10,17 @@ use crate::{
     handlers::{
         approvals::{ApprovalDecisionRequest, ApprovalTaskDto},
         auth::{LoginRequest, LoginResponse},
-        cases_audit::{AuditLogDto, AuditVerifyResponse, RefundCaseDto, WorkflowStatusResponse},
+        cases_audit::{
+            AuditLogDto, AuditVerifyResponse, CaseAttachmentDto, RefundCaseDto,
+            WorkflowStatusResponse,
+        },
         health::{HealthResponse, ReadyResponse},
         orders::{CreateOrderRequest, EligibilityRequest, EligibilityResponseDto, OrderDto},
         refunds::{ExecuteRefundRequest, RefundExecutionResponse},
-        webhooks::{LineSimulatorRequest, LineSimulatorResponse, LineWebhookResponse},
+        webhooks::{
+            LineSimulatorImageRequest, LineSimulatorImageResponse, LineSimulatorRequest,
+            LineSimulatorResponse, LineWebhookResponse,
+        },
     },
 };
 
@@ -58,11 +64,14 @@ impl Modify for BearerSecurityAddon {
         crate::handlers::approvals::list_pending_approvals,
         crate::handlers::approvals::submit_approval_decision,
         crate::handlers::cases_audit::get_case,
+        crate::handlers::cases_audit::list_case_attachments,
+        crate::handlers::cases_audit::get_attachment_content,
         crate::handlers::cases_audit::get_workflow_status,
         crate::handlers::cases_audit::list_audit_logs,
         crate::handlers::cases_audit::verify_audit_logs,
         crate::handlers::webhooks::line_webhook,
         crate::handlers::webhooks::line_simulator_send,
+        crate::handlers::webhooks::line_simulator_send_image,
     ),
     components(schemas(
         ErrorBody,
@@ -80,12 +89,15 @@ impl Modify for BearerSecurityAddon {
         ApprovalTaskDto,
         ApprovalDecisionRequest,
         RefundCaseDto,
+        CaseAttachmentDto,
         WorkflowStatusResponse,
         AuditLogDto,
         AuditVerifyResponse,
         LineWebhookResponse,
         LineSimulatorRequest,
         LineSimulatorResponse,
+        LineSimulatorImageRequest,
+        LineSimulatorImageResponse,
     ))
 )]
 pub struct ApiDoc;

@@ -2,6 +2,7 @@
 
 pub mod approval_tasks;
 pub mod audit_logs;
+pub mod case_attachments;
 pub mod idempotency_keys;
 pub mod orders;
 pub mod refund_cases;

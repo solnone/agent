@@ -13,6 +13,7 @@ pub mod payment_gateway;
 pub mod refund_execution;
 pub mod repositories;
 pub mod seed;
+pub mod storage;
 pub mod telemetry;
 
 pub use audit::{
@@ -30,11 +31,14 @@ pub use config::{
 pub use db::{connect_database, connect_database_url};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
-    InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryCaseAttachmentRepository,
+    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
     InMemoryRefundTransactionRepository, InMemoryUserRepository,
 };
-pub use line::{HttpLineNotifier, MockLineNotifier, RecordedLineMessage};
+pub use line::{
+    HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,
+    RecordedLineMessage,
+};
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
 };
@@ -43,10 +47,12 @@ pub use refund_execution::{
     RefundExecutionError, RefundExecutionService,
 };
 pub use repositories::{
-    PgApprovalTaskRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    PgApprovalTaskRepository, PgCaseAttachmentRepository, PgOrderRepository,
+    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
+    PgUserRepository,
 };
 pub use seed::seed_demo_data;
+pub use storage::{InMemoryAttachmentStorage, LocalFileAttachmentStorage, validate_storage_key};
 pub use telemetry::init_tracing;
 
 #[cfg(test)]
@@ -1117,5 +1123,85 @@ mod tests {
         let reordered = cases.list_active_by_customer("U-CUST-1").await.unwrap();
         assert_eq!(reordered[0].id, updated_first.id);
         assert_eq!(reordered[1].id, second.id);
+    }
+
+    #[tokio::test]
+    async fn local_file_storage_round_trips_and_rejects_path_traversal() {
+        use domain::AttachmentStorage;
+
+        let dir = std::env::temp_dir().join(format!("refund-att-test-{}", Uuid::new_v4()));
+        let storage = LocalFileAttachmentStorage::new(&dir);
+
+        assert!(matches!(
+            storage
+                .put("../escape.png", "image/png", vec![1, 2, 3])
+                .await,
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            storage.put(".", "image/png", vec![1, 2, 3]).await,
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            storage
+                .put("evidence/./img.png", "image/png", vec![1, 2, 3])
+                .await,
+            Err(DomainError::Validation(_))
+        ));
+        assert!(matches!(
+            storage.get("/abs/path.png").await,
+            Err(DomainError::Validation(_))
+        ));
+
+        let key = "evidence/U-TEST/img-1.png";
+        let payload = b"\x89PNG\r\n\x1A\nhello".to_vec();
+        storage
+            .put(key, "image/png", payload.clone())
+            .await
+            .unwrap();
+        assert_eq!(storage.get(key).await.unwrap(), Some(payload));
+        assert_eq!(
+            storage.get("evidence/U-TEST/missing.png").await.unwrap(),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn in_memory_case_attachment_repo_links_workflow_attachments() {
+        use domain::{CaseAttachmentRepository, CreateCaseAttachment};
+
+        let repo = InMemoryCaseAttachmentRepository::new();
+        let created = repo
+            .create(CreateCaseAttachment {
+                case_id: None,
+                workflow_id: "wf-att-1".to_owned(),
+                customer_line_id: "U-1".to_owned(),
+                line_message_id: "msg-att-1".to_owned(),
+                content_type: "image/png".to_owned(),
+                size_bytes: 12,
+                sha256: "abc123".to_owned(),
+                storage_key: "evidence/U-1/a.png".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            repo.find_by_line_message_id("msg-att-1")
+                .await
+                .unwrap()
+                .map(|a| a.id),
+            Some(created.id)
+        );
+        let case_id = Uuid::new_v4();
+        assert_eq!(repo.list_by_case(case_id).await.unwrap().len(), 0);
+        assert_eq!(
+            repo.link_workflow_attachments_to_case("wf-att-1", case_id)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(repo.list_by_case(case_id).await.unwrap().len(), 1);
     }
 }

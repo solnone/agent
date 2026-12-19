@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use domain::{
-    ApprovalTaskRepository, AuditLogRepository, IdempotencyStore, OrderRepository, PaymentGateway,
-    RefundCaseRepository, RefundPolicyConfig, RefundSettlementRepository,
-    RefundTransactionRepository, UserRepository,
+    ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
+    IdempotencyStore, LineContentFetcher, OrderRepository, PaymentGateway, RefundCaseRepository,
+    RefundPolicyConfig, RefundSettlementRepository, RefundTransactionRepository, UserRepository,
 };
 use infrastructure::{
-    InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryIdempotencyStore,
-    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
-    InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService, MockPaymentGateway,
-    OperationalEndpointsConfig, RefundExecutionService,
+    InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
+    InMemoryCaseAttachmentRepository, InMemoryIdempotencyStore, InMemoryOrderRepository,
+    InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryRefundTransactionRepository, InMemoryUserRepository, JwtService,
+    MockLineContentFetcher, MockPaymentGateway, OperationalEndpointsConfig, RefundExecutionService,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -27,6 +28,9 @@ pub struct AppState {
     pub users: Arc<dyn UserRepository>,
     pub orders: Arc<dyn OrderRepository>,
     pub cases: Arc<dyn RefundCaseRepository>,
+    pub attachments: Arc<dyn CaseAttachmentRepository>,
+    pub attachment_storage: Arc<dyn AttachmentStorage>,
+    pub line_content_fetcher: Arc<dyn LineContentFetcher>,
     pub approvals: Arc<dyn ApprovalTaskRepository>,
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
     pub settlement: Arc<dyn RefundSettlementRepository>,
@@ -50,6 +54,9 @@ pub struct InMemoryTestContext {
     pub users: InMemoryUserRepository,
     pub orders: InMemoryOrderRepository,
     pub cases: InMemoryRefundCaseRepository,
+    pub attachments: InMemoryCaseAttachmentRepository,
+    pub attachment_storage: InMemoryAttachmentStorage,
+    pub line_content_fetcher: MockLineContentFetcher,
     pub approvals: InMemoryApprovalTaskRepository,
     pub refund_txs: InMemoryRefundTransactionRepository,
     pub settlement: InMemoryRefundSettlementRepository,
@@ -69,6 +76,9 @@ impl AppState {
         let users = InMemoryUserRepository::new();
         let orders = InMemoryOrderRepository::new();
         let cases = InMemoryRefundCaseRepository::new();
+        let attachments = InMemoryCaseAttachmentRepository::new();
+        let attachment_storage = InMemoryAttachmentStorage::new();
+        let line_content_fetcher = MockLineContentFetcher::new();
         let approvals = InMemoryApprovalTaskRepository::new();
         let refund_txs = InMemoryRefundTransactionRepository::new();
         let settlement = InMemoryRefundSettlementRepository::new(
@@ -86,6 +96,9 @@ impl AppState {
             users: Arc::new(users.clone()),
             orders: Arc::new(orders.clone()),
             cases: Arc::new(cases.clone()),
+            attachments: Arc::new(attachments.clone()),
+            attachment_storage: Arc::new(attachment_storage.clone()),
+            line_content_fetcher: Arc::new(line_content_fetcher.clone()),
             approvals: Arc::new(approvals.clone()),
             refund_txs: Arc::new(refund_txs.clone()),
             settlement: Arc::new(settlement.clone()),
@@ -108,6 +121,9 @@ impl AppState {
             users,
             orders,
             cases,
+            attachments,
+            attachment_storage,
+            line_content_fetcher,
             approvals,
             refund_txs,
             settlement,

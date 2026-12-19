@@ -9,6 +9,7 @@ use sea_orm_migration::{
 mod m20261215_000001_create_core_tables;
 mod m20261215_000002_relax_refund_case_workflow_id_unique;
 mod m20261216_000001_add_table_column_comments;
+mod m20261219_000001_create_case_attachments;
 
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(918273645);";
 
@@ -33,6 +34,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261215_000001_create_core_tables::Migration),
             Box::new(m20261215_000002_relax_refund_case_workflow_id_unique::Migration),
             Box::new(m20261216_000001_add_table_column_comments::Migration),
+            Box::new(m20261219_000001_create_case_attachments::Migration),
         ]
     }
 }
@@ -43,6 +45,6 @@ mod tests {
 
     #[test]
     fn migrator_registers_all_migrations() {
-        assert_eq!(Migrator::migrations().len(), 3);
+        assert_eq!(Migrator::migrations().len(), 4);
     }
 }

@@ -132,6 +132,7 @@ pub struct AppConfig {
     pub payment_gateway_provider: PaymentGatewayKind,
     pub payment_gateway_base_url: Option<String>,
     pub payment_gateway_api_key: Option<SecretString>,
+    pub attachment_storage_dir: String,
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
@@ -191,6 +192,8 @@ impl AppConfig {
         let payment_gateway_base_url = env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL");
         let payment_gateway_api_key =
             env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY").map(SecretString::from);
+        let attachment_storage_dir =
+            env_or_default(&get, "ATTACHMENT_STORAGE_DIR", "./data/attachments");
 
         let enable_line_simulator = parse_bool_env(
             &get,
@@ -230,6 +233,7 @@ impl AppConfig {
             payment_gateway_provider,
             payment_gateway_base_url,
             payment_gateway_api_key,
+            attachment_storage_dir,
             enable_line_simulator,
             operational_endpoints,
             refund_policy,

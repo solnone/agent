@@ -8,15 +8,17 @@ use api::{
     middleware::LoginRateLimiter, state::AppState,
 };
 use chrono::Utc;
-use domain::IdempotencyStore;
+use domain::{IdempotencyStore, LineContentFetcher};
 use infrastructure::{
-    AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, build_payment_gateway, connect_database,
-    init_tracing, seed_demo_data,
+    AppConfig, AppEnvironment, HttpLineContentFetcher, JwtService, LocalFileAttachmentStorage,
+    MockLineContentFetcher, PgApprovalTaskRepository, PgAuditLogRepository,
+    PgCaseAttachmentRepository, PgIdempotencyStore, PgOrderRepository, PgRefundCaseRepository,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    build_payment_gateway, connect_database, init_tracing, seed_demo_data,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
+use secrecy::ExposeSecret;
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
 use workflows::connect_temporal_client;
@@ -75,6 +77,10 @@ async fn main() -> anyhow::Result<()> {
 
     let payment_gateway =
         build_payment_gateway(&config).context("failed to initialize payment gateway")?;
+    let line_content_fetcher = build_line_content_fetcher(&config)?;
+    let attachment_storage = Arc::new(LocalFileAttachmentStorage::new(
+        &config.attachment_storage_dir,
+    ));
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
     let gc_task = spawn_idempotency_gc_task(Arc::clone(&idempotency), gc_shutdown_rx);
@@ -83,6 +89,9 @@ async fn main() -> anyhow::Result<()> {
         users,
         orders,
         cases: Arc::new(PgRefundCaseRepository::new(db.clone())),
+        attachments: Arc::new(PgCaseAttachmentRepository::new(db.clone())),
+        attachment_storage,
+        line_content_fetcher,
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
         settlement: Arc::new(PgRefundSettlementRepository::new(db.clone())),
@@ -120,6 +129,26 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-api server shut down cleanly");
     Ok(())
+}
+
+fn build_line_content_fetcher(config: &AppConfig) -> anyhow::Result<Arc<dyn LineContentFetcher>> {
+    if config
+        .line_channel_access_token
+        .expose_secret()
+        .trim()
+        .is_empty()
+    {
+        if config.app_env == AppEnvironment::Production {
+            warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineContentFetcher"
+            );
+        }
+        return Ok(Arc::new(MockLineContentFetcher::new()));
+    }
+    Ok(Arc::new(
+        HttpLineContentFetcher::new(config.line_channel_access_token.clone())
+            .context("failed to initialize LINE HTTP content fetcher")?,
+    ))
 }
 
 fn spawn_idempotency_gc_task(

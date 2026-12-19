@@ -299,3 +299,54 @@ pub trait LineNotifier: Send + Sync {
     async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError>;
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError>;
 }
+
+/// LINE Messaging API binary content retrieval port.
+#[async_trait]
+pub trait LineContentFetcher: Send + Sync {
+    async fn fetch_message_content(
+        &self,
+        message_id: &str,
+    ) -> Result<crate::model::DownloadedLineContent, DomainError>;
+}
+
+/// Persistence port for customer-uploaded case evidence attachments.
+#[async_trait]
+pub trait CaseAttachmentRepository: Send + Sync {
+    async fn create(
+        &self,
+        input: crate::model::CreateCaseAttachment,
+    ) -> Result<crate::model::CaseAttachment, DomainError>;
+    async fn find_by_id(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<crate::model::CaseAttachment>, DomainError>;
+    async fn find_by_line_message_id(
+        &self,
+        line_message_id: &str,
+    ) -> Result<Option<crate::model::CaseAttachment>, DomainError>;
+    async fn list_by_case(
+        &self,
+        case_id: Uuid,
+    ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
+    async fn list_by_workflow(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
+    async fn link_workflow_attachments_to_case(
+        &self,
+        workflow_id: &str,
+        case_id: Uuid,
+    ) -> Result<u64, DomainError>;
+}
+
+/// Pluggable binary object storage port for case evidence attachments.
+#[async_trait]
+pub trait AttachmentStorage: Send + Sync {
+    async fn put(
+        &self,
+        storage_key: &str,
+        content_type: &str,
+        bytes: Vec<u8>,
+    ) -> Result<(), DomainError>;
+    async fn get(&self, storage_key: &str) -> Result<Option<Vec<u8>>, DomainError>;
+}
