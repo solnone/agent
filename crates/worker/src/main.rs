@@ -1,6 +1,11 @@
 //! Binary entrypoint for the Temporal Rust Worker hosting refund workflows and activities.
 
-use std::sync::Arc;
+mod probes;
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use agent::build_refund_agent;
 use anyhow::Context;
@@ -10,20 +15,40 @@ use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgOrderRepository,
     PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
     PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_payment_gateway,
-    connect_database, init_tracing, seed_demo_data,
+    connect_database, init_tracing, seed_demo_data, wait_for_shutdown_signal,
 };
+use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
+use sea_orm::DatabaseConnection;
 use secrecy::ExposeSecret;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
+use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info, warn};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
+
+use probes::{DbReadinessProbe, WorkerProbeState, build_worker_probe_router};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("failed to load worker configuration")?;
     init_tracing(config.log_format);
 
-    let activities = init_activities(&config).await?;
+    let metrics_handle = PrometheusBuilder::new()
+        .install_recorder()
+        .context("failed to install worker Prometheus metrics recorder")?;
+
+    let (db, activities) = init_activities(&config).await?;
+
+    let ready = Arc::new(AtomicBool::new(false));
+    let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
+    let probe_task = spawn_probe_server(
+        config.worker_metrics_bind_addr.as_deref(),
+        Arc::clone(&ready),
+        db,
+        metrics_handle,
+        probe_shutdown_rx,
+    )
+    .await?;
 
     let runtime = Runtime::from_current_tokio(RuntimeOptions::default())
         .context("failed to initialize Temporal worker runtime")?;
@@ -41,33 +66,81 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to create Temporal Worker")?;
 
     let shutdown = worker.shutdown_handle();
+    let ready_for_signal = Arc::clone(&ready);
     tokio::spawn(async move {
         if let Err(err) = wait_for_shutdown_signal().await {
             error!(error = %err, "failed to listen for shutdown signal");
             return;
         }
         info!("shutdown signal received, initiating graceful Temporal worker shutdown");
+        // Mark not_ready immediately so orchestrators stop routing traffic while in-flight
+        // activities drain; keep /metrics alive until worker.run() finishes.
+        ready_for_signal.store(false, Ordering::Release);
         shutdown();
     });
 
+    ready.store(true, Ordering::Release);
     info!(
         temporal_target = %config.temporal_target_url,
         namespace = %config.temporal_namespace,
         task_queue = %config.temporal_task_queue,
+        db_max_connections = config.db_pool.max_connections,
         llm_provider = ?config.llm_provider,
         "refund-worker started and polling Temporal task queue"
     );
 
-    worker
+    let run_res = worker
         .run()
         .await
-        .context("Temporal worker exited with error")?;
+        .context("Temporal worker exited with error");
 
+    ready.store(false, Ordering::Release);
+    let _ = probe_shutdown_tx.send(true);
+    if let Some(handle) = probe_task {
+        let _ = handle.await;
+    }
+
+    run_res?;
     info!("refund-worker shut down cleanly");
     Ok(())
 }
 
-async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities> {
+async fn spawn_probe_server(
+    bind_addr: Option<&str>,
+    ready: Arc<AtomicBool>,
+    db: DatabaseConnection,
+    metrics_handle: PrometheusHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(addr) = bind_addr else {
+        info!("WORKER_METRICS_BIND_ADDR disabled; skipping worker probe HTTP server");
+        return Ok(None);
+    };
+
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("failed to bind worker probe listener on {addr}"))?;
+    let app = build_worker_probe_router(WorkerProbeState {
+        ready,
+        readiness: Arc::new(DbReadinessProbe::new(db)),
+        metrics_handle,
+    });
+    info!(bind_addr = %addr, "refund-worker probe and metrics server listening");
+
+    let task = tokio::spawn(async move {
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = shutdown_rx.wait_for(|shutting_down| *shutting_down).await;
+        });
+        if let Err(err) = server.await {
+            error!(error = %err, "worker probe HTTP server exited with error");
+        }
+    });
+    Ok(Some(task))
+}
+
+async fn init_activities(
+    config: &AppConfig,
+) -> anyhow::Result<(DatabaseConnection, RefundActivities)> {
     let db = connect_database(config)
         .await
         .context("failed to connect worker to PostgreSQL")?;
@@ -100,7 +173,7 @@ async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities>
     let attachment_storage =
         build_attachment_storage(config).context("failed to initialize attachment storage")?;
     let audit_logs = Arc::new(
-        PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
+        PgAuditLogRepository::with_shards(db.clone(), config.audit_chain_shards)
             .with_hmac_key(config.audit_hmac_key.clone()),
     );
     let policy = config.refund_policy.clone();
@@ -126,7 +199,7 @@ async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities>
     let payment_gateway =
         build_payment_gateway(config).context("failed to initialize payment gateway")?;
 
-    Ok(RefundActivities {
+    let activities = RefundActivities {
         agent,
         orders,
         cases,
@@ -140,7 +213,8 @@ async fn init_activities(config: &AppConfig) -> anyhow::Result<RefundActivities>
         payment_gateway,
         line_notifier,
         policy,
-    })
+    };
+    Ok((db, activities))
 }
 
 fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifier>> {
@@ -161,20 +235,4 @@ fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifie
         HttpLineNotifier::new(config.line_channel_access_token.clone())
             .context("failed to initialize LINE HTTP notifier")?,
     ))
-}
-
-async fn wait_for_shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => res,
-            _ = sigterm.recv() => Ok(()),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
-    }
 }

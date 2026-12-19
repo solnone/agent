@@ -14,8 +14,8 @@ use infrastructure::{
     PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore, PgOrderRepository,
     PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
     PgRefundTransactionRepository, PgUserRepository, build_attachment_storage,
-    build_line_content_fetcher, build_payment_gateway, connect_database, init_tracing,
-    seed_demo_data,
+    build_line_content_fetcher, build_payment_gateway, connect_database,
+    connect_session_lock_database, init_tracing, seed_demo_data, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -38,6 +38,9 @@ async fn main() -> anyhow::Result<()> {
     let db = connect_database(&config)
         .await
         .context("failed to connect to PostgreSQL")?;
+    let session_lock_db = connect_session_lock_database(&config)
+        .await
+        .context("failed to connect session lock pool to PostgreSQL")?;
 
     run_locked_migrations(&db)
         .await
@@ -64,8 +67,10 @@ async fn main() -> anyhow::Result<()> {
     let attachment_storage =
         build_attachment_storage(&config).context("failed to initialize attachment storage")?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
-    let session_lock: Arc<dyn CustomerSessionLock> =
-        Arc::new(PgCustomerSessionLock::new(db.clone()));
+    let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
+        PgCustomerSessionLock::new(session_lock_db)
+            .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
+    );
     let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
@@ -117,7 +122,12 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to bind API listener on {}", config.api_bind_addr))?;
 
-    info!(bind_addr = %config.api_bind_addr, "refund-api server listening");
+    info!(
+        bind_addr = %config.api_bind_addr,
+        db_max_connections = config.db_pool.max_connections,
+        session_lock_max_connections = config.db_pool.session_lock_max_connections,
+        "refund-api server listening"
+    );
 
     axum::serve(
         listener,
@@ -203,36 +213,4 @@ fn spawn_background_gc_task(
             }
         }
     })
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm = match tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                tracing::error!(error = %err, "failed to install SIGTERM signal handler");
-                if let Err(ctrl_err) = tokio::signal::ctrl_c().await {
-                    tracing::error!(error = %ctrl_err, "failed to install Ctrl+C signal handler");
-                }
-                return;
-            }
-        };
-        tokio::select! {
-            res = tokio::signal::ctrl_c() => {
-                if let Err(err) = res {
-                    tracing::error!(error = %err, "failed to install Ctrl+C signal handler");
-                }
-            }
-            _ = sigterm.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        if let Err(err) = tokio::signal::ctrl_c().await {
-            tracing::error!(error = %err, "failed to install Ctrl+C signal handler");
-        }
-    }
 }

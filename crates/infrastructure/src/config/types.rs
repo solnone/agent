@@ -145,6 +145,43 @@ pub enum ConfigError {
     InsecureConfig { key: &'static str, reason: String },
 }
 
+/// Default maximum connections for the main PostgreSQL pool.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 20;
+/// Default minimum idle connections for the main PostgreSQL pool.
+pub const DEFAULT_DB_MIN_CONNECTIONS: u32 = 2;
+/// Default maximum connections for the dedicated session-lock PostgreSQL pool.
+pub const DEFAULT_DB_SESSION_LOCK_MAX_CONNECTIONS: u32 = 10;
+/// Default advisory lock acquisition timeout (milliseconds) for session routing.
+pub const DEFAULT_SESSION_LOCK_TIMEOUT_MS: u64 = 5_000;
+/// Minimum permitted advisory lock acquisition timeout (milliseconds).
+pub const MIN_SESSION_LOCK_TIMEOUT_MS: u64 = 100;
+/// Default bind address for the Worker HTTP probe and Prometheus metrics endpoint.
+pub const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
+
+/// PostgreSQL connection pool sizing and session-lock isolation configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatabasePoolConfig {
+    /// Maximum connections in the main business/workflow database pool.
+    pub max_connections: u32,
+    /// Minimum connections maintained in the main business/workflow database pool.
+    pub min_connections: u32,
+    /// Maximum connections in the isolated pool dedicated to `PgCustomerSessionLock`.
+    pub session_lock_max_connections: u32,
+    /// Lock acquisition timeout in milliseconds for `PgCustomerSessionLock`.
+    pub session_lock_timeout_ms: u64,
+}
+
+impl Default for DatabasePoolConfig {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_DB_MAX_CONNECTIONS,
+            min_connections: DEFAULT_DB_MIN_CONNECTIONS,
+            session_lock_max_connections: DEFAULT_DB_SESSION_LOCK_MAX_CONNECTIONS,
+            session_lock_timeout_ms: DEFAULT_SESSION_LOCK_TIMEOUT_MS,
+        }
+    }
+}
+
 /// Visibility toggles for non-business operational endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperationalEndpointsConfig {

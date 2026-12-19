@@ -1,5 +1,7 @@
 //! Security and invariant validation for [`AppConfig`].
 
+use std::net::SocketAddr;
+
 use domain::RefundPolicyConfig;
 use secrecy::ExposeSecret;
 
@@ -8,7 +10,8 @@ use crate::auth::MIN_JWT_SECRET_LEN;
 use super::{
     AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
     types::{
-        AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, PaymentGatewayKind,
+        AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
+        MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
     },
 };
 
@@ -16,6 +19,15 @@ impl AppConfig {
     /// Enforces baseline secret length and strict production security invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_refund_policy(&self.refund_policy)?;
+        validate_db_pool(&self.db_pool)?;
+        if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
+            && addr.parse::<SocketAddr>().is_err()
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "WORKER_METRICS_BIND_ADDR",
+                reason: format!("invalid socket address '{addr}'"),
+            });
+        }
         if self.audit_chain_shards == 0
             || self.audit_chain_shards > crate::audit::MAX_AUDIT_CHAIN_SHARDS
         {
@@ -180,6 +192,34 @@ impl AppConfig {
             _ => Ok(()),
         }
     }
+}
+
+fn validate_db_pool(pool: &DatabasePoolConfig) -> Result<(), ConfigError> {
+    if pool.max_connections == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "DB_MAX_CONNECTIONS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if pool.min_connections > pool.max_connections {
+        return Err(ConfigError::InvalidValue {
+            key: "DB_MIN_CONNECTIONS",
+            reason: "must be <= DB_MAX_CONNECTIONS".to_owned(),
+        });
+    }
+    if pool.session_lock_max_connections == 0 {
+        return Err(ConfigError::InvalidValue {
+            key: "DB_SESSION_LOCK_MAX_CONNECTIONS",
+            reason: "must be greater than 0".to_owned(),
+        });
+    }
+    if pool.session_lock_timeout_ms < MIN_SESSION_LOCK_TIMEOUT_MS {
+        return Err(ConfigError::InvalidValue {
+            key: "SESSION_LOCK_TIMEOUT_MS",
+            reason: format!("must be at least {MIN_SESSION_LOCK_TIMEOUT_MS}"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_refund_policy(policy: &RefundPolicyConfig) -> Result<(), ConfigError> {

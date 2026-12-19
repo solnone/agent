@@ -3,8 +3,8 @@
 use domain::RefundPolicyConfig;
 
 use super::types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, LogFormat,
-    OperationalEndpointsConfig, PaymentGatewayKind,
+    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_WORKER_METRICS_BIND_ADDR,
+    DatabasePoolConfig, LlmProviderKind, LogFormat, OperationalEndpointsConfig, PaymentGatewayKind,
 };
 
 pub(super) fn parse_cors_origins<F>(get: &F, app_env: AppEnvironment) -> Vec<String>
@@ -196,6 +196,53 @@ where
             key,
             reason: format!("invalid unsigned integer '{raw}'"),
         }),
+    }
+}
+
+pub(super) fn parse_u64_env<F>(get: &F, key: &'static str, default: u64) -> Result<u64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+pub(super) fn parse_db_pool_config<F>(get: &F) -> Result<DatabasePoolConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let defaults = DatabasePoolConfig::default();
+    Ok(DatabasePoolConfig {
+        max_connections: parse_u32_env(get, "DB_MAX_CONNECTIONS", defaults.max_connections)?,
+        min_connections: parse_u32_env(get, "DB_MIN_CONNECTIONS", defaults.min_connections)?,
+        session_lock_max_connections: parse_u32_env(
+            get,
+            "DB_SESSION_LOCK_MAX_CONNECTIONS",
+            defaults.session_lock_max_connections,
+        )?,
+        session_lock_timeout_ms: parse_u64_env(
+            get,
+            "SESSION_LOCK_TIMEOUT_MS",
+            defaults.session_lock_timeout_ms,
+        )?,
+    })
+}
+
+pub(super) fn parse_worker_metrics_bind_addr<F>(get: &F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, "WORKER_METRICS_BIND_ADDR") {
+        None => Some(DEFAULT_WORKER_METRICS_BIND_ADDR.to_owned()),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "disabled" | "none" | "off" => None,
+            _ => Some(raw),
+        },
     }
 }
 

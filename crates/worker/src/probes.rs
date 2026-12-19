@@ -1,0 +1,280 @@
+//! Lightweight internal HTTP server exposing Worker liveness, readiness, and Prometheus metrics.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use async_trait::async_trait;
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use metrics_exporter_prometheus::PrometheusHandle;
+use sea_orm::DatabaseConnection;
+use serde::Serialize;
+
+/// Backing dependency check used by the worker `/readyz` endpoint.
+#[async_trait]
+pub trait ReadinessProbe: Send + Sync {
+    /// Returns `Ok(())` when backing dependencies are reachable and healthy.
+    async fn check(&self) -> Result<(), String>;
+}
+
+/// PostgreSQL connectivity probe issuing a lightweight `ping`.
+#[derive(Clone)]
+pub struct DbReadinessProbe {
+    db: DatabaseConnection,
+}
+
+impl DbReadinessProbe {
+    /// Wraps a `SeaORM` database pool as a readiness probe.
+    pub const fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl ReadinessProbe for DbReadinessProbe {
+    async fn check(&self) -> Result<(), String> {
+        self.db.ping().await.map_err(|err| err.to_string())
+    }
+}
+
+/// Shared state served by the worker probe router.
+#[derive(Clone)]
+pub struct WorkerProbeState {
+    pub ready: Arc<AtomicBool>,
+    pub readiness: Arc<dyn ReadinessProbe>,
+    pub metrics_handle: PrometheusHandle,
+}
+
+#[derive(Serialize)]
+struct HealthBody {
+    status: &'static str,
+    service: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReadyBody {
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+/// Builds the Axum router serving `/healthz`, `/readyz`, and `/metrics` for `refund-worker`.
+pub fn build_worker_probe_router(state: WorkerProbeState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .with_state(state)
+}
+
+async fn healthz() -> Json<HealthBody> {
+    Json(HealthBody {
+        status: "ok",
+        service: "refund-worker",
+    })
+}
+
+async fn readyz(State(state): State<WorkerProbeState>) -> Response {
+    if !state.ready.load(Ordering::Acquire) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyBody {
+                status: "not_ready",
+                reason: Some("worker not polling"),
+            }),
+        )
+            .into_response();
+    }
+
+    if let Err(err) = state.readiness.check().await {
+        tracing::error!(error = %err, "worker readiness probe database check failed");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyBody {
+                status: "not_ready",
+                reason: Some("backing dependencies unavailable"),
+            }),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::OK,
+        Json(ReadyBody {
+            status: "ready",
+            reason: None,
+        }),
+    )
+        .into_response()
+}
+
+async fn metrics(State(state): State<WorkerProbeState>) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics_handle.render(),
+    )
+        .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::{Body, to_bytes},
+        http::Request,
+    };
+    use metrics_exporter_prometheus::PrometheusBuilder;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    struct StubProbe {
+        result: Result<(), String>,
+    }
+
+    #[async_trait]
+    impl ReadinessProbe for StubProbe {
+        async fn check(&self) -> Result<(), String> {
+            self.result.clone()
+        }
+    }
+
+    async fn read_json(resp: Response) -> (StatusCode, Value) {
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json = serde_json::from_slice(&bytes).unwrap();
+        (status, json)
+    }
+
+    #[tokio::test]
+    async fn healthz_returns_ok_worker_payload() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::new(AtomicBool::new(false)),
+            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            metrics_handle: recorder.handle(),
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ok");
+        assert_eq!(body["service"], "refund-worker");
+    }
+
+    #[tokio::test]
+    async fn readyz_tracks_worker_flag_and_hides_internal_probe_errors() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let ready = Arc::new(AtomicBool::new(false));
+        let ok_app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::clone(&ready),
+            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            metrics_handle: recorder.handle(),
+        });
+
+        let resp = ok_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["status"], "not_ready");
+
+        ready.store(true, Ordering::Release);
+        let resp = ok_app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "ready");
+
+        let failing_app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::new(AtomicBool::new(true)),
+            readiness: Arc::new(StubProbe {
+                result: Err("secret-db-password@host".to_owned()),
+            }),
+            metrics_handle: recorder.handle(),
+        });
+        let resp = failing_app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let (status, body) = read_json(resp).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["reason"], "backing dependencies unavailable");
+        assert!(!body.to_string().contains("secret-db-password"));
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_renders_recorded_worker_counters() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        metrics::with_local_recorder(&recorder, || {
+            metrics::counter!("llm_calls_total", "stage" => "rig model call", "outcome" => "ok")
+                .increment(2);
+        });
+
+        let app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::new(AtomicBool::new(true)),
+            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            metrics_handle: handle,
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(content_type.starts_with("text/plain"));
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(body.contains("llm_calls_total"));
+        assert!(body.contains("rig model call"));
+    }
+}

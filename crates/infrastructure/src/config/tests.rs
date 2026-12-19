@@ -451,3 +451,88 @@ fn s3_attachment_storage_validates_required_fields_and_https_in_prod() {
         })
     ));
 }
+
+#[test]
+fn db_pool_config_defaults_and_custom_overrides() {
+    let default_cfg = default_test_config();
+    assert_eq!(default_cfg.db_pool, DatabasePoolConfig::default());
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "DB_MAX_CONNECTIONS" => Some("48".to_owned()),
+        "DB_MIN_CONNECTIONS" => Some("6".to_owned()),
+        "DB_SESSION_LOCK_MAX_CONNECTIONS" => Some("16".to_owned()),
+        "SESSION_LOCK_TIMEOUT_MS" => Some("2500".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.db_pool.max_connections, 48);
+    assert_eq!(custom_cfg.db_pool.min_connections, 6);
+    assert_eq!(custom_cfg.db_pool.session_lock_max_connections, 16);
+    assert_eq!(custom_cfg.db_pool.session_lock_timeout_ms, 2_500);
+}
+
+#[test]
+fn db_pool_config_rejects_invalid_bounds() {
+    let cases = [
+        ("DB_MAX_CONNECTIONS", "0"),
+        ("DB_MIN_CONNECTIONS", "25"),
+        ("DB_SESSION_LOCK_MAX_CONNECTIONS", "0"),
+        ("SESSION_LOCK_TIMEOUT_MS", "50"),
+    ];
+    for (target_key, invalid_value) in cases {
+        let err = AppConfig::from_lookup(|key| {
+            if key == target_key {
+                Some(invalid_value.to_owned())
+            } else {
+                None
+            }
+        });
+        assert!(
+            matches!(
+                err,
+                Err(ConfigError::InvalidValue { key, .. }) if key == target_key
+            ),
+            "expected InvalidValue for {target_key}={invalid_value}"
+        );
+    }
+}
+
+#[test]
+fn worker_metrics_bind_addr_supports_default_custom_disabled_and_rejects_invalid() {
+    let default_cfg = default_test_config();
+    assert_eq!(
+        default_cfg.worker_metrics_bind_addr.as_deref(),
+        Some("127.0.0.1:9091")
+    );
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "WORKER_METRICS_BIND_ADDR" => Some("0.0.0.0:9191".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        custom_cfg.worker_metrics_bind_addr.as_deref(),
+        Some("0.0.0.0:9191")
+    );
+
+    for off in ["disabled", "NONE", " Off "] {
+        let disabled_cfg = AppConfig::from_lookup(|key| match key {
+            "WORKER_METRICS_BIND_ADDR" => Some(off.to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(disabled_cfg.worker_metrics_bind_addr, None);
+    }
+
+    let invalid = AppConfig::from_lookup(|key| match key {
+        "WORKER_METRICS_BIND_ADDR" => Some("not-a-socket-addr".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        invalid,
+        Err(ConfigError::InvalidValue {
+            key: "WORKER_METRICS_BIND_ADDR",
+            ..
+        })
+    ));
+}

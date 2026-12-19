@@ -14,13 +14,13 @@ use secrecy::SecretString;
 
 use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
-    parse_bool_env, parse_cors_origins, parse_llm_provider, parse_log_format,
+    parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_llm_provider, parse_log_format,
     parse_operational_endpoints, parse_payment_gateway_provider, parse_refund_policy,
-    parse_u16_env,
+    parse_u16_env, parse_worker_metrics_bind_addr,
 };
 pub use types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, LogFormat,
-    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
+    LogFormat, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -31,7 +31,9 @@ pub(super) const DEV_LINE_SECRET_DEFAULT: &str = "dev-line-secret";
 pub struct AppConfig {
     pub app_env: AppEnvironment,
     pub database_url: SecretString,
+    pub db_pool: DatabasePoolConfig,
     pub api_bind_addr: String,
+    pub worker_metrics_bind_addr: Option<String>,
     pub temporal_enabled: bool,
     pub temporal_target_url: String,
     pub temporal_namespace: String,
@@ -88,7 +90,9 @@ impl AppConfig {
                 "DATABASE_URL",
                 "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
             )),
+            db_pool: parse_db_pool_config(&get)?,
             api_bind_addr: env_or_default(&get, "API_BIND_ADDR", "0.0.0.0:3000"),
+            worker_metrics_bind_addr: parse_worker_metrics_bind_addr(&get),
             temporal_enabled: parse_bool_env(
                 &get,
                 "TEMPORAL_ENABLED",

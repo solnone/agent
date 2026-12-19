@@ -15,6 +15,7 @@ pub mod payment_gateway;
 pub mod rate_limit;
 pub mod refund_execution;
 pub mod repositories;
+pub mod runtime;
 pub mod seed;
 pub mod session_lock;
 pub mod storage;
@@ -35,10 +36,12 @@ pub use auth::{
     compute_line_signature, verify_line_signature,
 };
 pub use config::{
-    AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, LlmProviderKind, LogFormat,
-    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig,
+    LlmProviderKind, LogFormat, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
-pub use db::{connect_database, connect_database_url};
+pub use db::{
+    build_connect_options, connect_database, connect_database_url, connect_session_lock_database,
+};
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryCaseAttachmentRepository,
@@ -62,6 +65,7 @@ pub use repositories::{
     PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
     PgUserRepository,
 };
+pub use runtime::{shutdown_signal, wait_for_shutdown_signal};
 pub use seed::seed_demo_data;
 pub use session_lock::{
     InMemoryCustomerSessionLock, PgCustomerSessionLock, compute_session_lock_key,
