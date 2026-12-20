@@ -63,6 +63,43 @@ ENABLE_LINE_SIMULATOR=false
    - 點擊 **Verify** 測試連線（LINE 會送出驗證請求，後端驗證簽章通過後回傳 `200 OK`）。
    - 開啟 **Use webhook** 開關。
 
+### 使用 Cloudflare Tunnel 對外轉發為 HTTPS
+
+若要在本地開發環境取得公開 HTTPS 網址，可使用 Cloudflare 的 `cloudflared`：
+
+1. **安裝 `cloudflared`**：
+   - Windows（PowerShell）：
+     ```powershell
+     winget install --id Cloudflare.cloudflared
+     ```
+   - macOS：
+     ```bash
+     brew install cloudflared
+     ```
+
+2. **方式 A：Quick Tunnel（免帳號、快速測試）**
+   確認本機 API 服務已啟動（預設監聽 `3000` port）後執行：
+   ```powershell
+   cloudflared tunnel --url http://localhost:3000
+   ```
+   終端機會輸出臨時 HTTPS 網址（例如 `https://random-words-here.trycloudflare.com`），將其加上 `/webhooks/line` 填入 LINE Developers Console 的 **Webhook URL**（注意：關閉或重啟後網址會變更）。
+
+3. **方式 B：Named Tunnel（固定自訂網域，需 Cloudflare 帳號與網域）**
+   ```powershell
+   # 1. 登入 Cloudflare 授權
+   cloudflared tunnel login
+
+   # 2. 建立 Tunnel
+   cloudflared tunnel create line-webhook
+
+   # 3. 綁定自訂子網域（範例：line-dev.example.com）
+   cloudflared tunnel route dns line-webhook line-dev.example.com
+
+   # 4. 啟動轉發
+   cloudflared tunnel run --url http://localhost:3000 line-webhook
+   ```
+   接著於 LINE Developers Console 的 **Webhook URL** 填入 `https://line-dev.example.com/webhooks/line` 並點擊 **Verify** 驗證即可。
+
 ---
 
 ## 5. 關閉 LINE 內建自動回覆（建議）
