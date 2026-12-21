@@ -526,3 +526,65 @@ async fn live_llm_provider_connectivity_smoke_test() {
         RefundIntentDecision::ReadyForEvaluation { ref order_no, .. } if order_no == "ORD-2026-002"
     ));
 }
+
+#[tokio::test]
+async fn customer_order_inquiry_lists_own_orders_and_handles_empty_account() {
+    let h = setup_harness().await.unwrap();
+
+    let with_orders = h
+        .agent
+        .analyze(AgentAnalysisInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-list-orders-demo".to_owned(),
+            workflow_id: None,
+            history: Vec::new(),
+            latest_message: "查詢現有訂單".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        with_orders
+            .tool_calls
+            .iter()
+            .any(|t| t.tool_name == "lookup_order"
+                && t.succeeded
+                && t.args_summary["found"] == true)
+    );
+    match with_orders.decision {
+        RefundIntentDecision::NeedClarification { reply_text, .. } => {
+            assert!(reply_text.contains("ORD-2026-001"));
+            assert!(reply_text.contains("ORD-2026-002"));
+            assert!(reply_text.contains("ORD-2026-003"));
+        }
+        other => panic!("expected NeedClarification with order list, got {other:?}"),
+    }
+
+    let empty = h
+        .agent
+        .analyze(AgentAnalysisInput {
+            customer_line_id: "U-NO-ORDERS".to_owned(),
+            trace_id: "trace-list-orders-empty".to_owned(),
+            workflow_id: None,
+            history: Vec::new(),
+            latest_message: "查詢現有訂單".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        empty
+            .tool_calls
+            .iter()
+            .any(|t| t.tool_name == "lookup_order"
+                && t.succeeded
+                && t.args_summary["found"] == false)
+    );
+    match empty.decision {
+        RefundIntentDecision::NeedClarification { reply_text, .. } => {
+            assert!(!reply_text.contains("ORD-2026-001"));
+            assert!(reply_text.contains("查不到"));
+        }
+        other => panic!("expected NeedClarification for empty account, got {other:?}"),
+    }
+}

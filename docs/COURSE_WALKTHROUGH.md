@@ -39,6 +39,7 @@ flowchart LR
 ### 05–15｜LLM 意圖判讀、補問與工具呼叫
 - 對應實作：[agent/src/service.rs](file:///d:/sol/zeamtechz/agent/crates/agent/src/service.rs)、[tools.rs](file:///d:/sol/zeamtechz/agent/crates/agent/src/tools.rs)、[guardrails.rs](file:///d:/sol/zeamtechz/agent/crates/agent/src/guardrails.rs)。
 - `LookupOrderTool` 與 `CheckRefundPolicyTool` 皆標記 `read_only_hint = true`、`destructive_hint = false`，且 `customer_line_id` 由系統端鎖定，模型與客戶端均無法傳入其他人的帳號（防 IDOR）。
+- 當客戶詢問「查詢現有訂單」或未提供 `order_no` 時，Role 1 會先呼叫 `lookup_order(order_no: None)`（嚴格限定該 `customer_line_id`），並以繁體中文列出其訂單編號、金額（含幣別小數格式）與狀態供挑選。
 - 若缺少 `order_no` 或 `reason`，輸出 `RefundIntentDecision::NeedClarification`，Workflow 回覆 LINE 並透過 `ctx.wait_condition` racing `clarification_timeout_secs` Durable Timer 等待下一則 `#[signal] customer_message`。
 - 若觸發 Prompt Injection 偵測，強制阻斷並寫入 `LLM_PROMPT_INJECTION_DETECTED` 稽核紀錄。
 
@@ -61,6 +62,7 @@ flowchart LR
 
 ### 37–45｜人工審核：送審門檻與決策紀錄
 - 對應實作：[handlers/approvals.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/approvals.rs)、[handlers/ops.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/ops.rs)、[audit.rs](file:///d:/sol/zeamtechz/agent/crates/infrastructure/src/audit.rs)。
+- `/ops` 另提供受 RBAC 保護的 **Orders Management（訂單查詢與建立）** 面板：具備訂單讀取權限的角色可依 `customer_line_id` 查詢訂單；`ADMIN` / `AUDITOR` / `FINANCE_APPROVER` 可從稽核紀錄（`LINE_MESSAGE_RECEIVED` / `LINE_USER_FOLLOWED`）自動收錄並帶入最近互動的 LINE `userId`；`ADMIN` / `SERVICE_ACCOUNT` 可透過 `POST /api/v1/orders` 建立測試訂單。
 - 支援三種人工決策：
   - `APPROVE`：喚醒 Temporal Workflow 進入撥款執行。
   - `REJECT`：結束 Workflow 並通知用戶。

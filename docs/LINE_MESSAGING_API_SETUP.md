@@ -175,7 +175,32 @@ ENABLE_LINE_SIMULATOR=false
 
 ---
 
-## 6. 本地開發模擬器（無須對外網址）
+## 6. 真實 LINE 測試流程：建立訂單與查詢現有訂單
+
+### 為何預設示範訂單在真實 LINE 查不到？
+開發環境啟動時（`APP_ENV=development`），[`crates/infrastructure/src/seed.rs`](../crates/infrastructure/src/seed.rs) 建立的示範訂單（`ORD-2026-001`～`003`）均綁定於 `U-DEMO-CUSTOMER`。由於 Role 1 的唯讀工具 `lookup_order`（[`crates/agent/src/tools.rs`](../crates/agent/src/tools.rs)）嚴格以當前傳訊者的 `customer_line_id` 進行隔離查詢（防 IDOR），因此真實 LINE 帳號必須先建立歸屬自己 `userId` 的測試訂單。
+
+### 步驟 1：取得並自動收錄真實 LINE `userId`
+- 將你的 LINE 官方帳號加入好友（Webhook 收到 `follow` 事件後會冪等寫入 `LINE_USER_FOLLOWED` 至 `audit_logs`，**不啟動**退款 Workflow），或直接傳送任意文字訊息（寫入 `LINE_MESSAGE_RECEIVED`）。
+
+### 步驟 2：透過 `/ops` 後台建立測試訂單
+1. 開啟 `http://localhost:3000/ops` 並以 `ADMIN` 帳號登入（開發環境預設：`admin@example.com` / `Admin123!`）。
+2. 在「**訂單查詢與建立 (Orders Management)**」卡片中，從「最近互動的 LINE 用戶」下拉選單點選剛收錄的 LINE `userId`（亦可手動輸入，或點擊「載入最近 LINE 用戶」重新整理）。
+3. 點選內建測試情境範本或自訂欄位後點擊「**建立訂單**」（底層呼叫受 RBAC 保護的 `POST /api/v1/orders`，建立成功後會自動更新該顧客訂單列表）：
+
+   | 測試情境範本 | 狀態 | 金額（minor units） | 出貨時間 |
+   | :--- | :--- | :--- | :--- |
+   | 低額自動退 | `PAID` | `TWD 1,200` | 空白 |
+   | 專員審核 | `SHIPPING` | `TWD 3,500` | 當前時間 |
+   | 財務核准 | `DELIVERED` | `TWD 25,000` | 2 天前 |
+
+### 步驟 3：於 LINE 查詢現有訂單並觸發退款流程
+1. 回到 LINE 傳送「**查詢現有訂單**」（或直接詢問退款但未提供單號），Role 1 會透過唯讀 `lookup_order(order_no: null)` 列出該帳號名下的訂單編號、金額（含幣別小數格式，如 `USD 12.50` / `TWD 1200`）與狀態。
+2. 接著回覆目標訂單編號與退款原因（例如：`訂單編號 ORD-TEST-...，已經出貨但想取消退款`），即可進入自動退款或 `/ops` 人工審核流程（`reviewer@example.com` / `finance@example.com`）。
+
+---
+
+## 7. 本地開發模擬器（無須對外網址）
 
 在尚未串接真實 LINE 官方帳號前，可將 `.env` 設為：
 

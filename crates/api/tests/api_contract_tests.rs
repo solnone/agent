@@ -530,6 +530,22 @@ async fn assert_get_status(router: &Router, uri: &str, expected: StatusCode) -> 
     Ok(())
 }
 
+fn assert_ops_common_hardening_and_order_ui(html: &str) {
+    for id in [
+        "caseDetailCard",
+        "orderOpsCard",
+        "recentLineUsers",
+        "orderCustomerLineId",
+        "createOrderSection",
+        "createOrderBtn",
+    ] {
+        assert!(html.contains(id), "expected /ops HTML to contain '{id}'");
+    }
+    assert!(!html.contains("onclick="));
+    assert!(!html.contains("style="));
+    assert!(!html.contains("Admin123!"));
+}
+
 async fn fetch_ops_html(router: &Router) -> TestResult<String> {
     let resp = router
         .clone()
@@ -603,10 +619,9 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
     assert_eq!(aud_elig_st, StatusCode::FORBIDDEN);
 
     let dev_ops_html = fetch_ops_html(&router).await.unwrap();
-    assert!(dev_ops_html.contains("caseDetailCard"));
+    assert_ops_common_hardening_and_order_ui(&dev_ops_html);
     assert!(dev_ops_html.contains(r#"src="/ops/assets/ops.js""#));
     assert!(dev_ops_html.contains(r#"src="/ops/assets/simulator.js""#));
-    assert!(!dev_ops_html.contains("onclick="));
     assert_get_status(&router, "/ops/assets/ops.js", StatusCode::OK)
         .await
         .unwrap();
@@ -616,10 +631,9 @@ async fn audit_log_chain_verification_ops_dashboard_and_simulator_toggle() {
 
     let (_prod_ctx, prod_router) = setup_app(false).unwrap();
     let prod_ops_html = fetch_ops_html(&prod_router).await.unwrap();
-    assert!(prod_ops_html.contains("caseDetailCard"));
+    assert_ops_common_hardening_and_order_ui(&prod_ops_html);
     assert!(!prod_ops_html.contains("simulator.js"));
     assert!(!prod_ops_html.contains("Reviewer123!"));
-    assert!(!prod_ops_html.contains("onclick="));
     assert_get_status(
         &prod_router,
         "/ops/assets/simulator.js",
@@ -1200,6 +1214,53 @@ async fn line_webhook_skips_non_text_events_and_rejects_malformed_json() {
         .await
         .unwrap();
     assert_eq!(bad_json_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn line_webhook_records_follow_event_idempotently_without_dispatching_workflow() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let follow_payload = json!({
+        "events": [{
+            "type": "follow",
+            "webhookEventId": "evt-follow-discover-1",
+            "source": { "userId": "U-NEW-FOLLOWER" }
+        }]
+    });
+    let raw_bytes = serde_json::to_vec(&follow_payload).unwrap();
+
+    for _ in 0..2 {
+        let (status, body) = send_signed_line_webhook(&router, &raw_bytes).await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["processed"], 0);
+        assert_eq!(body["deduplicated"], 0);
+    }
+
+    assert_eq!(
+        ctx.workflow_dispatcher.line_messages(),
+        [] as [api::workflow_port::DispatchedLineMessage; 0]
+    );
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let (audit_st, audit_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs?entity_type=line_event&entity_id=evt-follow-discover-1",
+        Some(&admin_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(audit_st, StatusCode::OK);
+    let entries = audit_body.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["action"], "LINE_USER_FOLLOWED");
+    assert_eq!(entries[0]["actor_type"], "CUSTOMER");
+    assert_eq!(entries[0]["actor_id"], "U-NEW-FOLLOWER");
 }
 
 #[tokio::test]

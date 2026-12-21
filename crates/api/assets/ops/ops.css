@@ -59,6 +59,10 @@ h1, h2, h3 {
   margin-top: 4px;
 }
 
+.mt-10 {
+  margin-top: 10px;
+}
+
 .span-2 {
   grid-column: span 2;
 }
@@ -76,7 +80,7 @@ h1, h2, h3 {
   font-size: 12px;
 }
 
-input, button {
+input, select, button {
   padding: 8px 12px;
   border-radius: 6px;
   border: 1px solid #475569;
@@ -211,6 +215,14 @@ th, td {
   object-fit: contain;
   border-radius: 6px;
   background: #020617;
+}
+
+.order-create-box {
+  background: #0f172a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 12px 0;
 }
 
 pre {

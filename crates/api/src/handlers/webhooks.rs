@@ -134,67 +134,38 @@ pub async fn line_webhook(
     let mut workflow_ids = Vec::new();
 
     for event in payload.events {
-        if event.event_type != "message" {
-            continue;
-        }
-        let webhook_event_id = event.webhook_event_id.trim();
-        if webhook_event_id.is_empty() {
-            continue;
-        }
-        let Some(message) = event.message.as_ref() else {
+        let Some(webhook_event_id) = trim_non_empty(Some(&event.webhook_event_id)) else {
             continue;
         };
-        let Some(customer_line_id) = event
-            .source
-            .as_ref()
-            .and_then(|s| s.user_id.as_deref())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
+        let Some(customer_line_id) =
+            trim_non_empty(event.source.as_ref().and_then(|s| s.user_id.as_deref()))
         else {
             continue;
         };
 
-        let ingested = match message.message_type.as_str() {
-            "text" => {
-                let Some(text) = message
-                    .text
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                else {
+        let ingested = match event.event_type.as_str() {
+            "follow" => {
+                ingest_line_follow_event(&state, &trace_id, webhook_event_id, customer_line_id)
+                    .await?;
+                continue;
+            }
+            "message" => {
+                let Some(message) = event.message.as_ref() else {
                     continue;
                 };
-                ingest_line_text_event(
+                match dispatch_line_message_event(
                     &state,
                     &trace_id,
                     webhook_event_id,
                     customer_line_id,
-                    text,
+                    message,
                     event.reply_token.as_deref(),
                 )
                 .await?
-            }
-            "image" => {
-                let Some(message_id) = message
-                    .id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|id| !id.is_empty())
-                else {
-                    continue;
-                };
-                ingest_line_image_event(
-                    &state,
-                    &trace_id,
-                    &ImageEventInput {
-                        event_id: webhook_event_id,
-                        customer_line_id,
-                        message_id,
-                        reply_token: event.reply_token.as_deref(),
-                        inline_content: None,
-                    },
-                )
-                .await?
+                {
+                    Some(res) => res,
+                    None => continue,
+                }
             }
             _ => continue,
         };
@@ -373,6 +344,91 @@ fn parse_replay_event(response_body: &serde_json::Value) -> IngestedEvent {
         workflow_id,
         attachment_id,
     }
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+async fn dispatch_line_message_event(
+    state: &AppState,
+    trace_id: &str,
+    webhook_event_id: &str,
+    customer_line_id: &str,
+    message: &LineMessage,
+    reply_token: Option<&str>,
+) -> Result<Option<IngestedEvent>, ApiError> {
+    match message.message_type.as_str() {
+        "text" => {
+            let Some(text) = trim_non_empty(message.text.as_deref()) else {
+                return Ok(None);
+            };
+            ingest_line_text_event(
+                state,
+                trace_id,
+                webhook_event_id,
+                customer_line_id,
+                text,
+                reply_token,
+            )
+            .await
+            .map(Some)
+        }
+        "image" => {
+            let Some(message_id) = trim_non_empty(message.id.as_deref()) else {
+                return Ok(None);
+            };
+            ingest_line_image_event(
+                state,
+                trace_id,
+                &ImageEventInput {
+                    event_id: webhook_event_id,
+                    customer_line_id,
+                    message_id,
+                    reply_token,
+                    inline_content: None,
+                },
+            )
+            .await
+            .map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+async fn ingest_line_follow_event(
+    state: &AppState,
+    trace_id: &str,
+    event_id: &str,
+    customer_line_id: &str,
+) -> Result<(), ApiError> {
+    let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:follow").as_bytes());
+    let _ = run_webhook_idempotent(state, trace_id, event_id, &fingerprint, || async {
+        state
+            .audit_logs
+            .append(NewAuditLog {
+                trace_id: trace_id.to_owned(),
+                workflow_id: None,
+                entity_type: "line_event".to_owned(),
+                entity_id: event_id.to_owned(),
+                actor_type: ActorType::Customer,
+                actor_id: customer_line_id.to_owned(),
+                action: "LINE_USER_FOLLOWED".to_owned(),
+                payload_json: json!({ "event_id": event_id }),
+            })
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+
+        Ok((
+            IngestedEvent::Processed {
+                workflow_id: String::new(),
+                attachment_id: None,
+            },
+            json!({ "followed": true }),
+        ))
+    })
+    .await?;
+    Ok(())
 }
 
 async fn ingest_line_image_event(

@@ -2,9 +2,71 @@
   "use strict";
 
   let jwtToken = "";
+  let currentUserRole = "";
   let activeObjectUrls = [];
   let activeInspectSeq = 0;
+  let activeOrderLoadSeq = 0;
   let activeDetailTaskId = "";
+
+  const authHeaders = (extra = {}) => ({
+    Authorization: `Bearer ${jwtToken}`,
+    ...extra,
+  });
+
+  async function fetchJson(url, options = {}) {
+    try {
+      const res = await fetch(url, options);
+      const rawText = await res.text();
+      let data = null;
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { status: res.status, message: rawText };
+        }
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        data: { error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  }
+
+  const canCreateOrders = (role) => role === "ADMIN" || role === "SERVICE_ACCOUNT";
+  const canReadAuditLogs = (role) =>
+    role === "ADMIN" || role === "AUDITOR" || role === "FINANCE_APPROVER";
+  const canReadApprovals = (role) =>
+    role === "REFUND_REVIEWER" ||
+    role === "FINANCE_APPROVER" ||
+    role === "AUDITOR" ||
+    role === "ADMIN";
+
+  function generateOrderNo() {
+    const suffix = String(Date.now()).slice(-6);
+    const rand = Math.floor(Math.random() * 90 + 10);
+    return `ORD-TEST-${suffix}${rand}`;
+  }
+
+  function toDatetimeLocalValue(date) {
+    const pad = (n) => String(n).padStart(2, "0");
+    return (
+      `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+      `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+    );
+  }
+
+  function resetRecentLineUsersSelect() {
+    const select = document.getElementById("recentLineUsers");
+    if (!select) return;
+    select.innerHTML = "";
+    const placeholder = document.createElement("option");
+    placeholder.value = "";
+    placeholder.textContent = "-- 選擇最近互動的 LINE 用戶 --";
+    select.appendChild(placeholder);
+  }
 
   const escapeHtml = (v) =>
     String(v ?? "").replace(/[&<>"']/g, (c) => ({
@@ -56,32 +118,65 @@
   }
 
   function updateAuthUi(roleLabel) {
+    currentUserRole = roleLabel || "";
     const statusEl = document.getElementById("authStatus");
     const logoutBtn = document.getElementById("logoutBtn");
-    if (roleLabel) {
-      statusEl.textContent = `已登入 (${roleLabel})`;
+    const createSection = document.getElementById("createOrderSection");
+    const roleHint = document.getElementById("orderRoleHint");
+
+    if (currentUserRole) {
+      statusEl.textContent = `已登入 (${currentUserRole})`;
       logoutBtn.classList.remove("hidden");
+      if (canCreateOrders(currentUserRole)) {
+        createSection?.classList.remove("hidden");
+        if (roleHint) {
+          roleHint.textContent = "目前具備建單權限；可自動帶入最近 LINE 用戶並建立測試訂單。";
+        }
+      } else {
+        createSection?.classList.add("hidden");
+        if (roleHint) {
+          roleHint.textContent = canReadAuditLogs(currentUserRole)
+            ? `目前角色 (${currentUserRole}) 可查詢訂單與載入最近 LINE 用戶；建立訂單需 ADMIN 角色。`
+            : `目前角色 (${currentUserRole}) 可查詢訂單；自動帶入 LINE 用戶需 ADMIN/AUDITOR/FINANCE_APPROVER，建立訂單需 ADMIN 角色。`;
+        }
+      }
     } else {
       statusEl.textContent = "尚未登入";
       logoutBtn.classList.add("hidden");
+      createSection?.classList.add("hidden");
+      if (roleHint) {
+        roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
+      }
     }
   }
 
   async function login() {
     const email = document.getElementById("email").value;
     const password = document.getElementById("password").value;
-    const res = await fetch("/api/v1/auth/login", {
+    const { ok, data } = await fetchJson("/api/v1/auth/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, password }),
     });
-    const data = await res.json();
-    if (res.ok) {
-      jwtToken = data.access_token;
-      updateAuthUi(data.role);
-      await loadApprovals();
-    }
     out(data);
+    if (!ok || !data) return;
+
+    jwtToken = data.access_token;
+    updateAuthUi(data.role);
+    if (canCreateOrders(data.role)) {
+      const orderNoEl = document.getElementById("orderNoInput");
+      if (orderNoEl && !orderNoEl.value.trim()) {
+        orderNoEl.value = generateOrderNo();
+      }
+    }
+    const tasks = [];
+    if (canReadApprovals(data.role)) {
+      tasks.push(loadApprovals());
+    }
+    if (canReadAuditLogs(data.role)) {
+      tasks.push(loadRecentLineCustomers());
+    }
+    await Promise.all(tasks);
   }
 
   async function logout() {
@@ -89,17 +184,27 @@
       updateAuthUi(null);
       return;
     }
-    const res = await fetch("/api/v1/auth/logout", {
+    const { status, data } = await fetchJson("/api/v1/auth/logout", {
       method: "POST",
-      headers: { Authorization: `Bearer ${jwtToken}` },
+      headers: authHeaders(),
     });
-    const data = await res.json().catch(() => ({ status: res.status }));
     jwtToken = "";
+    activeOrderLoadSeq += 1;
     closeCaseDetail();
     updateAuthUi(null);
+    resetRecentLineUsersSelect();
+    for (const id of ["orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
+      const el = document.getElementById(id);
+      if (el) el.value = "";
+    }
     document.getElementById("approvalRows").innerHTML =
       '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
-    out(data);
+    const orderRows = document.getElementById("customerOrderRows");
+    if (orderRows) {
+      orderRows.innerHTML =
+        '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
+    }
+    out(data ?? { status });
   }
 
   async function loadApprovals() {
@@ -256,6 +361,238 @@
     await loadApprovals();
   }
 
+  async function fetchRecentLineCustomerMap() {
+    const discovered = new Map();
+    let afterId = 0;
+    let truncated = false;
+    const pageLimit = 1000;
+    const maxPages = 5;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      const { ok, data } = await fetchJson(
+        `/api/v1/audit-logs?after_id=${afterId}&limit=${pageLimit}`,
+        { headers: authHeaders() }
+      );
+      if (!ok) {
+        return { ok: false, discovered, truncated: false, errorData: data };
+      }
+      if (!Array.isArray(data) || data.length === 0) {
+        break;
+      }
+      for (const entry of data) {
+        if (entry.id > afterId) {
+          afterId = entry.id;
+        }
+        const isLineEvent =
+          entry.action === "LINE_MESSAGE_RECEIVED" || entry.action === "LINE_USER_FOLLOWED";
+        const actorId = String(entry.actor_id || "").trim();
+        if (!isLineEvent || !actorId) {
+          continue;
+        }
+        const prev = discovered.get(actorId);
+        if (!prev || String(entry.created_at) >= String(prev.created_at)) {
+          discovered.set(actorId, {
+            customer_line_id: actorId,
+            action: entry.action,
+            created_at: entry.created_at,
+          });
+        }
+      }
+      if (data.length < pageLimit) {
+        break;
+      }
+      if (page === maxPages - 1) {
+        truncated = true;
+      }
+    }
+
+    return { ok: true, discovered, truncated, errorData: null };
+  }
+
+  function renderRecentLineUsersSelect(sortedUsers, discovered) {
+    const select = document.getElementById("recentLineUsers");
+    if (!select) return;
+    resetRecentLineUsersSelect();
+
+    for (const item of sortedUsers) {
+      const opt = document.createElement("option");
+      opt.value = item.customer_line_id;
+      const tag = item.action === "LINE_USER_FOLLOWED" ? "加好友" : "傳訊";
+      opt.textContent = `${item.customer_line_id} (${tag} · ${item.created_at})`;
+      select.appendChild(opt);
+    }
+
+    const isDevMode = Boolean(document.getElementById("simUser"));
+    if (isDevMode && !discovered.has("U-DEMO-CUSTOMER")) {
+      const demoOpt = document.createElement("option");
+      demoOpt.value = "U-DEMO-CUSTOMER";
+      demoOpt.textContent = "U-DEMO-CUSTOMER (內建示範帳號)";
+      select.appendChild(demoOpt);
+    }
+
+    const customerInput = document.getElementById("orderCustomerLineId");
+    const currentId = customerInput ? customerInput.value.trim() : "";
+    if (currentId && Array.from(select.options).some((opt) => opt.value === currentId)) {
+      select.value = currentId;
+    }
+  }
+
+  async function loadRecentLineCustomers() {
+    if (!jwtToken) {
+      out("請先登入後再載入最近 LINE 用戶");
+      return;
+    }
+    if (!canReadAuditLogs(currentUserRole)) {
+      out(`目前角色 (${currentUserRole}) 無權限讀取稽核紀錄，請改用 ADMIN / AUDITOR / FINANCE_APPROVER 登入，或手動輸入 customer_line_id。`);
+      return;
+    }
+
+    const { ok, discovered, truncated, errorData } = await fetchRecentLineCustomerMap();
+    if (!ok) {
+      out(errorData);
+      return;
+    }
+
+    const sortedUsers = Array.from(discovered.values()).sort((a, b) =>
+      String(b.created_at).localeCompare(String(a.created_at))
+    );
+    renderRecentLineUsersSelect(sortedUsers, discovered);
+
+    if (truncated) {
+      out("已掃描前 5,000 筆稽核紀錄；若找不到較新的 LINE 用戶，請手動輸入 customer_line_id。");
+    }
+
+    const select = document.getElementById("recentLineUsers");
+    const customerInput = document.getElementById("orderCustomerLineId");
+    if (customerInput && !customerInput.value.trim() && sortedUsers.length > 0) {
+      const latestId = sortedUsers[0].customer_line_id;
+      if (select) select.value = latestId;
+      customerInput.value = latestId;
+      await loadCustomerOrders();
+    }
+  }
+
+  async function loadCustomerOrders() {
+    const tbody = document.getElementById("customerOrderRows");
+    if (!tbody) return;
+    if (!jwtToken) {
+      out("請先登入後再查詢訂單");
+      return;
+    }
+    const customerLineId = document.getElementById("orderCustomerLineId").value.trim();
+    if (!customerLineId) {
+      activeOrderLoadSeq += 1;
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">請先選擇或輸入顧客 LINE ID</td></tr>';
+      return;
+    }
+    const seq = ++activeOrderLoadSeq;
+    const { ok, data } = await fetchJson(
+      `/api/v1/orders?customer_line_id=${encodeURIComponent(customerLineId)}`,
+      { headers: authHeaders() }
+    );
+    if (seq !== activeOrderLoadSeq) return;
+    if (!ok) {
+      out(data);
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">查詢訂單失敗</td></tr>';
+      return;
+    }
+    if (!Array.isArray(data) || data.length === 0) {
+      tbody.innerHTML =
+        '<tr><td colspan="5" class="muted">此顧客 LINE ID 目前無任何訂單</td></tr>';
+      return;
+    }
+    tbody.innerHTML = data
+      .map(
+        (o) => `
+        <tr>
+          <td><strong>${escapeHtml(o.order_no)}</strong></td>
+          <td>${escapeHtml(o.status)}</td>
+          <td>${escapeHtml(formatMoney(o.amount_minor, o.currency))} / ${escapeHtml(formatMoney(o.refunded_minor, o.currency))} / <strong>${escapeHtml(formatMoney(o.remaining_refundable_minor, o.currency))}</strong></td>
+          <td><span class="muted">${escapeHtml(o.shipped_at || "—")}</span></td>
+          <td><span class="muted">${escapeHtml(o.created_at)}</span></td>
+        </tr>`
+      )
+      .join("");
+  }
+
+  function applyOrderPreset(preset) {
+    const orderNoEl = document.getElementById("orderNoInput");
+    const amountEl = document.getElementById("orderAmountInput");
+    const currencyEl = document.getElementById("orderCurrencySelect");
+    const statusEl = document.getElementById("orderStatusSelect");
+    const shippedAtEl = document.getElementById("orderShippedAtInput");
+    if (!orderNoEl || !amountEl || !currencyEl || !statusEl || !shippedAtEl) return;
+
+    orderNoEl.value = generateOrderNo();
+    currencyEl.value = "TWD";
+
+    if (preset === "auto") {
+      amountEl.value = "1200";
+      statusEl.value = "PAID";
+      shippedAtEl.value = "";
+    } else if (preset === "reviewer") {
+      amountEl.value = "3500";
+      statusEl.value = "SHIPPING";
+      shippedAtEl.value = toDatetimeLocalValue(new Date());
+    } else if (preset === "finance") {
+      amountEl.value = "25000";
+      statusEl.value = "DELIVERED";
+      shippedAtEl.value = toDatetimeLocalValue(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000));
+    }
+  }
+
+  async function createOrder() {
+    if (!jwtToken) {
+      out("請先以 ADMIN 角色登入");
+      return;
+    }
+    const customerLineId = document.getElementById("orderCustomerLineId").value.trim();
+    const orderNoEl = document.getElementById("orderNoInput");
+    const orderNo = orderNoEl.value.trim();
+    const amountRaw = document.getElementById("orderAmountInput").value.trim();
+    const amountMinor = Number(amountRaw);
+    const currency = document.getElementById("orderCurrencySelect").value;
+    const status = document.getElementById("orderStatusSelect").value;
+    const shippedAtRaw = document.getElementById("orderShippedAtInput").value.trim();
+
+    if (!customerLineId || !orderNo) {
+      out("請填寫顧客 LINE ID 與訂單編號");
+      return;
+    }
+    if (!/^\d+$/.test(amountRaw) || !Number.isSafeInteger(amountMinor) || amountMinor <= 0) {
+      out("金額必須為正整數 (minor units)");
+      return;
+    }
+
+    let shippedAt = null;
+    if (shippedAtRaw) {
+      const parsed = new Date(shippedAtRaw);
+      if (Number.isNaN(parsed.getTime())) {
+        out("出貨時間格式不正確");
+        return;
+      }
+      shippedAt = parsed.toISOString();
+    }
+
+    const { ok, data } = await fetchJson("/api/v1/orders", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({
+        order_no: orderNo,
+        customer_line_id: customerLineId,
+        amount_minor: amountMinor,
+        currency,
+        status,
+        shipped_at: shippedAt,
+      }),
+    });
+    out(data);
+    if (ok) {
+      orderNoEl.value = generateOrderNo();
+      await loadCustomerOrders();
+    }
+  }
+
   async function verifyAudit() {
     const res = await fetch("/api/v1/audit-logs/verify", {
       headers: { Authorization: `Bearer ${jwtToken}` },
@@ -269,8 +606,30 @@
     document.getElementById("refreshBtn")?.addEventListener("click", loadApprovals);
     document.getElementById("verifyAuditBtn")?.addEventListener("click", verifyAudit);
     document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
+    document
+      .getElementById("refreshLineUsersBtn")
+      ?.addEventListener("click", loadRecentLineCustomers);
+    document
+      .getElementById("loadCustomerOrdersBtn")
+      ?.addEventListener("click", loadCustomerOrders);
+    document.getElementById("createOrderBtn")?.addEventListener("click", createOrder);
+    document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
+      const val = event.target.value;
+      if (val) {
+        const input = document.getElementById("orderCustomerLineId");
+        if (input) {
+          input.value = val;
+        }
+        loadCustomerOrders();
+      }
+    });
 
     document.addEventListener("click", (event) => {
+      const presetBtn = event.target.closest("button[data-order-preset]");
+      if (presetBtn && presetBtn.dataset.orderPreset) {
+        applyOrderPreset(presetBtn.dataset.orderPreset);
+        return;
+      }
       const target = event.target.closest("button[data-action]");
       if (!target) return;
       const action = target.dataset.action;

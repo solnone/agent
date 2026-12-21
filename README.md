@@ -78,6 +78,8 @@ cloudflared tunnel --url http://localhost:3000
 
 將取得的 HTTPS 網址加上 `/webhooks/line`（例如 `https://xxxx.ngrok-free.app/webhooks/line`）填入 LINE Developers Console 的 **Webhook URL** 並點擊 **Verify**；若 API 直接執行於本機，建議於 `.env` 設定 `TRUSTED_PROXY_CIDRS=127.0.0.1` 以取得真實用戶端 IP。完整步驟、固定網域設定與疑難排解見 [docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)。
 
+> **真實 LINE 帳號測試提示**：由於 `lookup_order` 工具依 `customer_line_id` 嚴格隔離（防 IDOR），內建示範訂單（`ORD-2026-001`～`003`）僅歸屬於 `U-DEMO-CUSTOMER`。加好友或傳訊後，請至 `/ops` 以 `ADMIN` 登入並於「訂單查詢與建立」面板選取自動收錄的 LINE `userId` 建立測試訂單，再於 LINE 輸入「查詢現有訂單」即可驗證完整流程（詳見 [docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md) 第 6 節）。
+
 ### 查詢 LLM Provider 設定與可用模型
 
 使用 [scripts/list_llm_models.py](scripts/list_llm_models.py)（僅需 Python 3 標準函式庫）檢查 `.env` / 環境變數設定並向對應 provider 查詢可用模型列表：

@@ -58,6 +58,59 @@
       <div id="caseAttachments" class="evidence-grid"><span class="muted">載入中...</span></div>
     </div>
 
+    <div class="card" id="orderOpsCard">
+      <h2>訂單查詢與建立 (Orders Management)</h2>
+      <p id="orderRoleHint" class="muted">請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色</p>
+      <div class="row mb-10">
+        <select id="recentLineUsers">
+          <option value="">-- 選擇最近互動的 LINE 用戶 --</option>
+        </select>
+        <button id="refreshLineUsersBtn" type="button" class="secondary">載入最近 LINE 用戶</button>
+        <input id="orderCustomerLineId" class="flex-1" placeholder="輸入或選擇顧客 LINE ID (例如 U...)" />
+        <button id="loadCustomerOrdersBtn" type="button">查詢該顧客訂單</button>
+      </div>
+      <div id="createOrderSection" class="order-create-box hidden">
+        <div class="row mb-10">
+          <span class="muted">測試情境範本：</span>
+          <button type="button" class="secondary" data-order-preset="auto">低額自動退 (PAID / TWD 1,200)</button>
+          <button type="button" class="secondary" data-order-preset="reviewer">專員審核 (SHIPPING / TWD 3,500)</button>
+          <button type="button" class="secondary" data-order-preset="finance">財務核准 (DELIVERED / TWD 25,000)</button>
+        </div>
+        <div class="row">
+          <input id="orderNoInput" placeholder="訂單編號 (例如 ORD-2026-101)" />
+          <input id="orderAmountInput" type="number" min="1" step="1" value="1200" placeholder="金額 (整數)" />
+          <select id="orderCurrencySelect">
+            <option value="TWD">TWD</option>
+            <option value="USD">USD</option>
+          </select>
+          <select id="orderStatusSelect">
+            <option value="PAID" selected>PAID</option>
+            <option value="SHIPPING">SHIPPING</option>
+            <option value="SHIPPED">SHIPPED</option>
+            <option value="DELIVERED">DELIVERED</option>
+            <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
+            <option value="CANCELLED">CANCELLED</option>
+          </select>
+          <input id="orderShippedAtInput" type="datetime-local" title="出貨時間 (選填)" />
+          <button id="createOrderBtn" type="button" class="approve">建立訂單</button>
+        </div>
+      </div>
+      <table class="mt-10">
+        <thead>
+          <tr>
+            <th>訂單編號</th>
+            <th>狀態</th>
+            <th>原金額 / 已退 / 可退餘額</th>
+            <th>出貨時間</th>
+            <th>建立時間</th>
+          </tr>
+        </thead>
+        <tbody id="customerOrderRows">
+          <tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>
+        </tbody>
+      </table>
+    </div>
+
     __SIMULATOR_SECTION__
 
     <div class="card">

@@ -1,10 +1,11 @@
 //! Deterministic offline `MockRefundAgent` exercising the exact same read-only tools as `RigRefundAgent`.
 
-use std::sync::Arc;
+use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use domain::{
-    AuditLogRepository, OrderRepository, RefundCaseRepository, RefundPolicyConfig, extract_order_no,
+    AuditLogRepository, Currency, Money, OrderRepository, RefundCaseRepository, RefundPolicyConfig,
+    extract_order_no,
 };
 use rig_core::tool::{Tool, ToolContext};
 
@@ -16,7 +17,10 @@ use crate::{
         InjectionDisposition, RefundAgent, build_read_only_tools, check_injection_disposition,
         finalize_analysis, record_analysis_audit,
     },
-    tools::{CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool},
+    tools::{
+        CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool,
+        OrderSummary,
+    },
 };
 
 const MOCK_ACTOR_ID: &str = "mock-refund-agent";
@@ -80,7 +84,7 @@ impl RefundAgent for MockRefundAgent {
         };
 
         let combined = collect_customer_text(&input);
-        if !has_refund_intent(&combined) {
+        if !has_refund_intent(&combined) && !is_order_inquiry(&combined) {
             let decision = RefundIntentDecision::OutOfScope {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
                     .to_owned(),
@@ -133,7 +137,7 @@ async fn run_mock_reasoning(
     let reason = extract_refund_reason_from_input(input);
 
     let Some(order_no) = order_no else {
-        let _ = lookup_tool
+        let lookup = lookup_tool
             .call(&mut ctx, LookupOrderArgs { order_no: None })
             .await
             .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
@@ -143,9 +147,7 @@ async fn run_mock_reasoning(
             } else {
                 vec!["order_no".to_owned(), "reason".to_owned()]
             },
-            reply_text:
-                "沒問題，請問您想申請退款的「訂單編號」（例如 ORD-2026-001）以及退款原因是什麼呢？"
-                    .to_owned(),
+            reply_text: format_missing_order_reply(&lookup.orders, reason.is_some()),
         });
     };
 
@@ -218,6 +220,58 @@ fn collect_customer_text(input: &AgentAnalysisInput) -> String {
         .collect();
     parts.push(&input.latest_message);
     parts.join("\n")
+}
+
+fn format_order_amount(currency_raw: &str, minor: i64) -> String {
+    Currency::from_str(currency_raw)
+        .and_then(|currency| Money::new(minor, currency))
+        .map_or_else(
+            |_| format!("{currency_raw} {minor}"),
+            |money| money.to_string(),
+        )
+}
+
+fn format_missing_order_reply(orders: &[OrderSummary], has_reason: bool) -> String {
+    if orders.is_empty() {
+        return "目前系統中查不到您帳號下的任何訂單，請確認訂單編號或聯繫客服協助。".to_owned();
+    }
+    let lines: Vec<String> = orders
+        .iter()
+        .map(|o| {
+            format!(
+                "- {}｜{}（可退 {}）｜狀態：{}",
+                o.order_no,
+                format_order_amount(&o.currency, o.amount_minor),
+                format_order_amount(&o.currency, o.remaining_refundable_minor),
+                o.status
+            )
+        })
+        .collect();
+    let follow_up = if has_reason {
+        "請問您想申請退款的是哪一筆訂單編號呢？"
+    } else {
+        "請問您想申請退款的是哪一筆訂單編號，以及退款原因是什麼呢？"
+    };
+    format!("為您查詢到以下訂單：\n{}\n\n{follow_up}", lines.join("\n"))
+}
+
+fn is_order_inquiry(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "查訂單",
+        "查詢訂單",
+        "現有訂單",
+        "我的訂單",
+        "哪些訂單",
+        "所有訂單",
+        "訂單列表",
+        "訂單查詢",
+        "my orders",
+        "list orders",
+        "check orders",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
 }
 
 fn has_refund_intent(text: &str) -> bool {
@@ -309,5 +363,60 @@ mod tests {
                 .filter(|t| t.role == TurnRole::Customer)
                 .any(|t| detect_prompt_injection(&t.text));
         assert!(!benign_history_flagged);
+    }
+
+    #[test]
+    fn format_missing_order_reply_formats_currencies_and_follow_up() {
+        let empty = format_missing_order_reply(&[], false);
+        assert!(empty.contains("查不到"));
+
+        let orders = vec![
+            OrderSummary {
+                order_no: "ORD-TWD-1".to_owned(),
+                amount_minor: 1_200,
+                refunded_minor: 0,
+                remaining_refundable_minor: 1_200,
+                currency: "TWD".to_owned(),
+                status: "PAID".to_owned(),
+            },
+            OrderSummary {
+                order_no: "ORD-USD-1".to_owned(),
+                amount_minor: 1_250,
+                refunded_minor: 250,
+                remaining_refundable_minor: 1_000,
+                currency: "USD".to_owned(),
+                status: "SHIPPING".to_owned(),
+            },
+        ];
+
+        let without_reason = format_missing_order_reply(&orders, false);
+        assert!(without_reason.contains("- ORD-TWD-1｜TWD 1200（可退 TWD 1200）｜狀態：PAID"));
+        assert!(
+            without_reason.contains("- ORD-USD-1｜USD 12.50（可退 USD 10.00）｜狀態：SHIPPING")
+        );
+        assert!(without_reason.contains("以及退款原因是什麼呢？"));
+
+        let with_reason = format_missing_order_reply(&orders, true);
+        assert!(with_reason.contains("請問您想申請退款的是哪一筆訂單編號呢？"));
+        assert!(!with_reason.contains("以及退款原因是什麼呢？"));
+    }
+
+    #[test]
+    fn is_order_inquiry_matches_expected_phrases_only() {
+        for msg in [
+            "查詢現有訂單",
+            "我想查訂單",
+            "我的訂單有哪些",
+            "Please list orders",
+            "check orders",
+        ] {
+            assert!(is_order_inquiry(msg), "expected inquiry match for: {msg}");
+        }
+        for msg in ["今天天氣如何", "hello", "請問運費多少"] {
+            assert!(
+                !is_order_inquiry(msg),
+                "unexpected inquiry match for: {msg}"
+            );
+        }
     }
 }
