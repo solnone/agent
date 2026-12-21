@@ -15,7 +15,7 @@ use infrastructure::{
     PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
     PgRefundTransactionRepository, PgTokenRevocationStore, PgUserRepository,
     build_attachment_storage, build_line_content_fetcher, build_payment_gateway, connect_database,
-    connect_session_lock_database, init_tracing, seed_demo_data, shutdown_signal,
+    connect_session_lock_database, init_tracing_with_file, seed_demo_data, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -29,7 +29,8 @@ const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("failed to load application configuration")?;
-    init_tracing(config.log_format);
+    let _log_guard = init_tracing_with_file(config.log_format, "refund-api", &config.log_file)
+        .context("failed to initialize application logging")?;
 
     let metrics_handle = PrometheusBuilder::new()
         .install_recorder()

@@ -15,13 +15,14 @@ use secrecy::SecretString;
 use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
-    parse_llm_provider, parse_log_format, parse_operational_endpoints,
+    parse_llm_provider, parse_log_file_config, parse_log_format, parse_operational_endpoints,
     parse_payment_gateway_provider, parse_refund_policy, parse_u16_env,
     parse_worker_metrics_bind_addr,
 };
 pub use types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
-    LogFormat, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES, DatabasePoolConfig,
+    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, OperationalEndpointsConfig,
+    PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -72,6 +73,7 @@ pub struct AppConfig {
     pub cors_allowed_origins: Vec<String>,
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub log_format: LogFormat,
+    pub log_file: LogFileConfig,
 }
 
 impl AppConfig {
@@ -175,6 +177,7 @@ impl AppConfig {
                 .map(TrustedProxyCidr::parse)
                 .collect::<Result<Vec<_>, _>>()?,
             log_format: parse_log_format(&get)?,
+            log_file: parse_log_file_config(&get)?,
         };
         config.validate()?;
         Ok(config)

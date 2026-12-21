@@ -669,3 +669,72 @@ fn jwt_rotation_config_parses_and_validates_previous_secrets() {
         })
     ));
 }
+
+#[test]
+fn log_file_config_defaults_and_parses_rotation_options() {
+    let default_cfg = default_test_config();
+    assert_eq!(default_cfg.log_file.dir, None);
+    assert_eq!(default_cfg.log_file.rotation, LogRotation::Daily);
+    assert_eq!(default_cfg.log_file.max_files, Some(DEFAULT_LOG_MAX_FILES));
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "LOG_DIR" => Some(" ./logs ".to_owned()),
+        "LOG_ROTATION" => Some(" HOURLY ".to_owned()),
+        "LOG_MAX_FILES" => Some("7".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.log_file.dir.as_deref(), Some("./logs"));
+    assert_eq!(custom_cfg.log_file.rotation, LogRotation::Hourly);
+    assert_eq!(custom_cfg.log_file.max_files, Some(7));
+
+    let unlimited_cfg = AppConfig::from_lookup(|key| match key {
+        "LOG_ROTATION" => Some("never".to_owned()),
+        "LOG_MAX_FILES" => Some("0".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(unlimited_cfg.log_file.rotation, LogRotation::Never);
+    assert_eq!(unlimited_cfg.log_file.max_files, None);
+
+    let minutely_cfg = AppConfig::from_lookup(|key| match key {
+        "LOG_ROTATION" => Some("minutely".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(minutely_cfg.log_file.rotation, LogRotation::Minutely);
+
+    let invalid_rotation = AppConfig::from_lookup(|key| match key {
+        "LOG_ROTATION" => Some("weekly".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        invalid_rotation,
+        Err(ConfigError::InvalidValue {
+            key: "LOG_ROTATION",
+            ..
+        })
+    ));
+
+    let invalid_max_files = AppConfig::from_lookup(|key| match key {
+        "LOG_MAX_FILES" => Some("abc".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        invalid_max_files,
+        Err(ConfigError::InvalidValue {
+            key: "LOG_MAX_FILES",
+            ..
+        })
+    ));
+
+    let mut invalid_cfg = default_test_config();
+    invalid_cfg.log_file.max_files = Some(0);
+    assert!(matches!(
+        invalid_cfg.validate(),
+        Err(ConfigError::InvalidValue {
+            key: "LOG_MAX_FILES",
+            ..
+        })
+    ));
+}

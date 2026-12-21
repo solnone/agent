@@ -4,8 +4,9 @@ use domain::RefundPolicyConfig;
 use secrecy::SecretString;
 
 use super::types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_WORKER_METRICS_BIND_ADDR,
-    DatabasePoolConfig, LlmProviderKind, LogFormat, OperationalEndpointsConfig, PaymentGatewayKind,
+    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES,
+    DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
+    LogFormat, LogRotation, OperationalEndpointsConfig, PaymentGatewayKind,
 };
 
 pub(super) fn parse_cors_origins<F>(get: &F, app_env: AppEnvironment) -> Vec<String>
@@ -57,6 +58,44 @@ where
         other => Err(ConfigError::InvalidValue {
             key: "LOG_FORMAT",
             reason: format!("unsupported format '{other}', expected pretty|json"),
+        }),
+    }
+}
+
+pub(super) fn parse_log_file_config<F>(get: &F) -> Result<LogFileConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let dir = env_non_empty(get, "LOG_DIR");
+    let rotation = parse_log_rotation(get)?;
+    let max_files = match parse_usize_env(get, "LOG_MAX_FILES", DEFAULT_LOG_MAX_FILES)? {
+        0 => None,
+        n => Some(n),
+    };
+
+    Ok(LogFileConfig {
+        dir,
+        rotation,
+        max_files,
+    })
+}
+
+fn parse_log_rotation<F>(get: &F) -> Result<LogRotation, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_or_default(get, "LOG_ROTATION", "daily")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "daily" => Ok(LogRotation::Daily),
+        "hourly" => Ok(LogRotation::Hourly),
+        "minutely" => Ok(LogRotation::Minutely),
+        "never" => Ok(LogRotation::Never),
+        other => Err(ConfigError::InvalidValue {
+            key: "LOG_ROTATION",
+            reason: format!("unsupported rotation '{other}', expected daily|hourly|minutely|never"),
         }),
     }
 }
@@ -207,6 +246,23 @@ where
     match env_non_empty(get, key) {
         None => Ok(default),
         Some(raw) => raw.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        }),
+    }
+}
+
+pub(super) fn parse_usize_env<F>(
+    get: &F,
+    key: &'static str,
+    default: usize,
+) -> Result<usize, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(default),
+        Some(raw) => raw.parse::<usize>().map_err(|_| ConfigError::InvalidValue {
             key,
             reason: format!("invalid unsigned integer '{raw}'"),
         }),

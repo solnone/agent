@@ -15,7 +15,7 @@ use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgOrderRepository,
     PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
     PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_payment_gateway,
-    connect_database, init_tracing, seed_demo_data, wait_for_shutdown_signal,
+    connect_database, init_tracing_with_file, seed_demo_data, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
@@ -31,7 +31,8 @@ use probes::{DbReadinessProbe, WorkerProbeState, build_worker_probe_router};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("failed to load worker configuration")?;
-    init_tracing(config.log_format);
+    let _log_guard = init_tracing_with_file(config.log_format, "refund-worker", &config.log_file)
+        .context("failed to initialize worker logging")?;
 
     let metrics_handle = PrometheusBuilder::new()
         .install_recorder()

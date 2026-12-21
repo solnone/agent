@@ -98,6 +98,43 @@ pub enum LogFormat {
     Json,
 }
 
+/// Time-based rotation schedule for file-backed application logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogRotation {
+    /// Rotate log file once per day (UTC).
+    Daily,
+    /// Rotate log file once per hour (UTC).
+    Hourly,
+    /// Rotate log file once per minute (UTC).
+    Minutely,
+    /// Never rotate log file automatically.
+    Never,
+}
+
+/// Default number of rotated log files retained on disk when `LOG_DIR` is enabled.
+pub const DEFAULT_LOG_MAX_FILES: usize = 14;
+
+/// Optional rotating log file configuration shared by API and Worker binaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFileConfig {
+    /// Directory where log files are written. `None` disables file logging (stdout only).
+    pub dir: Option<String>,
+    /// Rotation interval for log files.
+    pub rotation: LogRotation,
+    /// Maximum number of rotated log files to retain (`None` disables automatic pruning).
+    pub max_files: Option<usize>,
+}
+
+impl Default for LogFileConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            rotation: LogRotation::Daily,
+            max_files: Some(DEFAULT_LOG_MAX_FILES),
+        }
+    }
+}
+
 /// Supported LLM provider backends for `rig-core`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LlmProviderKind {

@@ -55,6 +55,7 @@ futures = "0.3"
 
 # Observability & configuration
 tracing = "0.1"
+tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 dotenvy = "0.15"
 secrecy = { version = "0.10", features = ["serde"] }

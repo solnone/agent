@@ -12,7 +12,7 @@ use super::{
     AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
     types::{
         AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
-        MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
+        LogFileConfig, MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
     },
 };
 
@@ -21,6 +21,7 @@ impl AppConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_refund_policy(&self.refund_policy)?;
         validate_db_pool(&self.db_pool)?;
+        validate_log_file(&self.log_file)?;
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
         {
@@ -254,6 +255,16 @@ impl AppConfig {
             _ => Ok(()),
         }
     }
+}
+
+fn validate_log_file(log_file: &LogFileConfig) -> Result<(), ConfigError> {
+    if log_file.max_files == Some(0) {
+        return Err(ConfigError::InvalidValue {
+            key: "LOG_MAX_FILES",
+            reason: "must be greater than 0 when specified (use None for unlimited)".to_owned(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_db_pool(pool: &DatabasePoolConfig) -> Result<(), ConfigError> {

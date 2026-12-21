@@ -41,8 +41,9 @@ pub use auth::{
     verify_line_signature,
 };
 pub use config::{
-    AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig,
-    LlmProviderKind, LogFormat, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES,
+    DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
+    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 pub use db::{
     DatabaseConnection, build_connect_options, connect_database, connect_database_url,
@@ -81,5 +82,5 @@ pub use storage::{
     S3SignInput, S3SignedHeaders, S3StorageConfig, build_attachment_storage, sign_s3_request,
     validate_storage_key,
 };
-pub use telemetry::init_tracing;
+pub use telemetry::{TelemetryError, init_tracing, init_tracing_with_file};
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};
