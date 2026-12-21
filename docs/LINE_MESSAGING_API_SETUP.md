@@ -63,6 +63,71 @@ ENABLE_LINE_SIMULATOR=false
    - 點擊 **Verify** 測試連線（LINE 會送出驗證請求，後端驗證簽章通過後回傳 `200 OK`）。
    - 開啟 **Use webhook** 開關。
 
+### 使用 ngrok 對外轉發為 HTTPS
+
+若要在本地開發環境取得公開 HTTPS 網址，可使用 `ngrok`：
+
+1. **安裝 `ngrok`**：
+   - Windows（PowerShell）：
+     ```powershell
+     winget install --id Ngrok.Ngrok -e
+     ```
+   - macOS：
+     ```bash
+     brew install ngrok/ngrok/ngrok
+     ```
+   - 其他平台或手動下載：見 [ngrok 官方下載頁](https://ngrok.com/download)。
+
+2. **設定 Authtoken（每個開發者本機只需設定一次）**：
+   在 [ngrok Dashboard](https://dashboard.ngrok.com/get-started/your-authtoken) 複製自己的 Authtoken 後執行：
+   ```powershell
+   ngrok config add-authtoken <你的_Authtoken>
+   ```
+   Authtoken 只會寫入本機使用者設定檔（Windows：`%LOCALAPPDATA%\ngrok\ngrok.yml`；macOS：`~/Library/Application Support/ngrok/ngrok.yml`；Linux：`~/.config/ngrok/ngrok.yml`），**請勿**寫入專案 `.env` 或提交至 Git。
+
+3. **啟動本機 API 服務**：
+   確認 PostgreSQL 已啟動（`docker compose up -d --wait`），並以 `.env` 的 `LINE_CHANNEL_SECRET` / `LINE_CHANNEL_ACCESS_TOKEN` 啟動 API（預設監聽 `0.0.0.0:3000`）：
+   ```bash
+   cargo run -p api
+   ```
+   可先在本機確認服務正常：
+   ```powershell
+   Invoke-WebRequest -UseBasicParsing http://localhost:3000/healthz
+   ```
+
+4. **啟動 ngrok Tunnel**：
+   - **方式 A：Quick Tunnel（免費、免固定網域，重啟後網址會變更）**
+     ```powershell
+     ngrok http 3000
+     ```
+     終端機會在 `Forwarding` 列輸出臨時 HTTPS 網址（例如 `https://random-words-here.ngrok-free.app`），將其加上 `/webhooks/line` 填入 LINE Developers Console 的 **Webhook URL**。
+   - **方式 B：Static Domain（固定網址，免費方案可於 Dashboard 領取一個網域）**
+     先在 ngrok Dashboard 的 **Domains**（Cloud Edge）建立或複製你的靜態網域，再執行：
+     ```powershell
+     ngrok http 3000 --url <你的靜態網域>.ngrok-free.app
+     ```
+     （舊版 ngrok 使用 `--domain`，語意相同。）固定網址可避免每次重啟 Tunnel 都要回 LINE Console 修改 Webhook URL。
+
+5. **於 LINE Developers Console 驗證**：
+   - 在 **Messaging API** 分頁的 **Webhook settings** 填入 `https://<你的 ngrok 網址>/webhooks/line`（例如 `https://random-words-here.ngrok-free.app/webhooks/line`），點擊 **Verify**。
+   - Verify 會送出帶有 `X-Line-Signature` 的空事件請求，後端驗簽通過後回傳 `200 OK`（回應內容為 `processed: 0`、`deduplicated: 0` 屬正常）。
+   - 確認 **Use webhook** 開關已開啟。
+   - 可用 ngrok 內建 Inspector（<http://127.0.0.1:4040>）檢視 LINE 送來的請求與回應狀態；`http://127.0.0.1:4040/api/tunnels` 亦可取得目前的公開網址（供腳本查詢）。
+
+6. **反向代理與用戶端 IP（`TRUSTED_PROXY_CIDRS`）**：
+   - 本機直接執行 API（`cargo run -p api`）時，ngrok agent 會從 loopback 連入，且會帶上 `X-Forwarded-For`。若要在登入限流等邏輯取得真實用戶端 IP（而非全部視為 `127.0.0.1`），可在 `.env` 設定：
+     ```env
+     TRUSTED_PROXY_CIDRS=127.0.0.1
+     ```
+   - 若 API 改以 Docker 容器執行，連線來源會是 Docker 網路閘道 IP（而非 loopback），需改填對應網段（例如 `172.16.0.0/12`）；僅在確認該來源為自己的代理／Tunnel 時才設定，切勿在正式環境填入過寬的網段。
+   - 此設定不影響 LINE Webhook 的 HMAC 驗簽；未設定時 Webhook 仍可正常運作。
+
+7. **注意事項與常見問題**：
+   - **安全提醒**：ngrok 會將本機 `:3000` 的整個開發 API 對外公開（包含開發環境預設開啟的 `/swagger-ui`、`/ops`、`/metrics` 等端點）。僅在開發測試期間開啟，測試完成後即關閉 Tunnel，避免在共用或不受信任的網路環境長時間開放。
+   - **`401 invalid X-Line-Signature`**：確認 `.env` 的 `LINE_CHANNEL_SECRET` 與 LINE Console 的 Channel Secret 一致、API 已重新啟動載入新 `.env`，且請求未經其他工具改寫 Body。
+   - **`404 Not Found`**：確認 Webhook URL 路徑為 `/webhooks/line`（勿多加結尾斜線或漏掉前綴）。
+   - **Verify 成功但實際傳訊沒反應**：確認已開啟 **Use webhook**，且 `LINE_CHANNEL_ACCESS_TOKEN` 已填入有效 Token（否則回覆訊息時會回報 `LINE_CHANNEL_ACCESS_TOKEN is empty`）；Quick Tunnel 重啟後網址變更，需同步更新 Webhook URL。
+
 ### 使用 Cloudflare Tunnel 對外轉發為 HTTPS
 
 若要在本地開發環境取得公開 HTTPS 網址，可使用 Cloudflare 的 `cloudflared`：

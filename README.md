@@ -64,6 +64,20 @@ docker run --rm \
 # docker run --rm --network host --env-file .env refund-agent:latest /usr/local/bin/refund-worker
 ```
 
+### 本地接收 LINE Webhook（ngrok / Cloudflare Tunnel）
+
+本地開發若要接收真實 LINE Messaging API 的 Webhook，需先啟動 API，再以 ngrok 或 Cloudflare Tunnel 將 `http://localhost:3000` 轉發為公開 HTTPS：
+
+```bash
+# 方式一：ngrok（首次使用需先執行 ngrok config add-authtoken <token>）
+ngrok http 3000
+
+# 方式二：Cloudflare Tunnel（免帳號 Quick Tunnel）
+cloudflared tunnel --url http://localhost:3000
+```
+
+將取得的 HTTPS 網址加上 `/webhooks/line`（例如 `https://xxxx.ngrok-free.app/webhooks/line`）填入 LINE Developers Console 的 **Webhook URL** 並點擊 **Verify**；若 API 直接執行於本機，建議於 `.env` 設定 `TRUSTED_PROXY_CIDRS=127.0.0.1` 以取得真實用戶端 IP。完整步驟、固定網域設定與疑難排解見 [docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)。
+
 ### 查詢 LLM Provider 設定與可用模型
 
 使用 [scripts/list_llm_models.py](scripts/list_llm_models.py)（僅需 Python 3 標準函式庫）檢查 `.env` / 環境變數設定並向對應 provider 查詢可用模型列表：
