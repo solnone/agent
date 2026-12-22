@@ -75,8 +75,8 @@ Invoke-RestMethod http://localhost:3000/readyz
 | Email | 密碼 | 角色 (`role`) | 可執行操作 |
 | :--- | :--- | :--- | :--- |
 | `reviewer@example.com` | `Reviewer123!` | `REFUND_REVIEWER` | 查詢／審核專員層級待審核案件 |
-| `finance@example.com` | `Finance123!` | `FINANCE_APPROVER` | 查詢／審核專員與財務層級案件、讀取與驗證 Audit Log |
-| `admin@example.com` | `Admin123!` | `ADMIN` | 全部權限（含建立測試訂單、審核任意案件、驗證 Audit Log） |
+| `finance@example.com` | `Finance123!` | `FINANCE_APPROVER` | 查詢／審核專員與財務層級案件、執行 `FAILED_MANUAL_REVIEW` 人工結案、檢視金流交易紀錄、讀取與驗證 Audit Log |
+| `admin@example.com` | `Admin123!` | `ADMIN` | 全部權限（含建立測試訂單、`/api/v1/users` 帳號管理、審核任意案件、`FAILED_MANUAL_REVIEW` 人工結案、驗證 Audit Log） |
 | `auditor@example.com` | `Auditor123!` | `AUDITOR` | 唯讀檢視待審核清單與驗證 Audit Log（**無法**送出決策） |
 
 ### 2.2 內建示範訂單（歸屬 `U-DEMO-CUSTOMER`）
@@ -151,6 +151,28 @@ Invoke-RestMethod http://localhost:3000/readyz
    - **不會**出現在「待審核案件」清單。
    - Workflow 直接由 `EVALUATING_ELIGIBILITY` → `REFUND_EXECUTING` → **`REFUNDED`**。
    - `ORD-2026-002` 狀態自動更新為 `REFUNDED`。
+
+### 案例 E：異常案件檢視與財務人工結案（`FAILED_MANUAL_REVIEW`）
+
+1. 以 `finance@example.com` / `Finance123!`（或 `admin@example.com` / `Admin123!`）登入 `/ops`。
+2. 在「**案件查詢與異常人工處理**」區塊確認篩選器為 `FAILED_MANUAL_REVIEW`，點擊「**重新整理案件**」。
+3. 點擊任一異常案件的「**檢視詳情**」，在案件詳情卡片下方的「**金流交易紀錄**」確認 `Idempotency Key`、狀態、嘗試次數與失敗原因。
+4. 依實際線下處理結果執行人工結案（或呼叫 `POST /api/v1/cases/{case_id}/manual-resolution` 搭配 `Idempotency-Key`）：
+   - **人工標記已退（`MARK_REFUNDED`）**：點擊「人工標記已退」並輸入必填的線下退款／匯款憑證編號（`manual_reference`）與選填備註 → 案件轉為 `REFUNDED`，訂單可退餘額原子扣減一次，並 best-effort 推播 LINE 通知顧客（若該案已有 `SUCCEEDED` 金流交易會回傳 `409 Conflict`）。
+   - **駁回結案（`CLOSE_REJECTED`）**：點擊「駁回結案」並輸入必填駁回原因（`note`）→ 案件轉為 `HUMAN_REJECTED`，訂單可退餘額維持不變。
+5. 點擊「**驗證 Audit Hash-Chain**」，確認 `MANUAL_REVIEW_CASE_RESOLVED` 稽核紀錄已寫入且 `valid: true`。
+
+### 案例 F：管理員帳號管理與 `bootstrap-admin` CLI
+
+1. 以 `admin@example.com` / `Admin123!` 登入 `/ops`，在「**帳號管理 (User Management · ADMIN)**」區塊測試：
+   - 新增一組 `REFUND_REVIEWER` 帳號（密碼至少 12 字元）。
+   - 變更該帳號角色或點擊「停用」→ 既有 JWT 會立即失效（角色不符回 `401`、停用回 `403`）。
+   - 嘗試停用或降級目前登入的 `ADMIN` 帳號 → 後端會回傳 `409 Conflict` 防止自鎖（Repository 層亦保護最後一位活躍 `ADMIN`）。
+2. 本地檢視 CLI 參數說明：
+   ```bash
+   cargo run -p api -- bootstrap-admin --help
+   ```
+   （支援 `--email`、`--role`、`--password-stdin`、`--password-env <VAR>`、`--update-existing`；禁止使用明文 `--password` 參數。）
 
 ---
 

@@ -148,6 +148,20 @@ printf '%s\n' '<STRONG_PASSWORD_12_PLUS_CHARS>' | \
 
 首位 `ADMIN` 建立後，可直接登入 `/ops` 的「帳號管理」區塊，或呼叫 `POST /api/v1/users`、`PATCH /api/v1/users/{user_id}` 建立與管理 `REFUND_REVIEWER`、`FINANCE_APPROVER`、`AUDITOR`、`CUSTOMER_SUPPORT` 與 `SERVICE_ACCOUNT` 帳號（系統會強制阻擋停用或降級最後一位活躍 `ADMIN`）。
 
+### 異常案件查詢與財務人工結案（`FAILED_MANUAL_REVIEW`）
+
+當案件遭遇金流永久拒絕（`HardDeclined`）、逾時對帳次數耗盡，或升級人工審核（`EscalatedApproval`）逾時時，會進入終止狀態 `FAILED_MANUAL_REVIEW`。財務或管理員可透過 `/ops` 的「案件查詢與異常人工處理」面板（及案件詳情中的「金流交易紀錄」）或以下 API 完成閉環處置：
+
+- `GET /api/v1/cases?status=FAILED_MANUAL_REVIEW`：篩選異常案件（支援 `customer_line_id`、`limit`、`offset`；需 `REFUND_REVIEWER` / `FINANCE_APPROVER` / `AUDITOR` / `ADMIN`）。
+- `GET /api/v1/cases/{case_id}/transactions`：檢視該案件所有金流交易嘗試、冪等鍵、失敗原因與對帳時間。
+- `POST /api/v1/cases/{case_id}/manual-resolution`（需 `FINANCE_APPROVER` / `ADMIN` 角色、Maker-Checker 檢核與 `Idempotency-Key` Header）：
+  - `MARK_REFUNDED`：線下完成退款後結案，必填 `manual_reference`（匯款／憑證編號），於單一 DB 交易內原子扣減訂單可退餘額並寫入稽核鏈。
+  - `CLOSE_REJECTED`：人工覆核後駁回結案，必填 `note`（駁回原因），不扣減訂單可退餘額。
+  - 預設會在交易提交後以 best-effort 方式推播 LINE 通知顧客（可設 `notify_customer: false` 關閉）；通知失敗不會回滾已提交結算。
+
+> [!NOTE]
+> 為防止重複退款，`FAILED_MANUAL_REVIEW` 仍維持在自動化狀態機的終止狀態（不接受自動化 `settle_succeeded_refund`／`execute_refund` 路徑，亦不會讓後續 LINE 新訊息誤導回已結束的 Workflow）；若該案件已存在 `SUCCEEDED` 的金流交易，人工結案端點會回傳 `409 Conflict`。
+
 ### 資料庫備份與還原
 
 ```bash

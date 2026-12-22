@@ -23,7 +23,7 @@ flowchart LR
 | **1. LLM Agent** | [crates/agent](file:///d:/sol/zeamtechz/agent/crates/agent/src/service.rs) | 理解客戶意圖、多輪補問缺件、呼叫唯讀工具查詢訂單與規則 | **嚴禁**呼叫任何寫入型工具（撥款、改單、核准）；強制鎖定當前客戶 `customer_line_id` 防 IDOR |
 | **2. Workflow Engine** | [crates/workflows](file:///d:/sol/zeamtechz/agent/crates/workflows/src/refund_workflow.rs), [crates/worker](file:///d:/sol/zeamtechz/agent/crates/worker/src/main.rs) | 管理長生命週期進度、Signal/Update 停等人工審核、SLA 計時升級、重試與先對帳後重試 | Workflow 內保持**完全決定性**（無隨機 UUID／系統時間），所有 I/O 皆透過 Activities |
 | **3. Business API** | [crates/domain](file:///d:/sol/zeamtechz/agent/crates/domain/src/policy.rs), [crates/infrastructure](file:///d:/sol/zeamtechz/agent/crates/infrastructure/src/), [crates/api](file:///d:/sol/zeamtechz/agent/crates/api/src/lib.rs) | LINE HMAC 驗簽與去重、決定性資格與送審門檻、JWT/RBAC、Maker-Checker、多層冪等鎖與 Hash-Chain 稽核 | 不依賴 LLM 判斷資格或授權；永遠先建 `Pending` 帳務紀錄再打外部金流 |
-| **4. Human Reviewer** | [approvals.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/approvals.rs), [ops.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/ops.rs) | 確認「已出貨／高額／異常頻次」案件原因與影響，執行核准、拒絕或要求補件 | 不可核准自己發起的案件（Maker-Checker）；先送達 Temporal Update 再落庫避免 Split-Brain |
+| **4. Human Reviewer** | [approvals.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/approvals.rs), [manual_review.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/manual_review.rs), [users.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/users.rs), [ops.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/ops.rs) | 確認「已出貨／高額／異常頻次」案件原因與影響，執行核准、拒絕或要求補件；財務／管理員處置 `FAILED_MANUAL_REVIEW` 異常案件；`ADMIN` 管理內部帳號 | 不可核准或人工結案自己發起的案件（Maker-Checker）；先送達 Temporal Update 再落庫避免 Split-Brain；禁止停用／降級最後一位活躍 `ADMIN` |
 
 ---
 
@@ -63,6 +63,7 @@ flowchart LR
 ### 37–45｜人工審核：送審門檻與決策紀錄
 - 對應實作：[handlers/approvals.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/approvals.rs)、[handlers/ops.rs](file:///d:/sol/zeamtechz/agent/crates/api/src/handlers/ops.rs)、[audit.rs](file:///d:/sol/zeamtechz/agent/crates/infrastructure/src/audit.rs)。
 - `/ops` 另提供受 RBAC 保護的 **Orders Management（訂單查詢與建立）** 面板：具備訂單讀取權限的角色可依 `customer_line_id` 查詢訂單；`ADMIN` / `AUDITOR` / `FINANCE_APPROVER` 可從稽核紀錄（`LINE_MESSAGE_RECEIVED` / `LINE_USER_FOLLOWED`）自動收錄並帶入最近互動的 LINE `userId`；`ADMIN` / `SERVICE_ACCOUNT` 可透過 `POST /api/v1/orders` 建立測試訂單。
+- `/ops` 亦整合 **Cases & Manual Review（案件查詢與異常人工處理）** 與 `ADMIN` 專屬 **User Management（帳號管理）** 面板，分別對應 `GET /api/v1/cases`、`GET /api/v1/cases/{case_id}/transactions`、`POST /api/v1/cases/{case_id}/manual-resolution` 與 `GET/POST/PATCH /api/v1/users`；生產環境初始 `ADMIN` 可透過 `refund-api bootstrap-admin` 建立。
 - 支援三種人工決策：
   - `APPROVE`：喚醒 Temporal Workflow 進入撥款執行。
   - `REJECT`：結束 Workflow 並通知用戶。
@@ -107,6 +108,7 @@ sequenceDiagram
 | LLM 服務短暫 503／逾時 | Temporal Workflow 保留先前 `history` 狀態 | Temporal 依 `RetryPolicy` 自動重試 `analyze_customer_message` |
 | 客戶遲未補件 / 審核員逾時未簽 | Durable Timer 持續存於 Temporal | 補件逾時結案 `Expired`；審核逾時觸發 `EscalatedApproval` 並持續等待 |
 | 金流撥款逾時（結果未知） | `refund_transactions` 為 `UnknownTimeout` | 強制執行 `reconcile_refund_payment` 查明後才決定結案或沿用原 Key 重試 |
+| 金流拒退／對帳次數耗盡／升級審核逾時 | `RefundCase` 標記為 `FailedManualReview` | 財務或管理員於 `/ops` 或 `POST /api/v1/cases/{case_id}/manual-resolution` 檢視交易紀錄後，執行 `MARK_REFUNDED`（原子扣帳）或 `CLOSE_REJECTED`（不扣帳），寫入稽核鏈並 best-effort 推播 LINE |
 
 ---
 
