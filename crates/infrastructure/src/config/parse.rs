@@ -6,8 +6,53 @@ use secrecy::SecretString;
 use super::types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES,
     DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
-    LogFormat, LogRotation, OperationalEndpointsConfig, PaymentGatewayKind,
+    LogFormat, LogRotation, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
+
+pub(super) fn parse_trusted_proxy_cidrs<F>(get: &F) -> Result<Vec<TrustedProxyCidr>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_or_default(get, "TRUSTED_PROXY_CIDRS", "")
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(TrustedProxyCidr::parse)
+        .collect()
+}
+
+pub(super) struct LlmTuning {
+    pub(super) call_timeout_secs: u64,
+    pub(super) max_tokens: Option<u64>,
+    pub(super) max_history_turns: usize,
+    pub(super) max_turn_chars: usize,
+    pub(super) fallback_provider: Option<LlmProviderKind>,
+}
+
+pub(super) fn parse_llm_tuning<F>(get: &F) -> Result<LlmTuning, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    Ok(LlmTuning {
+        call_timeout_secs: parse_u64_env(
+            get,
+            "LLM_CALL_TIMEOUT_SECS",
+            super::types::DEFAULT_LLM_CALL_TIMEOUT_SECS,
+        )?,
+        max_tokens: parse_optional_u64_env(get, "LLM_MAX_TOKENS")?,
+        max_history_turns: parse_usize_env(
+            get,
+            "LLM_MAX_HISTORY_TURNS",
+            super::types::DEFAULT_LLM_MAX_HISTORY_TURNS,
+        )?,
+        max_turn_chars: parse_usize_env(
+            get,
+            "LLM_MAX_TURN_CHARS",
+            super::types::DEFAULT_LLM_MAX_TURN_CHARS,
+        )?,
+        fallback_provider: parse_optional_llm_provider(get, "LLM_FALLBACK_PROVIDER")?,
+    })
+}
 
 pub(super) fn parse_cors_origins<F>(get: &F, app_env: AppEnvironment) -> Vec<String>
 where

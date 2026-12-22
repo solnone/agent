@@ -42,9 +42,12 @@ pub use auth::{
 };
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
-    DEFAULT_LOG_MAX_FILES, DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat,
-    LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_TOKENS, MIN_LLM_CALL_TIMEOUT_SECS,
-    MIN_LLM_MAX_TOKENS, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
+    DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
+    MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
+    MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
+    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, OperationalEndpointsConfig, PaymentGatewayKind,
+    TrustedProxyCidr,
 };
 pub use db::{
     DatabaseConnection, build_connect_options, connect_database, connect_database_url,

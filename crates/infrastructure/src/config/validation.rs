@@ -12,8 +12,10 @@ use super::{
     AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
     types::{
         AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
-        LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_TOKENS, MIN_LLM_CALL_TIMEOUT_SECS,
-        MIN_LLM_MAX_TOKENS, MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
+        LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
+        MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
+        MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MIN_SESSION_LOCK_TIMEOUT_MS,
+        PaymentGatewayKind,
     },
 };
 
@@ -23,12 +25,7 @@ impl AppConfig {
         validate_refund_policy(&self.refund_policy)?;
         validate_db_pool(&self.db_pool)?;
         validate_log_file(&self.log_file)?;
-        validate_llm_config(
-            self.llm_provider,
-            self.llm_call_timeout_secs,
-            self.llm_max_tokens,
-            self.llm_fallback_provider,
-        )?;
+        self.validate_llm_config()?;
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
         {
@@ -120,6 +117,52 @@ impl AppConfig {
             self.validate_production()?;
         }
 
+        Ok(())
+    }
+
+    fn validate_llm_config(&self) -> Result<(), ConfigError> {
+        if !(MIN_LLM_CALL_TIMEOUT_SECS..=MAX_LLM_CALL_TIMEOUT_SECS)
+            .contains(&self.llm_call_timeout_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "LLM_CALL_TIMEOUT_SECS",
+                reason: format!(
+                    "must be between {MIN_LLM_CALL_TIMEOUT_SECS} and {MAX_LLM_CALL_TIMEOUT_SECS}"
+                ),
+            });
+        }
+        if let Some(max_tokens) = self.llm_max_tokens
+            && !(MIN_LLM_MAX_TOKENS..=MAX_LLM_MAX_TOKENS).contains(&max_tokens)
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "LLM_MAX_TOKENS",
+                reason: format!("must be between {MIN_LLM_MAX_TOKENS} and {MAX_LLM_MAX_TOKENS}"),
+            });
+        }
+        if !(MIN_LLM_MAX_HISTORY_TURNS..=MAX_LLM_MAX_HISTORY_TURNS)
+            .contains(&self.llm_max_history_turns)
+        {
+            return Err(ConfigError::InvalidValue {
+                key: "LLM_MAX_HISTORY_TURNS",
+                reason: format!(
+                    "must be between {MIN_LLM_MAX_HISTORY_TURNS} and {MAX_LLM_MAX_HISTORY_TURNS}"
+                ),
+            });
+        }
+        if !(MIN_LLM_MAX_TURN_CHARS..=MAX_LLM_MAX_TURN_CHARS).contains(&self.llm_max_turn_chars) {
+            return Err(ConfigError::InvalidValue {
+                key: "LLM_MAX_TURN_CHARS",
+                reason: format!(
+                    "must be between {MIN_LLM_MAX_TURN_CHARS} and {MAX_LLM_MAX_TURN_CHARS}"
+                ),
+            });
+        }
+        if self.llm_fallback_provider == Some(self.llm_provider) {
+            return Err(ConfigError::InvalidValue {
+                key: "LLM_FALLBACK_PROVIDER",
+                reason: "must differ from LLM_PROVIDER".to_owned(),
+            });
+        }
         Ok(())
     }
 
@@ -283,37 +326,6 @@ fn validate_log_file(log_file: &LogFileConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidValue {
             key: "LOG_MAX_FILES",
             reason: "must be greater than 0 when specified (use None for unlimited)".to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_llm_config(
-    llm_provider: LlmProviderKind,
-    llm_call_timeout_secs: u64,
-    llm_max_tokens: Option<u64>,
-    llm_fallback_provider: Option<LlmProviderKind>,
-) -> Result<(), ConfigError> {
-    if !(MIN_LLM_CALL_TIMEOUT_SECS..=MAX_LLM_CALL_TIMEOUT_SECS).contains(&llm_call_timeout_secs) {
-        return Err(ConfigError::InvalidValue {
-            key: "LLM_CALL_TIMEOUT_SECS",
-            reason: format!(
-                "must be between {MIN_LLM_CALL_TIMEOUT_SECS} and {MAX_LLM_CALL_TIMEOUT_SECS}"
-            ),
-        });
-    }
-    if let Some(max_tokens) = llm_max_tokens
-        && !(MIN_LLM_MAX_TOKENS..=MAX_LLM_MAX_TOKENS).contains(&max_tokens)
-    {
-        return Err(ConfigError::InvalidValue {
-            key: "LLM_MAX_TOKENS",
-            reason: format!("must be between {MIN_LLM_MAX_TOKENS} and {MAX_LLM_MAX_TOKENS}"),
-        });
-    }
-    if llm_fallback_provider == Some(llm_provider) {
-        return Err(ConfigError::InvalidValue {
-            key: "LLM_FALLBACK_PROVIDER",
-            reason: "must differ from LLM_PROVIDER".to_owned(),
         });
     }
     Ok(())

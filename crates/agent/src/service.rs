@@ -28,8 +28,8 @@ use tracing::warn;
 use crate::{
     error::AgentError,
     guardrails::{
-        SYSTEM_PREAMBLE, detect_prompt_injection, sanitize_agent_decision,
-        wrap_untrusted_customer_prompt,
+        MAX_HISTORY_TURNS, MAX_TURN_CHARS, SYSTEM_PREAMBLE, detect_prompt_injection,
+        sanitize_agent_decision, wrap_untrusted_customer_prompt_with_limits,
     },
     intent::{
         AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
@@ -42,12 +42,16 @@ pub use crate::mock_agent::MockRefundAgent;
 
 const MAX_TOOL_TURNS: usize = 4;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
+const DEFAULT_FAILOVER_BREAKER_THRESHOLD: u32 = 3;
+const DEFAULT_FAILOVER_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 
 struct ModelMetadata {
     provider: &'static str,
     model_name: String,
     call_timeout: Duration,
     max_tokens: Option<u64>,
+    max_history_turns: usize,
+    max_turn_chars: usize,
 }
 
 impl ModelMetadata {
@@ -57,6 +61,8 @@ impl ModelMetadata {
             model_name: model_name.to_owned(),
             call_timeout: Duration::from_secs(DEFAULT_LLM_CALL_TIMEOUT_SECS),
             max_tokens: None,
+            max_history_turns: MAX_HISTORY_TURNS,
+            max_turn_chars: MAX_TURN_CHARS,
         }
     }
 }
@@ -144,6 +150,14 @@ impl RigRefundAgent {
     #[must_use]
     pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
         self.meta.max_tokens = max_tokens;
+        self
+    }
+
+    /// Overrides the maximum historical turns and per-turn character cap forwarded in prompts.
+    #[must_use]
+    pub fn with_context_limits(mut self, max_history_turns: usize, max_turn_chars: usize) -> Self {
+        self.meta.max_history_turns = max_history_turns.max(1);
+        self.meta.max_turn_chars = max_turn_chars.max(1);
         self
     }
 
@@ -248,7 +262,12 @@ impl RefundAgent for RigRefundAgent {
             &self.policy,
         );
 
-        let wrapped_prompt = wrap_untrusted_customer_prompt(&input.history, &input.latest_message);
+        let wrapped_prompt = wrap_untrusted_customer_prompt_with_limits(
+            &input.history,
+            &input.latest_message,
+            self.meta.max_history_turns,
+            self.meta.max_turn_chars,
+        );
         let mut messages: Vec<Message> = vec![Message::user(wrapped_prompt)];
 
         let decision = sanitize_agent_decision(
@@ -505,13 +524,22 @@ fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
     }
 }
 
+#[derive(Debug, Default)]
+struct CircuitBreakerState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
 /// Composite `RefundAgent` that fails over to a secondary provider on transient
-/// [`AgentError::Provider`] failures (timeouts, 5xx, rate limits).
+/// [`AgentError::Provider`] failures (timeouts, 5xx, rate limits) with a cooldown circuit breaker.
 pub struct FallbackRefundAgent {
     primary: Arc<dyn RefundAgent>,
     fallback: Arc<dyn RefundAgent>,
     primary_name: &'static str,
     fallback_name: &'static str,
+    breaker_threshold: u32,
+    breaker_cooldown: Duration,
+    breaker: std::sync::Mutex<CircuitBreakerState>,
 }
 
 impl FallbackRefundAgent {
@@ -527,6 +555,45 @@ impl FallbackRefundAgent {
             fallback,
             primary_name,
             fallback_name,
+            breaker_threshold: DEFAULT_FAILOVER_BREAKER_THRESHOLD,
+            breaker_cooldown: DEFAULT_FAILOVER_BREAKER_COOLDOWN,
+            breaker: std::sync::Mutex::new(CircuitBreakerState::default()),
+        }
+    }
+
+    /// Overrides the consecutive provider-failure threshold and bypass cooldown duration.
+    #[must_use]
+    pub fn with_circuit_breaker(mut self, failure_threshold: u32, cooldown: Duration) -> Self {
+        self.breaker_threshold = failure_threshold.max(1);
+        self.breaker_cooldown = cooldown;
+        self
+    }
+
+    fn is_circuit_open(&self) -> bool {
+        self.breaker
+            .lock()
+            .ok()
+            .and_then(|guard| guard.open_until)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn record_primary_success(&self) {
+        if let Ok(mut guard) = self.breaker.lock() {
+            guard.consecutive_failures = 0;
+            guard.open_until = None;
+        }
+    }
+
+    fn record_primary_provider_failure(&self) -> bool {
+        let Ok(mut guard) = self.breaker.lock() else {
+            return false;
+        };
+        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+        if guard.consecutive_failures >= self.breaker_threshold {
+            guard.open_until = Some(Instant::now() + self.breaker_cooldown);
+            true
+        } else {
+            false
         }
     }
 }
@@ -542,13 +609,48 @@ impl RefundAgent for FallbackRefundAgent {
         input: AgentAnalysisInput,
         on_progress: Option<AgentProgressCallback>,
     ) -> Result<AgentAnalysisOutput, AgentError> {
+        if self.is_circuit_open() {
+            warn!(
+                primary = self.primary_name,
+                fallback = self.fallback_name,
+                "primary LLM circuit breaker is open; routing directly to fallback provider"
+            );
+            metrics::counter!(
+                "llm_provider_circuit_bypass_total",
+                "primary" => self.primary_name,
+                "fallback" => self.fallback_name
+            )
+            .increment(1);
+            report_progress(on_progress.as_ref(), "fallback provider (circuit open)", 0);
+            return self
+                .fallback
+                .analyze_with_progress(input, on_progress)
+                .await;
+        }
+
         match self
             .primary
             .analyze_with_progress(input.clone(), on_progress.clone())
             .await
         {
-            Ok(output) => Ok(output),
+            Ok(output) => {
+                self.record_primary_success();
+                Ok(output)
+            }
             Err(AgentError::Provider(err_msg)) => {
+                if self.record_primary_provider_failure() {
+                    warn!(
+                        primary = self.primary_name,
+                        fallback = self.fallback_name,
+                        cooldown_secs = self.breaker_cooldown.as_secs_f64(),
+                        "primary LLM circuit breaker opened"
+                    );
+                    metrics::counter!(
+                        "llm_provider_circuit_opened_total",
+                        "primary" => self.primary_name
+                    )
+                    .increment(1);
+                }
                 warn!(
                     primary = self.primary_name,
                     fallback = self.fallback_name,
@@ -596,7 +698,8 @@ fn build_provider_agent(
                     policy,
                 )
                 .with_call_timeout(call_timeout)
-                .with_max_tokens(config.llm_max_tokens),
+                .with_max_tokens(config.llm_max_tokens)
+                .with_context_limits(config.llm_max_history_turns, config.llm_max_turn_chars),
             ))
         }
         LlmProviderKind::Gemini => {
@@ -611,7 +714,8 @@ fn build_provider_agent(
                     policy,
                 )
                 .with_call_timeout(call_timeout)
-                .with_max_tokens(config.llm_max_tokens),
+                .with_max_tokens(config.llm_max_tokens)
+                .with_context_limits(config.llm_max_history_turns, config.llm_max_turn_chars),
             ))
         }
         LlmProviderKind::Sidrune => {
@@ -627,7 +731,8 @@ fn build_provider_agent(
                     policy,
                 )
                 .with_call_timeout(call_timeout)
-                .with_max_tokens(config.llm_max_tokens),
+                .with_max_tokens(config.llm_max_tokens)
+                .with_context_limits(config.llm_max_history_turns, config.llm_max_turn_chars),
             ))
         }
     }
@@ -1220,5 +1325,101 @@ mod tests {
             ),
             Err(AgentError::Configuration(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn fallback_circuit_breaker_opens_after_threshold_bypasses_primary_and_recovers_after_cooldown()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingPrimaryAgent {
+            calls: Arc<AtomicUsize>,
+            failures: usize,
+        }
+
+        #[async_trait]
+        impl RefundAgent for CountingPrimaryAgent {
+            async fn analyze(
+                &self,
+                _input: AgentAnalysisInput,
+            ) -> Result<AgentAnalysisOutput, AgentError> {
+                let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+                if idx < self.failures {
+                    return Err(AgentError::Provider("primary timeout".to_owned()));
+                }
+                Ok(AgentAnalysisOutput {
+                    decision: RefundIntentDecision::NeedClarification {
+                        missing_fields: vec!["order_no".to_owned()],
+                        reply_text: "from primary".to_owned(),
+                    },
+                    tool_calls: Vec::new(),
+                    injection_flagged: false,
+                })
+            }
+        }
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_progress: AgentProgressCallback = {
+            let recorded = Arc::clone(&recorded);
+            Arc::new(move |progress| {
+                recorded.lock().unwrap().push(progress);
+            })
+        };
+
+        let agent = FallbackRefundAgent::new(
+            Arc::new(CountingPrimaryAgent {
+                calls: Arc::clone(&primary_calls),
+                failures: 2,
+            }),
+            Arc::new(StubAgent {
+                kind: StubOutcome::OkReply("from fallback"),
+            }),
+            "sidrune",
+            "gemini",
+        )
+        .with_circuit_breaker(2, Duration::from_millis(60));
+
+        // Calls 1 & 2 hit primary, fail, and open the circuit breaker.
+        for _ in 0..2 {
+            let out = agent.analyze(sample_input()).await.unwrap();
+            assert!(matches!(
+                out.decision,
+                RefundIntentDecision::NeedClarification { ref reply_text, .. }
+                if reply_text == "from fallback"
+            ));
+        }
+        assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+
+        // Call 3 while circuit is open bypasses primary completely.
+        let bypassed = agent
+            .analyze_with_progress(sample_input(), Some(on_progress))
+            .await
+            .unwrap();
+        assert!(matches!(
+            bypassed.decision,
+            RefundIntentDecision::NeedClarification { ref reply_text, .. }
+            if reply_text == "from fallback"
+        ));
+        assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+        assert!(
+            recorded
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p.stage == "fallback provider (circuit open)")
+        );
+
+        // After cooldown elapses, call 4 probes primary, succeeds, and closes the circuit.
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        for expected_calls in [3, 4] {
+            let out = agent.analyze(sample_input()).await.unwrap();
+            assert!(matches!(
+                out.decision,
+                RefundIntentDecision::NeedClarification { ref reply_text, .. }
+                if reply_text == "from primary"
+            ));
+            assert_eq!(primary_calls.load(Ordering::Acquire), expected_calls);
+        }
     }
 }

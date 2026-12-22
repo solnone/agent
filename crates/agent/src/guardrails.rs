@@ -168,12 +168,29 @@ pub fn wrap_untrusted_customer_prompt(
     history: &[ConversationTurn],
     latest_message: &str,
 ) -> String {
+    wrap_untrusted_customer_prompt_with_limits(
+        history,
+        latest_message,
+        MAX_HISTORY_TURNS,
+        MAX_TURN_CHARS,
+    )
+}
+
+/// Same as [`wrap_untrusted_customer_prompt`] with caller-configured history and turn-length caps.
+pub fn wrap_untrusted_customer_prompt_with_limits(
+    history: &[ConversationTurn],
+    latest_message: &str,
+    max_history_turns: usize,
+    max_turn_chars: usize,
+) -> String {
+    let history_limit = max_history_turns.max(1);
+    let turn_char_limit = max_turn_chars.max(1);
     let mut prompt = String::from(
         "Analyze the following untrusted customer conversation and return RefundIntentDecision JSON.\n",
     );
 
     if !history.is_empty() {
-        let start = history.len().saturating_sub(MAX_HISTORY_TURNS);
+        let start = history.len().saturating_sub(history_limit);
         prompt.push_str("<conversation_history>\n");
         for turn in &history[start..] {
             let speaker = match turn.role {
@@ -183,7 +200,7 @@ pub fn wrap_untrusted_customer_prompt(
             let safe = if turn.role == TurnRole::Customer && detect_prompt_injection(&turn.text) {
                 REDACTED_UNSAFE_TURN.to_owned()
             } else {
-                truncate_chars(&sanitize_delimiters(&turn.text), MAX_TURN_CHARS)
+                truncate_chars(&sanitize_delimiters(&turn.text), turn_char_limit)
             };
             let _ = writeln!(prompt, "[{speaker}] {safe}");
         }
@@ -193,7 +210,7 @@ pub fn wrap_untrusted_customer_prompt(
     prompt.push_str("<customer_message>\n");
     prompt.push_str(&truncate_chars(
         &sanitize_delimiters(latest_message),
-        MAX_TURN_CHARS,
+        turn_char_limit,
     ));
     prompt.push_str("\n</customer_message>");
     prompt
@@ -440,5 +457,21 @@ mod tests {
                 reply_text: "請問退款原因是什麼呢？".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn wrap_untrusted_customer_prompt_with_limits_respects_custom_bounds() {
+        let history: Vec<ConversationTurn> = (0..5)
+            .map(|idx| ConversationTurn {
+                role: TurnRole::Customer,
+                text: format!("msg-{idx}-{}", "退".repeat(20)),
+            })
+            .collect();
+
+        let wrapped = wrap_untrusted_customer_prompt_with_limits(&history, &"款".repeat(25), 2, 10);
+        assert!(!wrapped.contains("msg-2-"));
+        assert!(wrapped.contains("msg-3-"));
+        assert!(wrapped.contains("msg-4-"));
+        assert!(wrapped.contains("..."));
     }
 }

@@ -214,6 +214,18 @@ pub const MAX_LLM_CALL_TIMEOUT_SECS: u64 = 300;
 pub const MIN_LLM_MAX_TOKENS: u64 = 128;
 /// Maximum permitted `LLM_MAX_TOKENS` output cap when configured.
 pub const MAX_LLM_MAX_TOKENS: u64 = 16_384;
+/// Default maximum number of historical turns forwarded in an LLM prompt.
+pub const DEFAULT_LLM_MAX_HISTORY_TURNS: usize = 12;
+/// Minimum permitted `LLM_MAX_HISTORY_TURNS`.
+pub const MIN_LLM_MAX_HISTORY_TURNS: usize = 1;
+/// Maximum permitted `LLM_MAX_HISTORY_TURNS`.
+pub const MAX_LLM_MAX_HISTORY_TURNS: usize = 50;
+/// Default maximum characters retained per conversation turn in an LLM prompt.
+pub const DEFAULT_LLM_MAX_TURN_CHARS: usize = 2_000;
+/// Minimum permitted `LLM_MAX_TURN_CHARS`.
+pub const MIN_LLM_MAX_TURN_CHARS: usize = 200;
+/// Maximum permitted `LLM_MAX_TURN_CHARS`.
+pub const MAX_LLM_MAX_TURN_CHARS: usize = 10_000;
 /// Default bind address for the Worker HTTP probe and Prometheus metrics endpoint.
 pub const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 

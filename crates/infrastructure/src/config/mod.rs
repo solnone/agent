@@ -15,15 +15,18 @@ use secrecy::SecretString;
 use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
-    parse_llm_provider, parse_log_file_config, parse_log_format, parse_operational_endpoints,
-    parse_optional_llm_provider, parse_optional_u64_env, parse_payment_gateway_provider,
-    parse_refund_policy, parse_u16_env, parse_u64_env, parse_worker_metrics_bind_addr,
+    parse_llm_provider, parse_llm_tuning, parse_log_file_config, parse_log_format,
+    parse_operational_endpoints, parse_payment_gateway_provider, parse_refund_policy,
+    parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
-    DEFAULT_LOG_MAX_FILES, DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat,
-    LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_TOKENS, MIN_LLM_CALL_TIMEOUT_SECS,
-    MIN_LLM_MAX_TOKENS, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
+    DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
+    MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
+    MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
+    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, OperationalEndpointsConfig, PaymentGatewayKind,
+    TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -57,6 +60,8 @@ pub struct AppConfig {
     pub sidrune_model: String,
     pub llm_call_timeout_secs: u64,
     pub llm_max_tokens: Option<u64>,
+    pub llm_max_history_turns: usize,
+    pub llm_max_turn_chars: usize,
     pub llm_fallback_provider: Option<LlmProviderKind>,
     pub payment_gateway_provider: PaymentGatewayKind,
     pub payment_gateway_base_url: Option<String>,
@@ -93,6 +98,7 @@ impl AppConfig {
         F: Fn(&str) -> Option<String>,
     {
         let app_env = parse_app_env(&get)?;
+        let llm_tuning = parse_llm_tuning(&get)?;
         let config = Self {
             app_env,
             database_url: SecretString::from(env_or_default(
@@ -146,13 +152,11 @@ impl AppConfig {
                 "https://global.sidrune.ai/v1",
             ),
             sidrune_model: env_or_default(&get, "SIDRUNE_MODEL", "gpt-5.4-mini"),
-            llm_call_timeout_secs: parse_u64_env(
-                &get,
-                "LLM_CALL_TIMEOUT_SECS",
-                DEFAULT_LLM_CALL_TIMEOUT_SECS,
-            )?,
-            llm_max_tokens: parse_optional_u64_env(&get, "LLM_MAX_TOKENS")?,
-            llm_fallback_provider: parse_optional_llm_provider(&get, "LLM_FALLBACK_PROVIDER")?,
+            llm_call_timeout_secs: llm_tuning.call_timeout_secs,
+            llm_max_tokens: llm_tuning.max_tokens,
+            llm_max_history_turns: llm_tuning.max_history_turns,
+            llm_max_turn_chars: llm_tuning.max_turn_chars,
+            llm_fallback_provider: llm_tuning.fallback_provider,
             payment_gateway_provider: parse_payment_gateway_provider(&get)?,
             payment_gateway_base_url: env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL"),
             payment_gateway_api_key: env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY")
@@ -181,12 +185,7 @@ impl AppConfig {
             operational_endpoints: parse_operational_endpoints(&get, app_env)?,
             refund_policy: parse_refund_policy(&get)?,
             cors_allowed_origins: parse_cors_origins(&get, app_env),
-            trusted_proxy_cidrs: env_or_default(&get, "TRUSTED_PROXY_CIDRS", "")
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(TrustedProxyCidr::parse)
-                .collect::<Result<Vec<_>, _>>()?,
+            trusted_proxy_cidrs: parse_trusted_proxy_cidrs(&get)?,
             log_format: parse_log_format(&get)?,
             log_file: parse_log_file_config(&get)?,
         };

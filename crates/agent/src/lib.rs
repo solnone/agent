@@ -13,7 +13,7 @@ pub mod tools;
 pub use error::AgentError;
 pub use guardrails::{
     SYSTEM_PREAMBLE, detect_prompt_injection, sanitize_agent_decision,
-    wrap_untrusted_customer_prompt,
+    wrap_untrusted_customer_prompt, wrap_untrusted_customer_prompt_with_limits,
 };
 pub use intent::{
     AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,

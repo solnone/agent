@@ -880,3 +880,50 @@ fn llm_fallback_provider_validates_distinct_and_production_invariants() {
     prod_cfg.gemini_api_key = Some(SecretString::from("gemini-prod-key"));
     assert!(prod_cfg.validate().is_ok());
 }
+
+#[test]
+fn llm_context_window_bounds_default_and_validate() {
+    let default_cfg = default_test_config();
+    assert_eq!(
+        default_cfg.llm_max_history_turns,
+        DEFAULT_LLM_MAX_HISTORY_TURNS
+    );
+    assert_eq!(default_cfg.llm_max_turn_chars, DEFAULT_LLM_MAX_TURN_CHARS);
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "LLM_MAX_HISTORY_TURNS" => Some("6".to_owned()),
+        "LLM_MAX_TURN_CHARS" => Some("800".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.llm_max_history_turns, 6);
+    assert_eq!(custom_cfg.llm_max_turn_chars, 800);
+
+    for bad in ["0", "51", "abc"] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "LLM_MAX_HISTORY_TURNS" => Some(bad.to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            err,
+            Err(ConfigError::InvalidValue {
+                key: "LLM_MAX_HISTORY_TURNS",
+                ..
+            })
+        ));
+    }
+
+    for bad in ["199", "10001", "abc"] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "LLM_MAX_TURN_CHARS" => Some(bad.to_owned()),
+            _ => None,
+        });
+        assert!(matches!(
+            err,
+            Err(ConfigError::InvalidValue {
+                key: "LLM_MAX_TURN_CHARS",
+                ..
+            })
+        ));
+    }
+}
