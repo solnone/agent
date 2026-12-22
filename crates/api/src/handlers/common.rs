@@ -2,10 +2,14 @@
 
 use std::str::FromStr;
 
-use domain::{ActorType, Currency, Money, NewAuditLog, Order, RefundCase, UserRole};
+use domain::{ActorType, Currency, DomainError, Money, NewAuditLog, Order, RefundCase, UserRole};
+use infrastructure::PasswordService;
+use secrecy::SecretString;
 use uuid::Uuid;
 
 use crate::{error::ApiError, state::AppState};
+
+pub const ADMIN_ONLY_ROLES: &[UserRole] = &[UserRole::Admin];
 
 pub const ORDER_READ_ROLES: &[UserRole] = &[
     UserRole::CustomerSupport,
@@ -100,4 +104,12 @@ pub async fn append_audit_logged(state: &AppState, entry: NewAuditLog) {
     if let Err(err) = state.audit_logs.append(entry).await {
         tracing::warn!(%action, %trace_id, error = %err, "failed to append audit log entry");
     }
+}
+
+pub async fn hash_password_blocking(password: SecretString) -> Result<String, DomainError> {
+    tokio::task::spawn_blocking(move || PasswordService::hash_password(&password))
+        .await
+        .map_err(|err| {
+            DomainError::Infrastructure(format!("password hashing task failed: {err}"))
+        })?
 }

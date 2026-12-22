@@ -36,6 +36,15 @@
   }
 
   const canCreateOrders = (role) => role === "ADMIN" || role === "SERVICE_ACCOUNT";
+  const canManageUsers = (role) => role === "ADMIN";
+  const USER_ROLES = [
+    "CUSTOMER_SUPPORT",
+    "REFUND_REVIEWER",
+    "FINANCE_APPROVER",
+    "AUDITOR",
+    "ADMIN",
+    "SERVICE_ACCOUNT",
+  ];
   const canReadAuditLogs = (role) =>
     role === "ADMIN" || role === "AUDITOR" || role === "FINANCE_APPROVER";
   const canReadApprovals = (role) =>
@@ -122,11 +131,17 @@
     const statusEl = document.getElementById("authStatus");
     const logoutBtn = document.getElementById("logoutBtn");
     const createSection = document.getElementById("createOrderSection");
+    const userOpsCard = document.getElementById("userOpsCard");
     const roleHint = document.getElementById("orderRoleHint");
 
     if (currentUserRole) {
       statusEl.textContent = `已登入 (${currentUserRole})`;
       logoutBtn.classList.remove("hidden");
+      if (canManageUsers(currentUserRole)) {
+        userOpsCard?.classList.remove("hidden");
+      } else {
+        userOpsCard?.classList.add("hidden");
+      }
       if (canCreateOrders(currentUserRole)) {
         createSection?.classList.remove("hidden");
         if (roleHint) {
@@ -144,6 +159,7 @@
       statusEl.textContent = "尚未登入";
       logoutBtn.classList.add("hidden");
       createSection?.classList.add("hidden");
+      userOpsCard?.classList.add("hidden");
       if (roleHint) {
         roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
       }
@@ -176,6 +192,9 @@
     if (canReadAuditLogs(data.role)) {
       tasks.push(loadRecentLineCustomers());
     }
+    if (canManageUsers(data.role)) {
+      tasks.push(loadUsers());
+    }
     await Promise.all(tasks);
   }
 
@@ -203,6 +222,11 @@
     if (orderRows) {
       orderRows.innerHTML =
         '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
+    }
+    const userRows = document.getElementById("userRows");
+    if (userRows) {
+      userRows.innerHTML =
+        '<tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
     }
     out(data ?? { status });
   }
@@ -593,6 +617,98 @@
     }
   }
 
+  async function loadUsers() {
+    const tbody = document.getElementById("userRows");
+    if (!tbody || !jwtToken || !canManageUsers(currentUserRole)) return;
+    const { ok, data } = await fetchJson("/api/v1/users", { headers: authHeaders() });
+    if (!ok || !Array.isArray(data)) {
+      out(data);
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">載入帳號失敗</td></tr>';
+      return;
+    }
+    if (data.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無帳號</td></tr>';
+      return;
+    }
+    tbody.innerHTML = data
+      .map((u) => {
+        const id = escapeHtml(u.id);
+        const options = USER_ROLES.map(
+          (role) =>
+            `<option value="${role}"${u.role === role ? " selected" : ""}>${role}</option>`
+        ).join("");
+        const statusBadge = u.is_active
+          ? '<span class="badge low">ACTIVE</span>'
+          : '<span class="badge critical">DISABLED</span>';
+        const toggleLabel = u.is_active ? "停用" : "啟用";
+        const toggleCls = u.is_active ? "reject" : "approve";
+        return `
+        <tr>
+          <td><strong>${escapeHtml(u.email)}</strong></td>
+          <td class="row">
+            <select data-user-role-select="${id}">${options}</select>
+            <button type="button" class="secondary" data-action="update-user-role" data-user-id="${id}">儲存角色</button>
+          </td>
+          <td>${statusBadge}</td>
+          <td>
+            <div class="muted">${escapeHtml(u.created_at)}</div>
+            <div class="muted">${escapeHtml(u.updated_at)}</div>
+          </td>
+          <td class="row">
+            <button type="button" class="${toggleCls}" data-action="toggle-user-active" data-user-id="${id}" data-next-active="${u.is_active ? "false" : "true"}">${toggleLabel}</button>
+            <button type="button" class="info" data-action="reset-user-password" data-user-id="${id}">重設密碼</button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function createUser() {
+    if (!jwtToken || !canManageUsers(currentUserRole)) {
+      out("請先以 ADMIN 角色登入");
+      return;
+    }
+    const emailEl = document.getElementById("newUserEmail");
+    const passwordEl = document.getElementById("newUserPassword");
+    const roleEl = document.getElementById("newUserRole");
+    const email = emailEl ? emailEl.value.trim() : "";
+    const password = passwordEl ? passwordEl.value : "";
+    const role = roleEl ? roleEl.value : "REFUND_REVIEWER";
+
+    if (!email) {
+      out("請填寫新帳號 Email");
+      return;
+    }
+    if (password.length < 12) {
+      out("密碼長度至少需 12 個字元");
+      return;
+    }
+
+    const { ok, data } = await fetchJson("/api/v1/users", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify({ email, password, role }),
+    });
+    out(data);
+    if (ok) {
+      if (emailEl) emailEl.value = "";
+      if (passwordEl) passwordEl.value = "";
+      await loadUsers();
+    }
+  }
+
+  async function patchUser(userId, payload) {
+    const { ok, data } = await fetchJson(`/api/v1/users/${encodeURIComponent(userId)}`, {
+      method: "PATCH",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    out(data);
+    if (ok) {
+      await loadUsers();
+    }
+  }
+
   async function verifyAudit() {
     const res = await fetch("/api/v1/audit-logs/verify", {
       headers: { Authorization: `Bearer ${jwtToken}` },
@@ -613,6 +729,8 @@
       .getElementById("loadCustomerOrdersBtn")
       ?.addEventListener("click", loadCustomerOrders);
     document.getElementById("createOrderBtn")?.addEventListener("click", createOrder);
+    document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
+    document.getElementById("createUserBtn")?.addEventListener("click", createUser);
     document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
       const val = event.target.value;
       if (val) {
@@ -637,6 +755,24 @@
         inspectCase(target.dataset.caseId, target.dataset.taskId);
       } else if (action === "decide" && target.dataset.taskId && target.dataset.decision) {
         decide(target.dataset.taskId, target.dataset.decision);
+      } else if (action === "update-user-role" && target.dataset.userId) {
+        const userId = target.dataset.userId;
+        const select = Array.from(document.querySelectorAll("select[data-user-role-select]")).find(
+          (el) => el.dataset.userRoleSelect === userId
+        );
+        if (select) {
+          patchUser(userId, { role: select.value });
+        }
+      } else if (action === "toggle-user-active" && target.dataset.userId) {
+        patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" });
+      } else if (action === "reset-user-password" && target.dataset.userId) {
+        const nextPassword = prompt("請輸入新密碼（至少 12 個字元）:");
+        if (nextPassword === null) return;
+        if (nextPassword.length < 12) {
+          out("密碼長度至少需 12 個字元");
+          return;
+        }
+        patchUser(target.dataset.userId, { password: nextPassword });
       }
     });
   });

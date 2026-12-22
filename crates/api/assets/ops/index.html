@@ -111,6 +111,42 @@
       </table>
     </div>
 
+    <div class="card hidden" id="userOpsCard">
+      <div class="row space-between mb-10">
+        <h2>帳號管理 (User Management · ADMIN)</h2>
+        <button id="refreshUsersBtn" type="button" class="secondary">重新整理帳號</button>
+      </div>
+      <div class="order-create-box">
+        <div class="row">
+          <input id="newUserEmail" type="email" placeholder="新帳號 Email" />
+          <input id="newUserPassword" type="password" placeholder="密碼 (至少 12 字元)" />
+          <select id="newUserRole">
+            <option value="REFUND_REVIEWER" selected>REFUND_REVIEWER</option>
+            <option value="FINANCE_APPROVER">FINANCE_APPROVER</option>
+            <option value="AUDITOR">AUDITOR</option>
+            <option value="CUSTOMER_SUPPORT">CUSTOMER_SUPPORT</option>
+            <option value="ADMIN">ADMIN</option>
+            <option value="SERVICE_ACCOUNT">SERVICE_ACCOUNT</option>
+          </select>
+          <button id="createUserBtn" type="button" class="approve">建立帳號</button>
+        </div>
+      </div>
+      <table class="mt-10">
+        <thead>
+          <tr>
+            <th>Email</th>
+            <th>角色</th>
+            <th>狀態</th>
+            <th>建立 / 更新時間</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="userRows">
+          <tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>
+        </tbody>
+      </table>
+    </div>
+
     __SIMULATOR_SECTION__
 
     <div class="card">

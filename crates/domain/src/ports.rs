@@ -73,17 +73,27 @@ pub enum IdempotencyBeginResult {
     },
 }
 
+/// Partial update fields for modifying an internal user account.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateUserCommand {
+    pub role: Option<UserRole>,
+    pub is_active: Option<bool>,
+    pub password_hash: Option<String>,
+}
+
 /// Persistence port for internal user accounts.
 #[async_trait]
 pub trait UserRepository: Send + Sync {
     async fn find_by_email(&self, email: &str) -> Result<Option<User>, DomainError>;
     async fn find_by_id(&self, id: Uuid) -> Result<Option<User>, DomainError>;
+    async fn list(&self, limit: u64, offset: u64) -> Result<Vec<User>, DomainError>;
     async fn create(
         &self,
         email: &str,
         password_hash: &str,
         role: UserRole,
     ) -> Result<User, DomainError>;
+    async fn update(&self, id: Uuid, patch: UpdateUserCommand) -> Result<User, DomainError>;
 }
 
 /// Persistence port for customer orders.

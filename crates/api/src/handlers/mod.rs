@@ -8,4 +8,5 @@ pub mod health;
 pub mod ops;
 pub mod orders;
 pub mod refunds;
+pub mod users;
 pub mod webhooks;

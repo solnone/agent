@@ -25,9 +25,27 @@ use workflows::connect_temporal_client;
 
 const BACKGROUND_GC_INTERVAL_SECS: u64 = 900;
 const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
+const ROOT_USAGE: &str = "\
+Usage:
+  refund-api                                   Start the Business API HTTP server
+  refund-api bootstrap-admin [options]         Create or update the initial ADMIN account
+  refund-api --help                            Print this help message
+";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut args = std::env::args().skip(1);
+    if let Some(first) = args.next() {
+        return match first.as_str() {
+            "bootstrap-admin" => api::bootstrap::run_bootstrap_cli(args.collect()).await,
+            "-h" | "--help" => {
+                print!("{ROOT_USAGE}");
+                Ok(())
+            }
+            other => anyhow::bail!("unknown subcommand '{other}'; run with --help for usage"),
+        };
+    }
+
     let config = AppConfig::from_env().context("failed to load application configuration")?;
     let _log_guard = init_tracing_with_file(config.log_format, "refund-api", &config.log_file)
         .context("failed to initialize application logging")?;

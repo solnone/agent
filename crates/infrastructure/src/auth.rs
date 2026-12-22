@@ -31,6 +31,62 @@ pub const DEFAULT_JWT_KEY_ID: &str = "v1";
 /// Minimum required length (in bytes) for `/metrics` Bearer scrape tokens.
 pub const MIN_METRICS_TOKEN_LEN: usize = 32;
 
+/// Minimum required password length (in characters) for operator accounts.
+pub const MIN_USER_PASSWORD_LEN: usize = 12;
+
+/// Maximum permitted password length (in characters) for operator accounts.
+pub const MAX_USER_PASSWORD_LEN: usize = 128;
+
+/// Maximum permitted length (in characters) for normalized user email addresses.
+pub const MAX_USER_EMAIL_LEN: usize = 254;
+
+/// Validates and normalizes an internal operator email address.
+pub fn validate_user_email(raw: &str) -> Result<String, DomainError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.chars().count() > MAX_USER_EMAIL_LEN {
+        return Err(DomainError::Validation(format!(
+            "email must be between 1 and {MAX_USER_EMAIL_LEN} characters"
+        )));
+    }
+    if normalized
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(DomainError::Validation(
+            "email must not contain whitespace or control characters".to_owned(),
+        ));
+    }
+    let Some((local, domain)) = normalized.split_once('@') else {
+        return Err(DomainError::Validation(
+            "email must contain a single '@' separator".to_owned(),
+        ));
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(DomainError::Validation(
+            "email format is invalid".to_owned(),
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Validates password complexity bounds without echoing the secret value.
+pub fn validate_user_password(raw: &SecretString) -> Result<(), DomainError> {
+    let exposed = raw.expose_secret();
+    let len = exposed.chars().count();
+    if exposed.trim().is_empty() || !(MIN_USER_PASSWORD_LEN..=MAX_USER_PASSWORD_LEN).contains(&len)
+    {
+        return Err(DomainError::Validation(format!(
+            "password must be between {MIN_USER_PASSWORD_LEN} and {MAX_USER_PASSWORD_LEN} characters and not blank"
+        )));
+    }
+    Ok(())
+}
+
 /// Expected `iss` claim on all JWT tokens issued by this service.
 pub const JWT_ISSUER: &str = "refund-agent-api";
 
@@ -282,4 +338,54 @@ pub fn verify_line_signature(
         return false;
     }
     bool::from(provided_bytes.as_slice().ct_eq(expected.as_slice()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_user_email_normalizes_and_rejects_malformed_addresses() {
+        assert_eq!(
+            validate_user_email("  Admin@Example.COM ").ok().as_deref(),
+            Some("admin@example.com")
+        );
+        assert_eq!(
+            validate_user_email("service@internal.local")
+                .ok()
+                .as_deref(),
+            Some("service@internal.local")
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "missing-at.example.com",
+            "@example.com",
+            "admin@",
+            "a@b@example.com",
+            "admin@.example.com",
+            "admin@example.com.",
+            "admin user@example.com",
+            "admin\n@example.com",
+        ] {
+            assert!(
+                validate_user_email(invalid).is_err(),
+                "expected invalid email to be rejected: {invalid:?}"
+            );
+        }
+        let oversized = format!("{}@example.com", "a".repeat(MAX_USER_EMAIL_LEN));
+        assert!(validate_user_email(&oversized).is_err());
+    }
+
+    #[test]
+    fn validate_user_password_enforces_bounds_and_non_blank() {
+        assert!(validate_user_password(&SecretString::from("StrongPass123!")).is_ok());
+        assert!(validate_user_password(&SecretString::from("short")).is_err());
+        assert!(validate_user_password(&SecretString::from(" ".repeat(16))).is_err());
+        assert!(
+            validate_user_password(&SecretString::from("a".repeat(MAX_USER_PASSWORD_LEN + 1)))
+                .is_err()
+        );
+    }
 }

@@ -30,5 +30,5 @@ pub use ports::{
     LineNotifier, OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SessionLockGuard, SettleRefundCommand,
     SettleRefundOutcome, TokenRevocationStore, TransitionRefundTxCommand,
-    TransitionRefundTxOutcome, UserRepository,
+    TransitionRefundTxOutcome, UpdateUserCommand, UserRepository,
 };

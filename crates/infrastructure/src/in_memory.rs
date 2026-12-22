@@ -12,8 +12,8 @@ use domain::{
     AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
     OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand,
-    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, User,
-    UserRepository, UserRole,
+    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, UpdateUserCommand,
+    User, UserRepository, UserRole,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -64,6 +64,15 @@ impl UserRepository for InMemoryUserRepository {
         Ok(guard.get(&id).cloned())
     }
 
+    async fn list(&self, limit: u64, offset: u64) -> Result<Vec<User>, DomainError> {
+        let guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<User> = guard.values().cloned().collect();
+        items.sort_by_key(|u| (u.created_at, u.id));
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        Ok(items.into_iter().skip(skip).take(take).collect())
+    }
+
     async fn create(
         &self,
         email: &str,
@@ -92,6 +101,47 @@ impl UserRepository for InMemoryUserRepository {
         };
         guard.insert(user.id, user.clone());
         Ok(user)
+    }
+
+    async fn update(&self, id: Uuid, patch: UpdateUserCommand) -> Result<User, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let (existing_role, existing_active) = guard
+            .get(&id)
+            .map(|u| (u.role, u.is_active))
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+
+        let next_role = patch.role.unwrap_or(existing_role);
+        let next_active = patch.is_active.unwrap_or(existing_active);
+        let removing_active_admin = existing_role == UserRole::Admin
+            && existing_active
+            && (next_role != UserRole::Admin || !next_active);
+
+        if removing_active_admin {
+            let active_admin_count = guard
+                .values()
+                .filter(|u| u.role == UserRole::Admin && u.is_active)
+                .count();
+            if active_admin_count <= 1 {
+                return Err(DomainError::Conflict(
+                    "cannot deactivate or demote the last active admin".to_owned(),
+                ));
+            }
+        }
+
+        let user = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        if let Some(role) = patch.role {
+            user.role = role;
+        }
+        if let Some(is_active) = patch.is_active {
+            user.is_active = is_active;
+        }
+        if let Some(password_hash) = patch.password_hash {
+            user.password_hash = password_hash;
+        }
+        user.updated_at = Utc::now();
+        Ok(user.clone())
     }
 }
 

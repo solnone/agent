@@ -50,6 +50,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_sharded_audit_chain(&db).await.unwrap();
     verify_keyed_hmac_audit_chain(&db).await.unwrap();
     verify_pg_session_lock(&db).await.unwrap();
+    verify_user_management(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -885,5 +886,55 @@ async fn verify_pg_session_lock(db: &DatabaseConnection) -> TestResult {
 
     let g2 = lock.acquire(&customer).await?;
     g2.release().await;
+    Ok(())
+}
+
+async fn verify_user_management(db: &DatabaseConnection) -> TestResult {
+    let repo = PgUserRepository::new(db.clone());
+    let admin_email = format!("admin-it-{}@example.com", Uuid::new_v4());
+    let reviewer_email = format!("reviewer-it-{}@example.com", Uuid::new_v4());
+
+    let admin = repo
+        .create(&admin_email, "hash-admin-1", UserRole::Admin)
+        .await?;
+    let reviewer = repo
+        .create(&reviewer_email, "hash-reviewer-1", UserRole::RefundReviewer)
+        .await?;
+
+    let listed = repo.list(500, 0).await?;
+    assert!(listed.iter().any(|u| u.id == admin.id));
+    assert!(listed.iter().any(|u| u.id == reviewer.id));
+
+    let updated = repo
+        .update(
+            reviewer.id,
+            domain::UpdateUserCommand {
+                role: Some(UserRole::FinanceApprover),
+                is_active: Some(false),
+                password_hash: Some("hash-reviewer-2".to_owned()),
+            },
+        )
+        .await?;
+    assert_eq!(updated.role, UserRole::FinanceApprover);
+    assert!(!updated.is_active);
+    assert_eq!(updated.password_hash, "hash-reviewer-2");
+
+    // Promote reviewer back to active admin only after checking last-active-admin guard
+    let other_admins: Vec<_> = listed
+        .iter()
+        .filter(|u| u.id != admin.id && u.role == UserRole::Admin && u.is_active)
+        .collect();
+    if other_admins.is_empty() {
+        let err = repo
+            .update(
+                admin.id,
+                domain::UpdateUserCommand {
+                    is_active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(matches!(err, Err(DomainError::Conflict(_))));
+    }
     Ok(())
 }

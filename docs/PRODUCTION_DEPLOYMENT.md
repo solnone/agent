@@ -132,7 +132,21 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --scale wor
 
 ### 初始管理員 / 審核員帳號建立
 
-`APP_ENV=production` 時**不會**執行 `seed_demo_data`，啟動後 `users` 資料表為空。請透過資料庫手動寫入包含真實 Argon2id 雜湊的 `users` 紀錄（例如建立 `RefundReviewer` 與 `FinanceApprover` 角色帳號），並妥善控管存取權限。
+`APP_ENV=production` 時**不會**執行 `seed_demo_data`，啟動後 `users` 資料表為空。請使用內建的 `refund-api bootstrap-admin` 子命令建立首位 `ADMIN`（支援冪等執行，且會自動套用環境設定中的 `AUDIT_CHAIN_SHARDS` 與 `AUDIT_HMAC_KEY` 寫入稽核鏈）：
+
+```bash
+# 透過 stdin 傳入密碼（避免密碼留在 shell 歷史或 process argv）
+printf '%s\n' '<STRONG_PASSWORD_12_PLUS_CHARS>' | \
+  docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T api \
+  /usr/local/bin/refund-api bootstrap-admin --email admin@your-domain.com --password-stdin
+
+# 亦可使用 BOOTSTRAP_ADMIN_PASSWORD 環境變數，或加上 --update-existing 重設既有帳號密碼與角色
+# docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T \
+#   -e BOOTSTRAP_ADMIN_PASSWORD='<STRONG_PASSWORD_12_PLUS_CHARS>' api \
+#   /usr/local/bin/refund-api bootstrap-admin --email admin@your-domain.com --update-existing
+```
+
+首位 `ADMIN` 建立後，可直接登入 `/ops` 的「帳號管理」區塊，或呼叫 `POST /api/v1/users`、`PATCH /api/v1/users/{user_id}` 建立與管理 `REFUND_REVIEWER`、`FINANCE_APPROVER`、`AUDITOR`、`CUSTOMER_SUPPORT` 與 `SERVICE_ACCOUNT` 帳號（系統會強制阻擋停用或降級最後一位活躍 `ADMIN`）。
 
 ### 資料庫備份與還原
 

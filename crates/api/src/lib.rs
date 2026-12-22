@@ -1,5 +1,6 @@
 //! Role 3 & 4 Ingress: Axum Business API, LINE Webhook, AuthN/RBAC, and HITL Approval API.
 
+pub mod bootstrap;
 pub mod error;
 pub mod handlers;
 pub mod idempotency_guard;
@@ -14,7 +15,7 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderName, HeaderValue, Method, header},
     middleware::from_fn,
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use tower_http::{
     catch_panic::CatchPanicLayer,
@@ -26,7 +27,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, webhooks},
+    handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, users, webhooks},
     middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
 };
@@ -44,52 +45,7 @@ const MAX_SIMULATOR_IMAGE_BODY_BYTES: usize = 8 * 1024 * 1024;
 
 /// Builds the full Axum application router with security headers, limits, `OpenAPI`, and routes.
 pub fn build_router(state: AppState) -> Router {
-    let mut router = Router::new()
-        .route("/healthz", get(health::healthz))
-        .route("/readyz", get(health::readyz))
-        .route("/webhooks/line", post(webhooks::line_webhook))
-        .route("/api/v1/auth/login", post(auth::login))
-        .route("/api/v1/auth/logout", post(auth::logout))
-        .route(
-            "/api/v1/orders",
-            get(orders::list_orders).post(orders::create_order),
-        )
-        .route("/api/v1/orders/{order_no}", get(orders::get_order))
-        .route(
-            "/api/v1/orders/{order_no}/eligibility",
-            post(orders::check_eligibility),
-        )
-        .route(
-            "/api/v1/internal/refunds/execute",
-            post(refunds::execute_refund),
-        )
-        .route(
-            "/api/v1/internal/refunds/{tx_id}/reconcile",
-            post(refunds::reconcile_refund),
-        )
-        .route("/api/v1/approvals", get(approvals::list_pending_approvals))
-        .route(
-            "/api/v1/approvals/{task_id}/decision",
-            post(approvals::submit_approval_decision),
-        )
-        .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
-        .route(
-            "/api/v1/cases/{case_id}/attachments",
-            get(cases_audit::list_case_attachments),
-        )
-        .route(
-            "/api/v1/attachments/{attachment_id}/content",
-            get(cases_audit::get_attachment_content),
-        )
-        .route(
-            "/api/v1/workflows/{workflow_id}/status",
-            get(cases_audit::get_workflow_status),
-        )
-        .route("/api/v1/audit-logs", get(cases_audit::list_audit_logs))
-        .route(
-            "/api/v1/audit-logs/verify",
-            get(cases_audit::verify_audit_logs),
-        );
+    let mut router = build_core_routes();
 
     if state.operational_endpoints.metrics {
         router = router.route("/metrics", get(health::metrics));
@@ -150,6 +106,60 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
+fn build_core_routes() -> Router<AppState> {
+    Router::new()
+        .route("/healthz", get(health::healthz))
+        .route("/readyz", get(health::readyz))
+        .route("/webhooks/line", post(webhooks::line_webhook))
+        .route("/api/v1/auth/login", post(auth::login))
+        .route("/api/v1/auth/logout", post(auth::logout))
+        .route(
+            "/api/v1/users",
+            get(users::list_users).post(users::create_user),
+        )
+        .route("/api/v1/users/{user_id}", patch(users::update_user))
+        .route(
+            "/api/v1/orders",
+            get(orders::list_orders).post(orders::create_order),
+        )
+        .route("/api/v1/orders/{order_no}", get(orders::get_order))
+        .route(
+            "/api/v1/orders/{order_no}/eligibility",
+            post(orders::check_eligibility),
+        )
+        .route(
+            "/api/v1/internal/refunds/execute",
+            post(refunds::execute_refund),
+        )
+        .route(
+            "/api/v1/internal/refunds/{tx_id}/reconcile",
+            post(refunds::reconcile_refund),
+        )
+        .route("/api/v1/approvals", get(approvals::list_pending_approvals))
+        .route(
+            "/api/v1/approvals/{task_id}/decision",
+            post(approvals::submit_approval_decision),
+        )
+        .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
+        .route(
+            "/api/v1/cases/{case_id}/attachments",
+            get(cases_audit::list_case_attachments),
+        )
+        .route(
+            "/api/v1/attachments/{attachment_id}/content",
+            get(cases_audit::get_attachment_content),
+        )
+        .route(
+            "/api/v1/workflows/{workflow_id}/status",
+            get(cases_audit::get_workflow_status),
+        )
+        .route("/api/v1/audit-logs", get(cases_audit::list_audit_logs))
+        .route(
+            "/api/v1/audit-logs/verify",
+            get(cases_audit::verify_audit_logs),
+        )
+}
+
 fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
     let parsed_origins: Vec<HeaderValue> = allowed_origins
         .iter()
@@ -159,7 +169,7 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
         .collect();
 
     let layer = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([Method::GET, Method::POST, Method::PATCH, Method::OPTIONS])
         .allow_headers([
             header::AUTHORIZATION,
             header::CONTENT_TYPE,

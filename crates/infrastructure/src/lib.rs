@@ -36,9 +36,10 @@ pub use audit::{
 };
 pub use audit_pii::redact_pii_string;
 pub use auth::{
-    AuthClaims, DEFAULT_JWT_KEY_ID, JWT_AUDIENCE, JWT_ISSUER, JwtService, MIN_JWT_SECRET_LEN,
-    MIN_METRICS_TOKEN_LEN, PasswordService, compute_line_signature, verify_bearer_secret,
-    verify_line_signature,
+    AuthClaims, DEFAULT_JWT_KEY_ID, JWT_AUDIENCE, JWT_ISSUER, JwtService, MAX_USER_EMAIL_LEN,
+    MAX_USER_PASSWORD_LEN, MIN_JWT_SECRET_LEN, MIN_METRICS_TOKEN_LEN, MIN_USER_PASSWORD_LEN,
+    PasswordService, compute_line_signature, validate_user_email, validate_user_password,
+    verify_bearer_secret, verify_line_signature,
 };
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
