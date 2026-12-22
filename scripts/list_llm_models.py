@@ -23,6 +23,7 @@ from typing import Any
 
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+DEFAULT_PROD_ENV_PATH = Path(__file__).resolve().parent.parent / ".env.prod"
 
 PROVIDER_DEFAULTS = {
     "openai": {
@@ -285,8 +286,13 @@ def main() -> int:
     parser.add_argument(
         "--env-file",
         type=Path,
-        default=DEFAULT_ENV_PATH,
-        help=f"Path to .env file (default: {DEFAULT_ENV_PATH})",
+        default=None,
+        help=f"Path to .env file (default: {DEFAULT_ENV_PATH} if present; errors if explicitly set and missing).",
+    )
+    parser.add_argument(
+        "--prod",
+        action="store_true",
+        help=f"Use production env file ({DEFAULT_PROD_ENV_PATH}); equivalent to --env-file .env.prod.",
     )
     parser.add_argument(
         "--provider",
@@ -326,8 +332,21 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    if args.prod and args.env_file is not None:
+        print(
+            "Configuration error: --prod and --env-file cannot be used together",
+            file=sys.stderr,
+        )
+        return 1
+
+    explicit_env_file = args.prod or args.env_file is not None
+    env_path = DEFAULT_PROD_ENV_PATH if args.prod else (args.env_file or DEFAULT_ENV_PATH)
+    if explicit_env_file and not env_path.is_file():
+        print(f"Configuration error: env file not found: {env_path}", file=sys.stderr)
+        return 1
+
     try:
-        config = load_llm_config(args.env_file)
+        config = load_llm_config(env_path)
     except ValueError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1

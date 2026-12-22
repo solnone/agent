@@ -135,6 +135,60 @@ class ListLlmModelsCheckTests(unittest.TestCase):
         self.assertFalse(payload["models"]["sidrune"]["model_available"])
         self.assertTrue(payload["models"]["gemini"]["model_available"])
 
+    def test_explicit_missing_env_file_returns_error(self) -> None:
+        stderr = io.StringIO()
+        missing_path = Path(tempfile.gettempdir()) / "nonexistent-refund-agent-test.env"
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["list_llm_models.py", "--env-file", str(missing_path), "--check"],
+            ),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            code = llm_models.main()
+
+        self.assertEqual(code, 1)
+        self.assertIn("env file not found", stderr.getvalue())
+
+    def test_prod_flag_loads_prod_env_and_rejects_conflicting_env_file(self) -> None:
+        prod_env = self._write_env(
+            "LLM_PROVIDER=gemini\n"
+            "GEMINI_API_KEY=gemini-prod-12345678\n"
+            "GEMINI_MODEL=gemini-3.5-flash-lite\n"
+        )
+        stdout = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(llm_models, "DEFAULT_PROD_ENV_PATH", prod_env),
+            mock.patch.object(
+                llm_models,
+                "fetch_provider_models",
+                return_value=[{"id": "gemini-3.5-flash-lite"}],
+            ),
+            mock.patch.object(sys, "argv", ["list_llm_models.py", "--prod", "--check"]),
+            redirect_stdout(stdout),
+        ):
+            code = llm_models.main()
+
+        self.assertEqual(code, 0)
+        self.assertIn("[OK]", stdout.getvalue())
+
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                sys,
+                "argv",
+                ["list_llm_models.py", "--prod", "--env-file", str(prod_env)],
+            ),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            conflict_code = llm_models.main()
+
+        self.assertEqual(conflict_code, 1)
+        self.assertIn("cannot be used together", stderr.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

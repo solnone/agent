@@ -64,10 +64,13 @@ python3 scripts/init_prod_env.py --storage local
 > [!TIP]
 > 若使用外部託管資料庫（RDS / Cloud SQL），可取消註解並填入 `DATABASE_URL` 以覆寫 Compose 預設的 `postgres:5432` 連線字串。
 
-### 3. 驗證 Compose 設定
+### 3. 驗證 Compose 設定與 LLM 模型可用性
 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.prod config
+
+# 上線前檢查 .env.prod 設定的主／備援 LLM 模型是否仍在對應 provider 可用清單內
+python3 scripts/list_llm_models.py --prod --check
 ```
 
 若必填環境變數缺失，Compose 會立即报错中止，防止誤以範本啟動。
