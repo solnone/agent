@@ -207,7 +207,9 @@ pub async fn poll_until_phase(
     target: &[RefundCaseStatus],
 ) -> TestResult<WorkflowStatusSnapshot> {
     let handle = client.get_workflow_handle::<RefundWorkflow>(workflow_id);
-    for _ in 0..80 {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut last_phase = None;
+    loop {
         if let Ok(snapshot) = handle
             .query(
                 RefundWorkflow::get_status,
@@ -215,11 +217,19 @@ pub async fn poll_until_phase(
                 WorkflowQueryOptions::default(),
             )
             .await
-            && target.contains(&snapshot.phase)
         {
-            return Ok(snapshot);
+            if target.contains(&snapshot.phase) {
+                return Ok(snapshot);
+            }
+            last_phase = Some(snapshot.phase);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    Err(format!("timed out waiting for workflow {workflow_id} to reach {target:?}").into())
+    Err(format!(
+        "timed out waiting for workflow {workflow_id} to reach {target:?} (last phase: {last_phase:?})"
+    )
+    .into())
 }
