@@ -20,6 +20,65 @@
 | **3. Business API** | `crates/api`, `crates/domain`, `crates/infrastructure`, `crates/migration` | `axum 0.8`, `sea-orm 2.0`, PostgreSQL | LINE 驗簽、資格規則與送審門檻、JWT + RBAC、多層冪等鎖、Hash-Chain 稽核 |
 | **4. Human Reviewer** | `crates/api` (`/api/v1/approvals` & `/ops`) | Axum + JWT + RBAC | 高風險案件審核（Approve / Reject / Request Info）與 Maker-Checker 紀錄 |
 
+## 系統環境需求
+
+支援作業系統：**Linux**、**macOS**、**Windows 10/11**（建議搭配 WSL 2 執行 Docker）。
+
+### 必備工具
+
+| 工具 | 建議版本 | 用途 | 驗證指令 |
+| :--- | :--- | :--- | :--- |
+| **Git** | 最新穩定版 | 取得程式碼與版本控制 | `git --version` |
+| **Rust Toolchain**（含 `rustup`、`cargo`） | **1.97+**（Edition 2024 / Resolver 3） | 建置與執行 API / Worker 與 Workspace 測試 | `rustc --version`、`cargo --version` |
+| **Rust 開發元件** | `rustfmt`、`clippy` | 程式碼格式化與靜態檢查（CI 必驗） | `rustup component add rustfmt clippy` |
+| **Docker**（含 BuildKit） | 最新穩定版 | 建置多階段容器映像（`docker/dockerfile:1`）與執行相依服務 | `docker --version` |
+| **Docker Compose** | **v2+**（`docker compose`） | 啟動本地開發與生產環境堆疊 | `docker compose version` |
+| **Python** | **3.9+**（僅需標準函式庫，免裝 `pip` 套件） | 執行跨平台輔助腳本（`demo_e2e.py`、`list_llm_models.py`、`init_prod_env.py`） | `python3 --version`（Windows 亦可用 `python` 或 `py`） |
+
+### 原生編譯相依套件（本機直接執行 `cargo build` / `cargo test` 時）
+
+- **Debian / Ubuntu**：`pkg-config`、`libssl-dev`（與 [Dockerfile](Dockerfile) 一致）
+  ```bash
+  sudo apt-get update && sudo apt-get install -y pkg-config libssl-dev
+  ```
+- **Windows**：Visual Studio Build Tools（勾選 **Desktop development with C++** / MSVC 工具鏈）
+- **macOS**：Xcode Command Line Tools（`xcode-select --install`）與 `pkg-config` / OpenSSL
+
+> 若僅透過 Docker 建置與部署，容器內已自動處理編譯相依套件與 `cargo-chef` 快取。
+
+### 容器基礎服務（由 Docker Compose 自動拉取）
+
+| 環境 | 服務映像 | 說明 |
+| :--- | :--- | :--- |
+| **本地開發**（`docker-compose.yml`） | `postgres:19-alpine` | 業務資料庫 |
+| **本地開發**（`docker-compose.yml`） | `temporalio/temporal:1.11.0` | 本地 Temporal 開發伺服器（含內建 Web UI） |
+| **生產環境**（`docker-compose.prod.yml`） | `postgres:19-alpine` | 業務資料庫與獨立的 `temporal-postgres` |
+| **生產環境**（`docker-compose.prod.yml`） | `temporalio/auto-setup:1.29.7` | 持久化 Temporal Server |
+| **生產環境**（選用 `--profile ops`） | `temporalio/ui:2.38.0` | Temporal Web UI（僅綁定 loopback，建議透過 SSH Tunnel 存取） |
+
+### 選用工具與外部服務
+
+- **本地 Webhook 轉發工具**（接收真實 LINE Messaging API Webhook 時）：`ngrok` 或 `cloudflared`（Cloudflare Tunnel）
+- **安全與授權稽核工具**（對齊 CI）：`cargo-audit`、`cargo-deny`
+- **健康檢查 / API 測試**：`curl`
+- **生產環境反向代理**：Nginx（含 TLS 憑證，範例見 [deploy/nginx/refund-api.conf.example](deploy/nginx/refund-api.conf.example)）
+- **外部服務憑證**（生產環境必填，開發環境可使用內建 `mock` 模式）：LINE Messaging API、LLM Provider（OpenAI / Gemini / Sidrune）、Payment Gateway（`https://`）、S3 相容物件儲存（多主機 HA 推薦；單機或共享 NAS 可改用 `local` volume 模式）
+
+### 預設連接埠
+
+| 埠號 | 服務 | 適用環境 |
+| :--- | :--- | :--- |
+| `3000` | Business API (`refund-api`) | 開發 / 生產（生產預設綁定 `127.0.0.1`） |
+| `5432` | PostgreSQL | 開發（生產不對外暴露） |
+| `7233` | Temporal gRPC Frontend | 開發（生產不對外暴露） |
+| `8080` | Temporal Web UI | 開發 / 生產 `--profile ops`（綁定 `127.0.0.1`） |
+| `9091` | Worker Metrics / Readiness (`refund-worker`) | 生產內部網路 |
+
+### 硬體資源建議
+
+- **本地開發**：建議 **4 Core CPU / 8 GB+ RAM / 15 GB+ 可用磁碟空間**（供 Rust 編譯、Cargo 快取與 Docker 容器使用）。
+- **生產環境**（依 [docker-compose.prod.yml](docker-compose.prod.yml) 預設上限估算）：`postgres`（1 vCPU / 1 GB）、`temporal-postgres`（1 vCPU / 1 GB）、`temporal`（1 vCPU / 1 GB）、`api`（1 vCPU / 512 MB）、`worker`（1 vCPU / 512 MB），合計約 **4 GB RAM**（建議主機至少 **8 GB RAM** 以上，視 Worker 擴展副本數調整）。
+
 ## 本地快速檢查與啟動
 
 ```bash
