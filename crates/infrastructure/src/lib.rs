@@ -57,7 +57,7 @@ pub use in_memory::{
 };
 pub use line::{
     HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,
-    RecordedLineMessage, build_line_content_fetcher,
+    RecordedLineMessage, build_line_content_fetcher, build_line_notifier,
 };
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,

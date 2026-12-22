@@ -867,6 +867,25 @@ async fn line_notifiers_validate_token_and_record_messages() {
     let drained = mock.take_messages();
     assert_eq!(drained.len(), 2);
     assert_eq!(mock.messages(), []);
+
+    let logging_mock = MockLineNotifier::with_logging();
+    logging_mock
+        .push_text("U-SIM-1", "simulator msg")
+        .await
+        .unwrap();
+    assert_eq!(logging_mock.messages().len(), 1);
+    assert_eq!(logging_mock.messages()[0].text, "simulator msg");
+}
+
+#[tokio::test]
+async fn build_line_notifier_uses_mock_when_simulator_enabled() {
+    let mut cfg = AppConfig::from_lookup(|_| None).unwrap();
+    cfg.enable_line_simulator = true;
+    cfg.line_channel_access_token = SecretString::from("non-empty-token");
+
+    let notifier = build_line_notifier(&cfg).unwrap();
+    notifier.reply_text("sim-reply-1", "hello sim").await.unwrap();
+    notifier.push_text("U-SIM-1", "push sim").await.unwrap();
 }
 
 #[tokio::test]

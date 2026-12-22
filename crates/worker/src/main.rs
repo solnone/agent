@@ -9,18 +9,17 @@ use std::sync::{
 
 use agent::build_refund_agent;
 use anyhow::Context;
-use domain::LineNotifier;
 use infrastructure::{
-    AppConfig, AppEnvironment, HttpLineNotifier, MockLineNotifier, PaymentGatewayKind,
-    PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgOrderRepository,
-    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
-    PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_payment_gateway,
-    connect_database, init_tracing_with_file, seed_demo_data, wait_for_shutdown_signal,
+    AppConfig, AppEnvironment, PaymentGatewayKind, PgApprovalTaskRepository, PgAuditLogRepository,
+    PgCaseAttachmentRepository, PgOrderRepository, PgRefundCaseRepository,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
+    build_attachment_storage, build_line_content_fetcher, build_line_notifier,
+    build_payment_gateway, connect_database, init_tracing_with_file, seed_demo_data,
+    wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
 use sea_orm::DatabaseConnection;
-use secrecy::ExposeSecret;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info, warn};
@@ -191,7 +190,8 @@ async fn init_activities(
     )
     .context("failed to initialize LLM RefundAgent")?;
 
-    let line_notifier = build_line_notifier(config)?;
+    let line_notifier =
+        build_line_notifier(config).context("failed to initialize LINE notifier")?;
     let line_content_fetcher =
         build_line_content_fetcher(config).context("failed to initialize LINE content fetcher")?;
 
@@ -219,24 +219,4 @@ async fn init_activities(
         policy,
     };
     Ok((db, activities))
-}
-
-fn build_line_notifier(config: &AppConfig) -> anyhow::Result<Arc<dyn LineNotifier>> {
-    if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
-    {
-        if config.app_env == AppEnvironment::Production {
-            warn!(
-                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
-            );
-        }
-        return Ok(Arc::new(MockLineNotifier::new()));
-    }
-    Ok(Arc::new(
-        HttpLineNotifier::new(config.line_channel_access_token.clone())
-            .context("failed to initialize LINE HTTP notifier")?,
-    ))
 }

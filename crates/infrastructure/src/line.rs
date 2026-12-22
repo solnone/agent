@@ -126,12 +126,21 @@ pub struct RecordedLineMessage {
 #[derive(Debug, Default, Clone)]
 pub struct MockLineNotifier {
     sent: Arc<Mutex<Vec<RecordedLineMessage>>>,
+    log_messages: bool,
 }
 
 impl MockLineNotifier {
-    /// Creates an empty mock LINE notifier.
+    /// Creates an empty mock LINE notifier without outbound message logging.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty mock LINE notifier that logs each outbound message at `info` level.
+    pub fn with_logging() -> Self {
+        Self {
+            log_messages: true,
+            ..Self::default()
+        }
     }
 
     /// Returns a snapshot of all recorded messages.
@@ -149,6 +158,14 @@ impl MockLineNotifier {
     }
 
     fn record(&self, kind: &str, target: &str, text: &str) -> Result<(), DomainError> {
+        if self.log_messages {
+            tracing::info!(
+                kind = kind,
+                target = target,
+                text = text,
+                "LINE simulator outbound message"
+            );
+        }
         let mut guard = self.sent.lock().map_err(|err| {
             DomainError::Infrastructure(format!("mock line notifier lock poisoned: {err}"))
         })?;
@@ -320,6 +337,35 @@ impl LineContentFetcher for MockLineContentFetcher {
             DomainError::NotFound(format!("LINE message content '{message_id}' not found"))
         })
     }
+}
+
+/// Builds the configured [`LineNotifier`] adapter from [`AppConfig`].
+///
+/// When `ENABLE_LINE_SIMULATOR=true`, always uses [`MockLineNotifier::with_logging`] so
+/// simulator traffic never calls the real LINE API and outbound messages are visible in logs.
+pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, DomainError> {
+    if config.enable_line_simulator {
+        tracing::info!(
+            "ENABLE_LINE_SIMULATOR=true; using MockLineNotifier with outbound message logging"
+        );
+        return Ok(Arc::new(MockLineNotifier::with_logging()));
+    }
+    if config
+        .line_channel_access_token
+        .expose_secret()
+        .trim()
+        .is_empty()
+    {
+        if config.app_env == AppEnvironment::Production {
+            tracing::warn!(
+                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
+            );
+        }
+        return Ok(Arc::new(MockLineNotifier::new()));
+    }
+    Ok(Arc::new(HttpLineNotifier::new(
+        config.line_channel_access_token.clone(),
+    )?))
 }
 
 /// Builds the configured [`LineContentFetcher`] adapter from [`AppConfig`].
