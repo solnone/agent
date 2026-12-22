@@ -6327,6 +6327,7 @@ dependencies = [
  "domain",
  "futures",
  "infrastructure",
+ "metrics",
  "serde",
  "serde_json",
  "temporalio-client",

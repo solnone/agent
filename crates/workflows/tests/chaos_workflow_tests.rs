@@ -299,3 +299,116 @@ async fn live_temporal_notification_failure_does_not_fail_completed_refund_workf
     .await
     .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires running Temporal server (docker compose up -d temporal)"]
+async fn live_temporal_llm_outage_degrades_gracefully_and_recovers_on_retry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use agent::{
+        AgentAnalysisInput, AgentAnalysisOutput, AgentError, MockRefundAgent, RefundAgent,
+    };
+
+    struct FlakyRefundAgent {
+        failures_remaining: AtomicUsize,
+        inner: MockRefundAgent,
+    }
+
+    #[async_trait]
+    impl RefundAgent for FlakyRefundAgent {
+        async fn analyze(
+            &self,
+            input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            let remaining = self.failures_remaining.load(Ordering::Acquire);
+            if remaining > 0
+                && self
+                    .failures_remaining
+                    .compare_exchange(
+                        remaining,
+                        remaining - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                return Err(AgentError::Provider(
+                    "rig model call timed out after 45s".to_owned(),
+                ));
+            }
+            self.inner.analyze(input).await
+        }
+    }
+
+    let mut harness = common::setup_harness().await.unwrap();
+    let mock = MockRefundAgent::new(
+        harness.orders.clone(),
+        harness.cases.clone(),
+        harness.audit_logs.clone(),
+        harness.activities.policy.clone(),
+    );
+    // Exhaust all 4 retry attempts of the first message before recovering on the second message.
+    harness.activities.agent = Arc::new(FlakyRefundAgent {
+        failures_remaining: AtomicUsize::new(4),
+        inner: mock,
+    });
+
+    common::run_with_live_worker_harness("refund-llm-outage", harness, |ctx| async move {
+        let workflow_id = format!("refund-llm-outage-wf-{}", Uuid::new_v4());
+        let wf_input = RefundWorkflowInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: "trace-llm-outage".to_owned(),
+            timings: RefundWorkflowTimings::fast_for_test(),
+        };
+
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-llm-outage-1",
+            "我要退款訂單 ORD-2026-002，買錯規格了",
+            Some("reply-llm-outage-1"),
+        )
+        .await?;
+
+        let waiting = common::poll_until_phase(
+            &ctx.client,
+            &workflow_id,
+            &[RefundCaseStatus::WaitingCustomerInfo],
+        )
+        .await?;
+        assert_eq!(waiting.clarification_turns, 0);
+        let fallback_msgs = ctx.harness.line_notifier.messages();
+        assert!(
+            fallback_msgs
+                .iter()
+                .any(|m| m.text.contains("AI 客服系統較為忙碌")),
+            "expected graceful fallback notification, got {fallback_msgs:?}"
+        );
+
+        common::send_customer_signal(
+            &ctx.client,
+            &ctx.task_queue,
+            &workflow_id,
+            &wf_input,
+            "evt-llm-outage-2",
+            "再試一次，訂單 ORD-2026-002 買錯規格了",
+            Some("reply-llm-outage-2"),
+        )
+        .await?;
+
+        let handle = ctx
+            .client
+            .get_workflow_handle::<RefundWorkflow>(&workflow_id);
+        let output = handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+
+        assert_eq!(output.final_status, RefundCaseStatus::Refunded);
+        assert!(output.provider_tx_id.is_some());
+        Ok(())
+    })
+    .await
+    .unwrap();
+}

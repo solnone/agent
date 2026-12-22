@@ -22,8 +22,8 @@ use uuid::Uuid;
 use crate::{
     activities::RefundActivities,
     types::{
-        AnalyzeMessageInput, ApplyHumanDecisionInput, CustomerMessageSignal, EscalateApprovalInput,
-        EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput,
+        AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, CustomerMessageSignal,
+        EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput,
         ExecuteRefundActivityOutput, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
         IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
         ReconcileRefundActivityInput, ReconcileRefundActivityOutput, RefundWorkflowInput,
@@ -33,6 +33,14 @@ use crate::{
 
 const STANDARD_ACTIVITY_TIMEOUT_SECS: u64 = 30;
 const NOTIFY_ACTIVITY_TIMEOUT_SECS: u64 = 15;
+const LLM_ACTIVITY_TIMEOUT_SECS: u64 = 180;
+const LLM_ACTIVITY_HEARTBEAT_TIMEOUT_SECS: u64 = 60;
+const LLM_ACTIVITY_RETRY_INITIAL_SECS: u64 = 2;
+const LLM_ACTIVITY_RETRY_MAX_INTERVAL_SECS: u64 = 30;
+const LLM_ACTIVITY_RETRY_MAX_ATTEMPTS: u32 = 4;
+const MAX_CONSECUTIVE_LLM_FAILURES: u32 = 3;
+const LLM_TEMPORARY_UNAVAILABLE_REPLY: &str = "目前 AI 客服系統較為忙碌，暫時無法處理您的訊息，請稍候片刻再重新傳送一次，我們將盡快為您協助。";
+const LLM_CONSECUTIVE_FAILURE_EXPIRE_REPLY: &str = "目前 AI 客服系統持續忙碌中，本次退款諮詢暫時關閉；請稍後重新傳送訊息發起新案件，或聯繫人工客服協助。";
 const MAX_PENDING_MESSAGES: usize = 32;
 
 /// Durable refund lifecycle workflow for one customer refund request.
@@ -55,6 +63,7 @@ pub struct RefundWorkflow {
     pending_decision: Option<HumanDecisionUpdate>,
     sla_escalated: bool,
     clarification_turns: u32,
+    consecutive_llm_failures: u32,
     request_info_rounds: u32,
     reconcile_attempts: u32,
     last_message: Option<String>,
@@ -83,6 +92,7 @@ impl RefundWorkflow {
             pending_decision: None,
             sla_escalated: false,
             clarification_turns: 0,
+            consecutive_llm_failures: 0,
             request_info_rounds: 0,
             reconcile_attempts: 0,
             last_message: None,
@@ -246,6 +256,7 @@ impl RefundWorkflow {
                                 s.approval_task_id = None;
                                 s.sla_escalated = false;
                                 s.clarification_turns = 0;
+                                s.consecutive_llm_failures = 0;
                                 s.request_info_rounds += 1;
                                 s.history.push(ConversationTurn {
                                     role: TurnRole::Assistant,
@@ -287,6 +298,80 @@ struct ReadyIntent {
 enum IntentLoopOutcome {
     Ready(ReadyIntent),
     Finished(RefundWorkflowOutput),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LlmFailureDisposition {
+    RetryLater,
+    ExpireSession,
+}
+
+fn record_llm_analysis_failure(state: &mut RefundWorkflow) -> LlmFailureDisposition {
+    state.clarification_turns = state.clarification_turns.saturating_sub(1);
+    state.consecutive_llm_failures += 1;
+    if state.consecutive_llm_failures >= MAX_CONSECUTIVE_LLM_FAILURES {
+        LlmFailureDisposition::ExpireSession
+    } else {
+        state.phase = RefundCaseStatus::WaitingCustomerInfo;
+        state.history.push(ConversationTurn {
+            role: TurnRole::Assistant,
+            text: LLM_TEMPORARY_UNAVAILABLE_REPLY.to_owned(),
+        });
+        LlmFailureDisposition::RetryLater
+    }
+}
+
+enum LlmAnalysisStep {
+    Output(AnalyzeMessageOutput),
+    RetryLater,
+    Expired(IntentLoopOutcome),
+}
+
+async fn analyze_message_or_fallback(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    analysis_input: AgentAnalysisInput,
+) -> WorkflowResult<LlmAnalysisStep> {
+    match ctx
+        .execute_activity(
+            RefundActivities::analyze_customer_message,
+            AnalyzeMessageInput { analysis_input },
+            llm_activity_options(),
+        )
+        .await
+    {
+        Ok(analysis) => {
+            ctx.state_mut(|s| s.consecutive_llm_failures = 0);
+            Ok(LlmAnalysisStep::Output(analysis))
+        }
+        Err(err @ ActivityExecutionError::Cancelled(_)) => Err(err.into()),
+        Err(err) => {
+            if !ctx.is_replaying() {
+                let workflow_id = ctx.state(|s| s.workflow_id.clone());
+                tracing::warn!(
+                    workflow_id = %workflow_id,
+                    error = %err,
+                    "LLM analysis activity failed after retries; falling back gracefully"
+                );
+                metrics::counter!("llm_workflow_fallback_total").increment(1);
+            }
+            match ctx.state_mut(record_llm_analysis_failure) {
+                LlmFailureDisposition::RetryLater => {
+                    let _ =
+                        notify_customer_best_effort(ctx, LLM_TEMPORARY_UNAVAILABLE_REPLY).await?;
+                    Ok(LlmAnalysisStep::RetryLater)
+                }
+                LlmFailureDisposition::ExpireSession => {
+                    let expired = expire_clarification_session(
+                        ctx,
+                        "consecutive LLM analysis failures exceeded",
+                        LLM_CONSECUTIVE_FAILURE_EXPIRE_REPLY,
+                    )
+                    .await?;
+                    Ok(LlmAnalysisStep::Expired(expired))
+                }
+            }
+        }
+    }
 }
 
 enum HumanStepOutcome {
@@ -378,13 +463,11 @@ async fn collect_and_analyze_intent(
             input
         });
 
-        let analysis = ctx
-            .execute_activity(
-                RefundActivities::analyze_customer_message,
-                AnalyzeMessageInput { analysis_input },
-                standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
-            )
-            .await?;
+        let analysis = match analyze_message_or_fallback(ctx, analysis_input).await? {
+            LlmAnalysisStep::Output(analysis) => analysis,
+            LlmAnalysisStep::RetryLater => continue,
+            LlmAnalysisStep::Expired(outcome) => return Ok(outcome),
+        };
 
         match analysis.output.decision {
             RefundIntentDecision::ReadyForEvaluation {
@@ -958,4 +1041,102 @@ fn standard_activity_options(start_to_close_secs: u64) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(start_to_close_secs))
         .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
         .build()
+}
+
+fn llm_activity_options() -> ActivityOptions {
+    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(LLM_ACTIVITY_TIMEOUT_SECS))
+        .heartbeat_timeout(Duration::from_secs(LLM_ACTIVITY_HEARTBEAT_TIMEOUT_SECS))
+        .retry_policy(
+            RetryPolicy::builder()
+                .initial_interval(Duration::from_secs(LLM_ACTIVITY_RETRY_INITIAL_SECS))
+                .backoff_coefficient(2.0)
+                .maximum_interval(Duration::from_secs(LLM_ACTIVITY_RETRY_MAX_INTERVAL_SECS))
+                .maximum_attempts(LLM_ACTIVITY_RETRY_MAX_ATTEMPTS)
+                .build(),
+        )
+        .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_workflow_state() -> RefundWorkflow {
+        RefundWorkflow {
+            workflow_id: "wf-test".to_owned(),
+            run_id: "run-test".to_owned(),
+            customer_line_id: "U-1".to_owned(),
+            trace_id: "trace-test".to_owned(),
+            timings: RefundWorkflowTimings::default(),
+            phase: RefundCaseStatus::Analyzing,
+            history: Vec::new(),
+            seen_event_ids: BTreeSet::new(),
+            pending_messages: VecDeque::new(),
+            last_reply_token: None,
+            case_id: None,
+            approval_task_id: None,
+            order_no: None,
+            requested_amount: None,
+            pending_decision: None,
+            sla_escalated: false,
+            clarification_turns: 1,
+            consecutive_llm_failures: 0,
+            request_info_rounds: 0,
+            reconcile_attempts: 0,
+            last_message: None,
+        }
+    }
+
+    #[test]
+    fn llm_activity_options_align_timeout_and_retry_policy() {
+        let options = llm_activity_options();
+        assert_eq!(
+            options.close_timeouts.start_to_close(),
+            Some(Duration::from_secs(180))
+        );
+        assert_eq!(options.heartbeat_timeout, Some(Duration::from_secs(60)));
+        let retry = options.retry_policy.expect("expected retry policy");
+        assert_eq!(retry.initial_interval(), Duration::from_secs(2));
+        assert!((retry.backoff_coefficient() - 2.0).abs() < f64::EPSILON);
+        assert_eq!(retry.maximum_interval(), Some(Duration::from_secs(30)));
+        assert_eq!(retry.maximum_attempts(), 4);
+    }
+
+    #[test]
+    fn record_llm_analysis_failure_preserves_clarification_quota_and_caps_consecutive_failures() {
+        let mut state = test_workflow_state();
+
+        assert_eq!(
+            record_llm_analysis_failure(&mut state),
+            LlmFailureDisposition::RetryLater
+        );
+        assert_eq!(state.clarification_turns, 0);
+        assert_eq!(state.consecutive_llm_failures, 1);
+        assert_eq!(state.phase, RefundCaseStatus::WaitingCustomerInfo);
+        assert_eq!(
+            state.history.last(),
+            Some(&ConversationTurn {
+                role: TurnRole::Assistant,
+                text: LLM_TEMPORARY_UNAVAILABLE_REPLY.to_owned(),
+            })
+        );
+
+        state.clarification_turns = 1;
+        state.phase = RefundCaseStatus::Analyzing;
+        assert_eq!(
+            record_llm_analysis_failure(&mut state),
+            LlmFailureDisposition::RetryLater
+        );
+        assert_eq!(state.clarification_turns, 0);
+        assert_eq!(state.consecutive_llm_failures, 2);
+
+        state.clarification_turns = 1;
+        state.phase = RefundCaseStatus::Analyzing;
+        assert_eq!(
+            record_llm_analysis_failure(&mut state),
+            LlmFailureDisposition::ExpireSession
+        );
+        assert_eq!(state.clarification_turns, 0);
+        assert_eq!(state.consecutive_llm_failures, 3);
+    }
 }

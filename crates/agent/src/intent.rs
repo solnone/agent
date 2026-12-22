@@ -1,5 +1,7 @@
 //! Structured inputs, intent decisions, and tool audit records for Role 1.
 
+use std::sync::Arc;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -63,3 +65,13 @@ pub struct AgentAnalysisOutput {
     pub tool_calls: Vec<ToolCallAuditRecord>,
     pub injection_flagged: bool,
 }
+
+/// Progress checkpoint reported by a [`crate::RefundAgent`] during multi-turn LLM analysis.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentAnalysisProgress {
+    pub stage: String,
+    pub turn: usize,
+}
+
+/// Callback invoked by a [`crate::RefundAgent`] to emit progress checkpoints (e.g., Temporal heartbeats).
+pub type AgentProgressCallback = Arc<dyn Fn(AgentAnalysisProgress) + Send + Sync>;

@@ -1105,3 +1105,196 @@ async fn mark_case_terminal_escalates_executing_and_reconciling_cases() {
         .unwrap();
     assert_eq!(updated_rec.status, RefundCaseStatus::FailedManualReview);
 }
+
+#[tokio::test]
+async fn analyze_customer_message_records_progress_heartbeats() {
+    use agent::{
+        AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentError,
+        AgentProgressCallback, RefundAgent, RefundIntentDecision,
+    };
+    use workflows::types::AnalyzeMessageInput;
+
+    struct ProgressReportingAgent;
+
+    #[async_trait]
+    impl RefundAgent for ProgressReportingAgent {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            Ok(AgentAnalysisOutput {
+                decision: RefundIntentDecision::NeedClarification {
+                    missing_fields: vec!["order_no".to_owned()],
+                    reply_text: "請提供訂單編號".to_owned(),
+                },
+                tool_calls: Vec::new(),
+                injection_flagged: false,
+            })
+        }
+
+        async fn analyze_with_progress(
+            &self,
+            input: AgentAnalysisInput,
+            on_progress: Option<AgentProgressCallback>,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            for (stage, turn) in [
+                ("rig model call", 0),
+                ("tool execution", 0),
+                ("rig model call", 1),
+            ] {
+                if let Some(cb) = &on_progress {
+                    cb(AgentAnalysisProgress {
+                        stage: stage.to_owned(),
+                        turn,
+                    });
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            self.analyze(input).await
+        }
+    }
+
+    let progress = |stage: &str, turn: usize| AgentAnalysisProgress {
+        stage: stage.to_owned(),
+        turn,
+    };
+
+    let mut harness = common::setup_harness().await.unwrap();
+    harness.activities.agent = Arc::new(ProgressReportingAgent);
+
+    let heartbeats = Arc::new(Mutex::new(Vec::<AgentAnalysisProgress>::new()));
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .on_heartbeat({
+            let heartbeats = Arc::clone(&heartbeats);
+            move |details| {
+                let item = details
+                    .downcast::<AgentAnalysisProgress>()
+                    .expect("expected AgentAnalysisProgress heartbeat payload");
+                heartbeats.lock().unwrap().push(*item);
+            }
+        })
+        .build();
+
+    let output = env
+        .run(
+            RefundActivities::analyze_customer_message,
+            AnalyzeMessageInput {
+                analysis_input: AgentAnalysisInput {
+                    customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+                    trace_id: "trace-hb".to_owned(),
+                    workflow_id: Some("wf-hb".to_owned()),
+                    history: Vec::new(),
+                    latest_message: "我要退款".to_owned(),
+                },
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        output.output.decision,
+        RefundIntentDecision::NeedClarification { .. }
+    ));
+
+    let recorded = heartbeats.lock().unwrap().clone();
+    assert_eq!(recorded.first(), Some(&progress("starting", 0)));
+    for expected in [
+        progress("rig model call", 0),
+        progress("tool execution", 0),
+        progress("rig model call", 1),
+    ] {
+        assert!(
+            recorded.contains(&expected),
+            "expected heartbeat {expected:?} in {recorded:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn analyze_customer_message_respects_activity_cancellation() {
+    use agent::{AgentAnalysisInput, AgentAnalysisOutput, AgentError, RefundAgent};
+    use temporalio_sdk::{activities::ActivityError, testing::ActivityEnvironmentError};
+    use tokio::sync::Notify;
+    use workflows::types::AnalyzeMessageInput;
+
+    struct HangingAgent {
+        started: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl RefundAgent for HangingAgent {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    let make_input = |tag: &str| AnalyzeMessageInput {
+        analysis_input: AgentAnalysisInput {
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            trace_id: format!("trace-{tag}"),
+            workflow_id: Some(format!("wf-{tag}")),
+            history: Vec::new(),
+            latest_message: "我要退款".to_owned(),
+        },
+    };
+
+    // 1. Pre-cancelled context returns Cancelled immediately.
+    let mut pre_harness = common::setup_harness().await.unwrap();
+    let pre_started = Arc::new(Notify::new());
+    pre_harness.activities.agent = Arc::new(HangingAgent {
+        started: pre_started,
+    });
+    let pre_env = ActivityEnvironment::builder()
+        .register_activities(pre_harness.activities.clone())
+        .build();
+    pre_env.cancel();
+    let pre_res = pre_env
+        .run(
+            RefundActivities::analyze_customer_message,
+            make_input("pre"),
+        )
+        .await;
+    assert!(
+        matches!(
+            pre_res,
+            Err(ActivityEnvironmentError::Activity(
+                ActivityError::Cancelled { .. }
+            ))
+        ),
+        "expected pre-cancelled activity error, got {pre_res:?}"
+    );
+
+    // 2. Mid-flight cancellation interrupts a hanging LLM call promptly.
+    let mut mid_harness = common::setup_harness().await.unwrap();
+    let mid_started = Arc::new(Notify::new());
+    mid_harness.activities.agent = Arc::new(HangingAgent {
+        started: Arc::clone(&mid_started),
+    });
+    let mid_env = ActivityEnvironment::builder()
+        .register_activities(mid_harness.activities.clone())
+        .build();
+    let (mid_res, ()) = tokio::join!(
+        mid_env.run(
+            RefundActivities::analyze_customer_message,
+            make_input("mid")
+        ),
+        async {
+            mid_started.notified().await;
+            mid_env.cancel();
+        }
+    );
+    assert!(
+        matches!(
+            mid_res,
+            Err(ActivityEnvironmentError::Activity(
+                ActivityError::Cancelled { .. }
+            ))
+        ),
+        "expected mid-flight cancelled activity error, got {mid_res:?}"
+    );
+}

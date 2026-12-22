@@ -16,6 +16,7 @@ chrono.workspace = true
 domain.workspace = true
 futures.workspace = true
 infrastructure.workspace = true
+metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 temporalio-client.workspace = true
@@ -23,10 +24,10 @@ temporalio-common.workspace = true
 temporalio-macros.workspace = true
 temporalio-sdk.workspace = true
 temporalio-workflow.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
 temporalio-sdk = { workspace = true, features = ["testing"] }
-tokio.workspace = true

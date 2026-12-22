@@ -16,12 +16,13 @@ use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
     parse_llm_provider, parse_log_file_config, parse_log_format, parse_operational_endpoints,
-    parse_payment_gateway_provider, parse_refund_policy, parse_u16_env,
+    parse_payment_gateway_provider, parse_refund_policy, parse_u16_env, parse_u64_env,
     parse_worker_metrics_bind_addr,
 };
 pub use types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES, DatabasePoolConfig,
-    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, OperationalEndpointsConfig,
+    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
+    DEFAULT_LOG_MAX_FILES, DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat,
+    LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MIN_LLM_CALL_TIMEOUT_SECS, OperationalEndpointsConfig,
     PaymentGatewayKind, TrustedProxyCidr,
 };
 
@@ -54,6 +55,7 @@ pub struct AppConfig {
     pub sidrune_api_key: Option<SecretString>,
     pub sidrune_base_url: String,
     pub sidrune_model: String,
+    pub llm_call_timeout_secs: u64,
     pub payment_gateway_provider: PaymentGatewayKind,
     pub payment_gateway_base_url: Option<String>,
     pub payment_gateway_api_key: Option<SecretString>,
@@ -142,6 +144,11 @@ impl AppConfig {
                 "https://global.sidrune.ai/v1",
             ),
             sidrune_model: env_or_default(&get, "SIDRUNE_MODEL", "gpt-5.4-mini"),
+            llm_call_timeout_secs: parse_u64_env(
+                &get,
+                "LLM_CALL_TIMEOUT_SECS",
+                DEFAULT_LLM_CALL_TIMEOUT_SECS,
+            )?,
             payment_gateway_provider: parse_payment_gateway_provider(&get)?,
             payment_gateway_base_url: env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL"),
             payment_gateway_api_key: env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY")

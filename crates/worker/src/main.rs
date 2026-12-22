@@ -87,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
         task_queue = %config.temporal_task_queue,
         db_max_connections = config.db_pool.max_connections,
         llm_provider = ?config.llm_provider,
+        llm_call_timeout_secs = config.llm_call_timeout_secs,
         "refund-worker started and polling Temporal task queue"
     );
 

@@ -738,3 +738,36 @@ fn log_file_config_defaults_and_parses_rotation_options() {
         })
     ));
 }
+
+#[test]
+fn llm_call_timeout_secs_defaults_and_validates_bounds() {
+    let default_cfg = default_test_config();
+    assert_eq!(
+        default_cfg.llm_call_timeout_secs,
+        DEFAULT_LLM_CALL_TIMEOUT_SECS
+    );
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "LLM_CALL_TIMEOUT_SECS" => Some("60".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.llm_call_timeout_secs, 60);
+
+    for bad in ["4", "301", "abc"] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "LLM_CALL_TIMEOUT_SECS" => Some(bad.to_owned()),
+            _ => None,
+        });
+        assert!(
+            matches!(
+                err,
+                Err(ConfigError::InvalidValue {
+                    key: "LLM_CALL_TIMEOUT_SECS",
+                    ..
+                })
+            ),
+            "expected InvalidValue for LLM_CALL_TIMEOUT_SECS={bad}, got {err:?}"
+        );
+    }
+}

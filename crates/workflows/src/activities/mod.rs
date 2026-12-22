@@ -4,9 +4,9 @@ mod errors;
 mod evaluation;
 mod payment;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use agent::RefundAgent;
+use agent::{AgentAnalysisProgress, AgentProgressCallback, RefundAgent};
 use domain::{
     ActorType, ApprovalTaskRepository, AttachmentStorage, AuditLogRepository,
     CaseAttachmentRepository, DomainError, LineContentFetcher, LineNotifier, NewAuditLog,
@@ -29,6 +29,8 @@ use crate::types::{
 };
 
 use errors::{map_agent_error, map_domain_error, non_retryable};
+
+const LLM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Dependency container implementing `Temporal` activities for refund orchestration.
 #[derive(Clone)]
@@ -99,15 +101,59 @@ impl RefundActivities {
     #[activity]
     pub async fn analyze_customer_message(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: AnalyzeMessageInput,
     ) -> Result<AnalyzeMessageOutput, ActivityError> {
-        let output = self
+        if ctx.is_cancelled() {
+            return Err(ActivityError::cancelled());
+        }
+
+        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(AgentAnalysisProgress {
+            stage: "starting".to_owned(),
+            turn: 0,
+        });
+        let on_progress: AgentProgressCallback = Arc::new(move |progress| {
+            let _ = progress_tx.send(progress);
+        });
+
+        let initial_snapshot = progress_rx.borrow().clone();
+        send_llm_heartbeat(&ctx, initial_snapshot, "initial").await;
+
+        let analysis_fut = self
             .agent
-            .analyze(input.analysis_input)
-            .await
-            .map_err(map_agent_error)?;
-        Ok(AnalyzeMessageOutput { output })
+            .analyze_with_progress(input.analysis_input, Some(on_progress));
+        tokio::pin!(analysis_fut);
+
+        let mut ticker = tokio::time::interval(LLM_HEARTBEAT_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+
+        let mut progress_open = true;
+        loop {
+            tokio::select! {
+                biased;
+                () = ctx.cancelled() => {
+                    warn!("analyze_customer_message activity cancelled by Temporal");
+                    return Err(ActivityError::cancelled());
+                }
+                res = &mut analysis_fut => {
+                    let output = res.map_err(map_agent_error)?;
+                    return Ok(AnalyzeMessageOutput { output });
+                }
+                changed = progress_rx.changed(), if progress_open => {
+                    if changed.is_ok() {
+                        let snapshot = progress_rx.borrow_and_update().clone();
+                        send_llm_heartbeat(&ctx, snapshot, "progress").await;
+                    } else {
+                        progress_open = false;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let snapshot = progress_rx.borrow().clone();
+                    send_llm_heartbeat(&ctx, snapshot, "periodic").await;
+                }
+            }
+        }
     }
 
     /// Runs deterministic eligibility & risk policy evaluation and persists case/approval records.
@@ -219,6 +265,16 @@ impl RefundActivities {
         )
         .await;
         Ok(())
+    }
+}
+
+pub(super) async fn send_llm_heartbeat(
+    ctx: &ActivityContext,
+    snapshot: AgentAnalysisProgress,
+    kind: &'static str,
+) {
+    if let Err(err) = ctx.record_heartbeat(snapshot).await {
+        warn!(kind, error = %err, "failed to record LLM activity heartbeat");
     }
 }
 

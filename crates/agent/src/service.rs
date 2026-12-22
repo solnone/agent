@@ -11,7 +11,7 @@ use domain::{
     ActorType, AuditLogRepository, NewAuditLog, OrderRepository, RefundCaseRepository,
     RefundPolicyConfig,
 };
-use infrastructure::{AppConfig, LlmProviderKind};
+use infrastructure::{AppConfig, DEFAULT_LLM_CALL_TIMEOUT_SECS, LlmProviderKind};
 use rig_core::{
     completion::{
         CompletionRequest, Message,
@@ -32,8 +32,8 @@ use crate::{
         wrap_untrusted_customer_prompt,
     },
     intent::{
-        AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, ToolCallAuditRecord,
-        TurnRole,
+        AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
+        RefundIntentDecision, ToolCallAuditRecord, TurnRole,
     },
     tools::{CheckRefundPolicyTool, LookupOrderTool, ToolTraceRecorder, new_tool_trace_recorder},
 };
@@ -41,18 +41,71 @@ use crate::{
 pub use crate::mock_agent::MockRefundAgent;
 
 const MAX_TOOL_TURNS: usize = 4;
-const LLM_CALL_TIMEOUT_SECS: u64 = 20;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
+
+struct ModelMetadata {
+    provider: &'static str,
+    model_name: String,
+    call_timeout: Duration,
+}
+
+impl ModelMetadata {
+    fn new(provider: &'static str, model_name: &str) -> Self {
+        Self {
+            provider,
+            model_name: model_name.to_owned(),
+            call_timeout: Duration::from_secs(DEFAULT_LLM_CALL_TIMEOUT_SECS),
+        }
+    }
+}
+
+struct CallLogContext<'a> {
+    stage: &'static str,
+    turn: usize,
+    messages: &'a [Message],
+}
+
+fn report_progress(on_progress: Option<&AgentProgressCallback>, stage: &str, turn: usize) {
+    if let Some(cb) = on_progress {
+        cb(AgentAnalysisProgress {
+            stage: stage.to_owned(),
+            turn,
+        });
+    }
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    if timeout.subsec_nanos() == 0 {
+        format!("{}s", timeout.as_secs())
+    } else {
+        format!("{}ms", timeout.as_millis())
+    }
+}
+
+fn estimate_prompt_bytes(messages: &[Message]) -> usize {
+    SYSTEM_PREAMBLE.len() + serde_json::to_string(messages).map_or(0, |s| s.len())
+}
 
 /// Role 1 port: analyzes customer refund conversations using read-only tools.
 #[async_trait]
 pub trait RefundAgent: Send + Sync {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError>;
+
+    /// Runs analysis while emitting optional progress checkpoints for long-running callers.
+    async fn analyze_with_progress(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        report_progress(on_progress.as_ref(), "analyze", 0);
+        self.analyze(input).await
+    }
 }
 
 /// Production `rig-core` agent backed by `OpenAI`, Gemini, or Sidrune AI completion models.
 pub struct RigRefundAgent {
     model: DynModel<Completion>,
+    meta: ModelMetadata,
     orders: Arc<dyn OrderRepository>,
     cases: Arc<dyn RefundCaseRepository>,
     audit_logs: Arc<dyn AuditLogRepository>,
@@ -62,6 +115,7 @@ pub struct RigRefundAgent {
 impl RigRefundAgent {
     fn with_model(
         model: DynModel<Completion>,
+        meta: ModelMetadata,
         orders: Arc<dyn OrderRepository>,
         cases: Arc<dyn RefundCaseRepository>,
         audit_logs: Arc<dyn AuditLogRepository>,
@@ -69,11 +123,19 @@ impl RigRefundAgent {
     ) -> Self {
         Self {
             model,
+            meta,
             orders,
             cases,
             audit_logs,
             policy,
         }
+    }
+
+    /// Overrides the per-call timeout enforced on upstream LLM completion requests.
+    #[must_use]
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.meta.call_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Constructs a `RigRefundAgent` using an `OpenAI` (or OpenAI-compatible) completion model.
@@ -88,7 +150,14 @@ impl RigRefundAgent {
         let model = openai::OpenAI::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self::with_model(model, orders, cases, audit_logs, policy)
+        Self::with_model(
+            model,
+            ModelMetadata::new("openai", model_name),
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        )
     }
 
     /// Constructs a `RigRefundAgent` using a Google Gemini completion model.
@@ -103,7 +172,14 @@ impl RigRefundAgent {
         let model = gemini::Gemini::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self::with_model(model, orders, cases, audit_logs, policy)
+        Self::with_model(
+            model,
+            ModelMetadata::new("gemini", model_name),
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        )
     }
 
     /// Constructs a `RigRefundAgent` using Sidrune AI's OpenAI-compatible Chat Completions endpoint.
@@ -121,14 +197,29 @@ impl RigRefundAgent {
             .client()
             .chat(model_name)
             .erase();
-        Self::with_model(model, orders, cases, audit_logs, policy)
+        Self::with_model(
+            model,
+            ModelMetadata::new("sidrune", model_name),
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        )
     }
 }
 
 #[async_trait]
 impl RefundAgent for RigRefundAgent {
-    #[tracing::instrument(skip_all, fields(trace_id = %input.trace_id, customer_line_id = %input.customer_line_id))]
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        self.analyze_with_progress(input, None).await
+    }
+
+    #[tracing::instrument(skip_all, fields(trace_id = %input.trace_id, customer_line_id = %input.customer_line_id))]
+    async fn analyze_with_progress(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
         let history_flagged = match check_injection_disposition(
             &self.audit_logs,
             &input,
@@ -152,8 +243,13 @@ impl RefundAgent for RigRefundAgent {
         let mut messages: Vec<Message> = vec![Message::user(wrapped_prompt)];
 
         let decision = sanitize_agent_decision(
-            self.run_tool_loop(&lookup_tool, &policy_tool, &mut messages)
-                .await?,
+            self.run_tool_loop(
+                &lookup_tool,
+                &policy_tool,
+                &mut messages,
+                on_progress.as_ref(),
+            )
+            .await?,
         );
 
         Ok(finalize_analysis(
@@ -172,32 +268,69 @@ impl RigRefundAgent {
     async fn call_model_with_timeout(
         &self,
         request: CompletionRequest,
-        stage: &str,
+        log_ctx: CallLogContext<'_>,
     ) -> Result<rig_core::completion::CompletionResponse, AgentError> {
         let started = Instant::now();
-        let outcome = tokio::time::timeout(
-            Duration::from_secs(LLM_CALL_TIMEOUT_SECS),
-            self.model.call(request),
-        )
-        .await;
-        let duration_secs = started.elapsed().as_secs_f64();
+        let outcome = tokio::time::timeout(self.meta.call_timeout, self.model.call(request)).await;
+        let elapsed = started.elapsed();
+        let duration_secs = elapsed.as_secs_f64();
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let (label, result) = match outcome {
             Ok(Ok(resp)) => ("ok", Ok(resp)),
-            Ok(Err(err)) => (
-                "error",
-                Err(AgentError::Provider(format!("{stage} failed: {err}"))),
-            ),
-            Err(_) => (
-                "timeout",
-                Err(AgentError::Provider(format!(
-                    "{stage} timed out after {LLM_CALL_TIMEOUT_SECS}s"
-                ))),
-            ),
+            Ok(Err(err)) => {
+                let message_count = log_ctx.messages.len();
+                let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
+                warn!(
+                    provider = self.meta.provider,
+                    model = %self.meta.model_name,
+                    stage = log_ctx.stage,
+                    turn = log_ctx.turn,
+                    message_count,
+                    prompt_bytes,
+                    elapsed_ms,
+                    error = %err,
+                    "LLM provider call failed"
+                );
+                (
+                    "error",
+                    Err(AgentError::Provider(format!(
+                        "{} failed: {err}",
+                        log_ctx.stage
+                    ))),
+                )
+            }
+            Err(_) => {
+                let timeout_display = format_timeout(self.meta.call_timeout);
+                let message_count = log_ctx.messages.len();
+                let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
+                warn!(
+                    provider = self.meta.provider,
+                    model = %self.meta.model_name,
+                    stage = log_ctx.stage,
+                    turn = log_ctx.turn,
+                    message_count,
+                    prompt_bytes,
+                    timeout_secs = self.meta.call_timeout.as_secs_f64(),
+                    elapsed_ms,
+                    "LLM provider call timed out"
+                );
+                (
+                    "timeout",
+                    Err(AgentError::Provider(format!(
+                        "{} timed out after {timeout_display}",
+                        log_ctx.stage
+                    ))),
+                )
+            }
         };
-        metrics::counter!("llm_calls_total", "stage" => stage.to_owned(), "outcome" => label)
+        metrics::counter!("llm_calls_total", "stage" => log_ctx.stage.to_owned(), "outcome" => label)
             .increment(1);
-        metrics::histogram!("llm_call_duration_seconds", "stage" => stage.to_owned(), "outcome" => label)
-            .record(duration_secs);
+        metrics::histogram!(
+            "llm_call_duration_seconds",
+            "stage" => log_ctx.stage.to_owned(),
+            "outcome" => label
+        )
+        .record(duration_secs);
         result
     }
 
@@ -206,6 +339,7 @@ impl RigRefundAgent {
         lookup_tool: &LookupOrderTool,
         policy_tool: &CheckRefundPolicyTool,
         messages: &mut Vec<Message>,
+        on_progress: Option<&AgentProgressCallback>,
     ) -> Result<RefundIntentDecision, AgentError> {
         let tool_defs = vec![
             Arc::new(tool_definition(lookup_tool)),
@@ -213,7 +347,7 @@ impl RigRefundAgent {
         ];
         let schema = schemars::schema_for!(RefundIntentDecision);
 
-        for _turn in 0..MAX_TOOL_TURNS {
+        for turn in 0..MAX_TOOL_TURNS {
             let (last, earlier) = messages
                 .split_last()
                 .ok_or_else(|| AgentError::InvalidOutput("empty conversation".to_owned()))?;
@@ -223,8 +357,16 @@ impl RigRefundAgent {
                 .tools(tool_defs.clone())
                 .temperature(0.0);
 
+            report_progress(on_progress, "rig model call", turn);
             let response = self
-                .call_model_with_timeout(request, "rig model call")
+                .call_model_with_timeout(
+                    request,
+                    CallLogContext {
+                        stage: "rig model call",
+                        turn,
+                        messages,
+                    },
+                )
                 .await?;
 
             let calls: Vec<ToolCall> = response.tool_calls().cloned().collect();
@@ -248,13 +390,22 @@ impl RigRefundAgent {
                 .output_schema(schema)
                 .temperature(0.0);
 
+                report_progress(on_progress, "rig structured finalization", turn);
                 let finalize_response = self
-                    .call_model_with_timeout(finalize_request, "rig structured finalization")
+                    .call_model_with_timeout(
+                        finalize_request,
+                        CallLogContext {
+                            stage: "rig structured finalization",
+                            turn,
+                            messages,
+                        },
+                    )
                     .await?;
 
                 return Ok(parse_decision_or_clarify(&finalize_response.text()));
             }
 
+            report_progress(on_progress, "tool execution", turn);
             let tool_results = execute_read_only_calls(lookup_tool, policy_tool, &calls).await?;
             messages.push(Message::User {
                 content: tool_results,
@@ -353,43 +504,53 @@ pub fn build_refund_agent(
     audit_logs: Arc<dyn AuditLogRepository>,
     policy: RefundPolicyConfig,
 ) -> Result<Arc<dyn RefundAgent>, AgentError> {
+    let call_timeout = Duration::from_secs(config.llm_call_timeout_secs);
     match config.llm_provider {
         LlmProviderKind::Mock => Ok(Arc::new(MockRefundAgent::new(
             orders, cases, audit_logs, policy,
         ))),
         LlmProviderKind::OpenAi => {
             let api_key = require_api_key(config.openai_api_key.as_ref(), "OPENAI_API_KEY")?;
-            Ok(Arc::new(RigRefundAgent::from_openai(
-                api_key,
-                &config.openai_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            )))
+            Ok(Arc::new(
+                RigRefundAgent::from_openai(
+                    api_key,
+                    &config.openai_model,
+                    orders,
+                    cases,
+                    audit_logs,
+                    policy,
+                )
+                .with_call_timeout(call_timeout),
+            ))
         }
         LlmProviderKind::Gemini => {
             let api_key = require_api_key(config.gemini_api_key.as_ref(), "GEMINI_API_KEY")?;
-            Ok(Arc::new(RigRefundAgent::from_gemini(
-                api_key,
-                &config.gemini_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            )))
+            Ok(Arc::new(
+                RigRefundAgent::from_gemini(
+                    api_key,
+                    &config.gemini_model,
+                    orders,
+                    cases,
+                    audit_logs,
+                    policy,
+                )
+                .with_call_timeout(call_timeout),
+            ))
         }
         LlmProviderKind::Sidrune => {
             let api_key = require_api_key(config.sidrune_api_key.as_ref(), "SIDRUNE_API_KEY")?;
-            Ok(Arc::new(RigRefundAgent::from_sidrune(
-                api_key,
-                &config.sidrune_base_url,
-                &config.sidrune_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            )))
+            Ok(Arc::new(
+                RigRefundAgent::from_sidrune(
+                    api_key,
+                    &config.sidrune_base_url,
+                    &config.sidrune_model,
+                    orders,
+                    cases,
+                    audit_logs,
+                    policy,
+                )
+                .with_call_timeout(call_timeout),
+            ))
         }
     }
 }
@@ -563,10 +724,85 @@ pub(crate) async fn record_analysis_audit(
 
 #[cfg(test)]
 mod tests {
-    use infrastructure::{InMemoryOrderRepository, InMemoryRefundCaseRepository};
+    use infrastructure::{
+        InMemoryAuditLogRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+    };
     use rig_core::completion::message::{ToolFunction, ToolName};
+    use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn format_timeout_renders_whole_seconds_and_subsecond_millis() {
+        assert_eq!(format_timeout(Duration::from_secs(45)), "45s");
+        assert_eq!(format_timeout(Duration::from_millis(150)), "150ms");
+    }
+
+    #[tokio::test]
+    async fn rig_agent_enforces_configured_call_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+        let agent = RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-timeout-test"),
+            &format!("http://{addr}/v1"),
+            "test-model",
+            orders,
+            cases,
+            audit_logs,
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_millis(150));
+
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_progress: AgentProgressCallback = {
+            let recorded = Arc::clone(&recorded);
+            Arc::new(move |progress| {
+                recorded.lock().unwrap().push(progress);
+            })
+        };
+
+        let err = agent
+            .analyze_with_progress(
+                AgentAnalysisInput {
+                    customer_line_id: "U-1".to_owned(),
+                    trace_id: "trace-timeout".to_owned(),
+                    workflow_id: Some("wf-timeout".to_owned()),
+                    history: Vec::new(),
+                    latest_message: "我要退款".to_owned(),
+                },
+                Some(on_progress),
+            )
+            .await
+            .unwrap_err();
+
+        server_task.abort();
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![AgentAnalysisProgress {
+                stage: "rig model call".to_owned(),
+                turn: 0,
+            }]
+        );
+        match err {
+            AgentError::Provider(msg) => {
+                assert!(
+                    msg.contains("rig model call timed out after 150ms"),
+                    "unexpected provider error message: {msg}"
+                );
+            }
+            other => panic!("expected AgentError::Provider timeout, got {other:?}"),
+        }
+    }
 
     #[test]
     fn parse_decision_or_clarify_handles_direct_fenced_and_malformed_json() {

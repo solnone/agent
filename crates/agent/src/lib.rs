@@ -16,8 +16,8 @@ pub use guardrails::{
     wrap_untrusted_customer_prompt,
 };
 pub use intent::{
-    AgentAnalysisInput, AgentAnalysisOutput, ConversationTurn, RefundIntentDecision,
-    ToolCallAuditRecord, TurnRole,
+    AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
+    ConversationTurn, RefundIntentDecision, ToolCallAuditRecord, TurnRole,
 };
 pub use service::{MockRefundAgent, RefundAgent, RigRefundAgent, build_refund_agent};
 pub use tools::{

@@ -192,6 +192,12 @@ pub const DEFAULT_DB_SESSION_LOCK_MAX_CONNECTIONS: u32 = 10;
 pub const DEFAULT_SESSION_LOCK_TIMEOUT_MS: u64 = 5_000;
 /// Minimum permitted advisory lock acquisition timeout (milliseconds).
 pub const MIN_SESSION_LOCK_TIMEOUT_MS: u64 = 100;
+/// Default per-call timeout (seconds) enforced on upstream LLM completion requests.
+pub const DEFAULT_LLM_CALL_TIMEOUT_SECS: u64 = 45;
+/// Minimum permitted per-call timeout (seconds) for upstream LLM completion requests.
+pub const MIN_LLM_CALL_TIMEOUT_SECS: u64 = 5;
+/// Maximum permitted per-call timeout (seconds) for upstream LLM completion requests.
+pub const MAX_LLM_CALL_TIMEOUT_SECS: u64 = 300;
 /// Default bind address for the Worker HTTP probe and Prometheus metrics endpoint.
 pub const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 
