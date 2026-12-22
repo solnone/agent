@@ -771,3 +771,112 @@ fn llm_call_timeout_secs_defaults_and_validates_bounds() {
         );
     }
 }
+
+#[test]
+fn llm_max_tokens_defaults_and_validates_bounds() {
+    assert_eq!(default_test_config().llm_max_tokens, None);
+
+    let disabled_cfg = AppConfig::from_lookup(|key| match key {
+        "LLM_MAX_TOKENS" => Some("0".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(disabled_cfg.llm_max_tokens, None);
+
+    let custom_cfg = AppConfig::from_lookup(|key| match key {
+        "LLM_MAX_TOKENS" => Some("1024".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom_cfg.llm_max_tokens, Some(1024));
+
+    for bad in ["127", "16385", "abc"] {
+        let err = AppConfig::from_lookup(|key| match key {
+            "LLM_MAX_TOKENS" => Some(bad.to_owned()),
+            _ => None,
+        });
+        assert!(
+            matches!(
+                err,
+                Err(ConfigError::InvalidValue {
+                    key: "LLM_MAX_TOKENS",
+                    ..
+                })
+            ),
+            "expected InvalidValue for LLM_MAX_TOKENS={bad}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn llm_fallback_provider_validates_distinct_and_production_invariants() {
+    assert_eq!(default_test_config().llm_fallback_provider, None);
+
+    let valid_dev = AppConfig::from_lookup(|key| match key {
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "LLM_FALLBACK_PROVIDER" => Some("gemini".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        valid_dev.llm_fallback_provider,
+        Some(LlmProviderKind::Gemini)
+    );
+
+    let duplicate = AppConfig::from_lookup(|key| match key {
+        "LLM_PROVIDER" | "LLM_FALLBACK_PROVIDER" => Some("openai".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        duplicate,
+        Err(ConfigError::InvalidValue {
+            key: "LLM_FALLBACK_PROVIDER",
+            ..
+        })
+    ));
+
+    let invalid = AppConfig::from_lookup(|key| match key {
+        "LLM_FALLBACK_PROVIDER" => Some("unknown".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        invalid,
+        Err(ConfigError::InvalidValue {
+            key: "LLM_FALLBACK_PROVIDER",
+            ..
+        })
+    ));
+
+    let mut prod_cfg = default_test_config();
+    prod_cfg.app_env = AppEnvironment::Production;
+    prod_cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
+    prod_cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
+    prod_cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    prod_cfg.enable_line_simulator = false;
+    prod_cfg.temporal_enabled = true;
+    prod_cfg.payment_gateway_provider = PaymentGatewayKind::Http;
+    prod_cfg.payment_gateway_base_url = Some("https://psp.example.com".to_owned());
+    prod_cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
+    prod_cfg.metrics_bearer_token = Some(SecretString::from(
+        "prod-metrics-bearer-token-at-least-32-bytes",
+    ));
+    prod_cfg.llm_provider = LlmProviderKind::OpenAi;
+    prod_cfg.openai_api_key = Some(SecretString::from("sk-openai-prod"));
+    prod_cfg.llm_fallback_provider = Some(LlmProviderKind::Mock);
+    assert!(matches!(
+        prod_cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "LLM_FALLBACK_PROVIDER",
+            ..
+        })
+    ));
+
+    prod_cfg.llm_fallback_provider = Some(LlmProviderKind::Gemini);
+    assert!(matches!(
+        prod_cfg.validate(),
+        Err(ConfigError::MissingEnv("GEMINI_API_KEY"))
+    ));
+
+    prod_cfg.gemini_api_key = Some(SecretString::from("gemini-prod-key"));
+    assert!(prod_cfg.validate().is_ok());
+}

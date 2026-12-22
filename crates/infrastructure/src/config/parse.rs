@@ -100,23 +100,37 @@ where
     }
 }
 
-pub(super) fn parse_llm_provider<F>(get: &F) -> Result<LlmProviderKind, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    match env_or_default(get, "LLM_PROVIDER", "mock")
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
+fn parse_llm_provider_str(key: &'static str, raw: &str) -> Result<LlmProviderKind, ConfigError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "mock" => Ok(LlmProviderKind::Mock),
         "openai" => Ok(LlmProviderKind::OpenAi),
         "gemini" => Ok(LlmProviderKind::Gemini),
         "sidrune" | "sidrune-ai" | "sidrune_ai" => Ok(LlmProviderKind::Sidrune),
         other => Err(ConfigError::InvalidValue {
-            key: "LLM_PROVIDER",
+            key,
             reason: format!("unsupported provider '{other}', expected mock|openai|gemini|sidrune"),
         }),
+    }
+}
+
+pub(super) fn parse_llm_provider<F>(get: &F) -> Result<LlmProviderKind, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw = env_or_default(get, "LLM_PROVIDER", "mock");
+    parse_llm_provider_str("LLM_PROVIDER", &raw)
+}
+
+pub(super) fn parse_optional_llm_provider<F>(
+    get: &F,
+    key: &'static str,
+) -> Result<Option<LlmProviderKind>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(None),
+        Some(raw) => parse_llm_provider_str(key, &raw).map(Some),
     }
 }
 
@@ -249,6 +263,25 @@ where
             key,
             reason: format!("invalid unsigned integer '{raw}'"),
         }),
+    }
+}
+
+pub(super) fn parse_optional_u64_env<F>(
+    get: &F,
+    key: &'static str,
+) -> Result<Option<u64>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match env_non_empty(get, key) {
+        None => Ok(None),
+        Some(raw) => match raw.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
+            key,
+            reason: format!("invalid unsigned integer '{raw}'"),
+        })? {
+            0 => Ok(None),
+            value => Ok(Some(value)),
+        },
     }
 }
 

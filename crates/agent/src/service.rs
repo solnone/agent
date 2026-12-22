@@ -47,6 +47,7 @@ struct ModelMetadata {
     provider: &'static str,
     model_name: String,
     call_timeout: Duration,
+    max_tokens: Option<u64>,
 }
 
 impl ModelMetadata {
@@ -55,6 +56,7 @@ impl ModelMetadata {
             provider,
             model_name: model_name.to_owned(),
             call_timeout: Duration::from_secs(DEFAULT_LLM_CALL_TIMEOUT_SECS),
+            max_tokens: None,
         }
     }
 }
@@ -135,6 +137,13 @@ impl RigRefundAgent {
     #[must_use]
     pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
         self.meta.call_timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    /// Sets an optional output token cap forwarded on upstream LLM completion requests.
+    #[must_use]
+    pub fn with_max_tokens(mut self, max_tokens: Option<u64>) -> Self {
+        self.meta.max_tokens = max_tokens;
         self
     }
 
@@ -355,6 +364,7 @@ impl RigRefundAgent {
                 .preamble(SYSTEM_PREAMBLE)
                 .messages(earlier.to_vec())
                 .tools(tool_defs.clone())
+                .max_tokens(self.meta.max_tokens)
                 .temperature(0.0);
 
             report_progress(on_progress, "rig model call", turn);
@@ -388,6 +398,7 @@ impl RigRefundAgent {
                 .preamble(SYSTEM_PREAMBLE)
                 .messages(messages.clone())
                 .output_schema(schema)
+                .max_tokens(self.meta.max_tokens)
                 .temperature(0.0);
 
                 report_progress(on_progress, "rig structured finalization", turn);
@@ -445,10 +456,8 @@ async fn execute_read_only_calls(
     policy_tool: &CheckRefundPolicyTool,
     calls: &[ToolCall],
 ) -> Result<Vec<UserContent>, AgentError> {
-    let mut ctx = ToolContext::default();
-    let mut results = Vec::with_capacity(calls.len());
-
-    for call in calls {
+    let futures = calls.iter().map(|call| async move {
+        let mut ctx = ToolContext::default();
         let name = call.function.name.as_str();
         let args_val = call.function.arguments_value();
         let payload = match name {
@@ -461,14 +470,14 @@ async fn execute_read_only_calls(
             }
         };
 
-        results.push(UserContent::tool_result(
+        Ok::<UserContent, AgentError>(UserContent::tool_result(
             call.id.clone(),
             call.function.name.clone(),
             vec![ToolResultContent::json(payload)],
-        ));
-    }
+        ))
+    });
 
-    Ok(results)
+    futures::future::try_join_all(futures).await
 }
 
 fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
@@ -496,8 +505,74 @@ fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
     }
 }
 
-/// Builds the configured `RefundAgent` implementation from `AppConfig`.
-pub fn build_refund_agent(
+/// Composite `RefundAgent` that fails over to a secondary provider on transient
+/// [`AgentError::Provider`] failures (timeouts, 5xx, rate limits).
+pub struct FallbackRefundAgent {
+    primary: Arc<dyn RefundAgent>,
+    fallback: Arc<dyn RefundAgent>,
+    primary_name: &'static str,
+    fallback_name: &'static str,
+}
+
+impl FallbackRefundAgent {
+    /// Constructs a failover agent pairing a primary and fallback provider.
+    pub fn new(
+        primary: Arc<dyn RefundAgent>,
+        fallback: Arc<dyn RefundAgent>,
+        primary_name: &'static str,
+        fallback_name: &'static str,
+    ) -> Self {
+        Self {
+            primary,
+            fallback,
+            primary_name,
+            fallback_name,
+        }
+    }
+}
+
+#[async_trait]
+impl RefundAgent for FallbackRefundAgent {
+    async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        self.analyze_with_progress(input, None).await
+    }
+
+    async fn analyze_with_progress(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        match self
+            .primary
+            .analyze_with_progress(input.clone(), on_progress.clone())
+            .await
+        {
+            Ok(output) => Ok(output),
+            Err(AgentError::Provider(err_msg)) => {
+                warn!(
+                    primary = self.primary_name,
+                    fallback = self.fallback_name,
+                    error = %err_msg,
+                    "primary LLM provider failed; failing over to fallback provider"
+                );
+                metrics::counter!(
+                    "llm_provider_failover_total",
+                    "primary" => self.primary_name,
+                    "fallback" => self.fallback_name
+                )
+                .increment(1);
+                report_progress(on_progress.as_ref(), "fallback provider", 0);
+                self.fallback
+                    .analyze_with_progress(input, on_progress)
+                    .await
+            }
+            Err(other) => Err(other),
+        }
+    }
+}
+
+fn build_provider_agent(
+    provider: LlmProviderKind,
     config: &AppConfig,
     orders: Arc<dyn OrderRepository>,
     cases: Arc<dyn RefundCaseRepository>,
@@ -505,7 +580,7 @@ pub fn build_refund_agent(
     policy: RefundPolicyConfig,
 ) -> Result<Arc<dyn RefundAgent>, AgentError> {
     let call_timeout = Duration::from_secs(config.llm_call_timeout_secs);
-    match config.llm_provider {
+    match provider {
         LlmProviderKind::Mock => Ok(Arc::new(MockRefundAgent::new(
             orders, cases, audit_logs, policy,
         ))),
@@ -520,7 +595,8 @@ pub fn build_refund_agent(
                     audit_logs,
                     policy,
                 )
-                .with_call_timeout(call_timeout),
+                .with_call_timeout(call_timeout)
+                .with_max_tokens(config.llm_max_tokens),
             ))
         }
         LlmProviderKind::Gemini => {
@@ -534,7 +610,8 @@ pub fn build_refund_agent(
                     audit_logs,
                     policy,
                 )
-                .with_call_timeout(call_timeout),
+                .with_call_timeout(call_timeout)
+                .with_max_tokens(config.llm_max_tokens),
             ))
         }
         LlmProviderKind::Sidrune => {
@@ -549,10 +626,45 @@ pub fn build_refund_agent(
                     audit_logs,
                     policy,
                 )
-                .with_call_timeout(call_timeout),
+                .with_call_timeout(call_timeout)
+                .with_max_tokens(config.llm_max_tokens),
             ))
         }
     }
+}
+
+/// Builds the configured `RefundAgent` implementation from `AppConfig`.
+pub fn build_refund_agent(
+    config: &AppConfig,
+    orders: Arc<dyn OrderRepository>,
+    cases: Arc<dyn RefundCaseRepository>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    policy: RefundPolicyConfig,
+) -> Result<Arc<dyn RefundAgent>, AgentError> {
+    let primary = build_provider_agent(
+        config.llm_provider,
+        config,
+        Arc::clone(&orders),
+        Arc::clone(&cases),
+        Arc::clone(&audit_logs),
+        policy.clone(),
+    )?;
+
+    let Some(fallback_kind) = config.llm_fallback_provider else {
+        return Ok(primary);
+    };
+    if fallback_kind == config.llm_provider {
+        return Err(AgentError::Configuration(
+            "LLM_FALLBACK_PROVIDER must differ from LLM_PROVIDER".to_owned(),
+        ));
+    }
+    let fallback = build_provider_agent(fallback_kind, config, orders, cases, audit_logs, policy)?;
+    Ok(Arc::new(FallbackRefundAgent::new(
+        primary,
+        fallback,
+        config.llm_provider.as_str(),
+        fallback_kind.as_str(),
+    )))
 }
 
 fn require_api_key<'a>(
@@ -881,6 +993,232 @@ mod tests {
         assert!(matches!(
             execute_read_only_calls(&lookup_tool, &policy_tool, &[bad_args]).await,
             Err(AgentError::ToolExecution(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_read_only_calls_runs_multiple_tools_and_preserves_order() {
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let trace = new_tool_trace_recorder();
+        let lookup_tool = LookupOrderTool::new("U-1", orders.clone(), trace.clone());
+        let policy_tool =
+            CheckRefundPolicyTool::new("U-1", orders, cases, RefundPolicyConfig::default(), trace);
+
+        let calls = vec![
+            ToolCall::from_wire(
+                "call-lookup",
+                ToolFunction::new(
+                    ToolName::new(LookupOrderTool::NAME).unwrap(),
+                    serde_json::json!({ "order_no": "ORD-MISSING-1" }),
+                ),
+            ),
+            ToolCall::from_wire(
+                "call-policy",
+                ToolFunction::new(
+                    ToolName::new(CheckRefundPolicyTool::NAME).unwrap(),
+                    serde_json::json!({ "order_no": "ORD-MISSING-1" }),
+                ),
+            ),
+        ];
+
+        let results = execute_read_only_calls(&lookup_tool, &policy_tool, &calls)
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 2);
+
+        let ids: Vec<_> = results
+            .iter()
+            .map(|item| match item {
+                UserContent::ToolResult(res) => res.call.clone(),
+                other => panic!("expected ToolResult, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(ids, vec![calls[0].id.clone(), calls[1].id.clone()]);
+    }
+
+    struct StubAgent {
+        kind: StubOutcome,
+    }
+
+    enum StubOutcome {
+        OkReply(&'static str),
+        ProviderErr(&'static str),
+        ToolErr(&'static str),
+    }
+
+    #[async_trait]
+    impl RefundAgent for StubAgent {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            match self.kind {
+                StubOutcome::OkReply(reply) => Ok(AgentAnalysisOutput {
+                    decision: RefundIntentDecision::NeedClarification {
+                        missing_fields: vec!["order_no".to_owned()],
+                        reply_text: reply.to_owned(),
+                    },
+                    tool_calls: Vec::new(),
+                    injection_flagged: false,
+                }),
+                StubOutcome::ProviderErr(msg) => Err(AgentError::Provider(msg.to_owned())),
+                StubOutcome::ToolErr(msg) => Err(AgentError::ToolExecution(msg.to_owned())),
+            }
+        }
+    }
+
+    fn sample_input() -> AgentAnalysisInput {
+        AgentAnalysisInput {
+            customer_line_id: "U-1".to_owned(),
+            trace_id: "trace-fb".to_owned(),
+            workflow_id: Some("wf-fb".to_owned()),
+            history: Vec::new(),
+            latest_message: "我要退款".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_agent_fails_over_on_provider_error_and_preserves_non_provider_errors() {
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_progress: AgentProgressCallback = {
+            let recorded = Arc::clone(&recorded);
+            Arc::new(move |progress| {
+                recorded.lock().unwrap().push(progress);
+            })
+        };
+
+        let failover = FallbackRefundAgent::new(
+            Arc::new(StubAgent {
+                kind: StubOutcome::ProviderErr("upstream timeout"),
+            }),
+            Arc::new(StubAgent {
+                kind: StubOutcome::OkReply("from fallback"),
+            }),
+            "sidrune",
+            "gemini",
+        );
+
+        let out = failover
+            .analyze_with_progress(sample_input(), Some(on_progress))
+            .await
+            .unwrap();
+        assert_eq!(
+            out.decision,
+            RefundIntentDecision::NeedClarification {
+                missing_fields: vec!["order_no".to_owned()],
+                reply_text: "from fallback".to_owned(),
+            }
+        );
+        let events = recorded.lock().unwrap().clone();
+        assert!(
+            events.iter().any(|e| e.stage == "fallback provider"),
+            "expected fallback progress event, got {events:?}"
+        );
+
+        let non_provider = FallbackRefundAgent::new(
+            Arc::new(StubAgent {
+                kind: StubOutcome::ToolErr("bad args"),
+            }),
+            Arc::new(StubAgent {
+                kind: StubOutcome::OkReply("should not run"),
+            }),
+            "sidrune",
+            "gemini",
+        );
+        assert!(matches!(
+            non_provider.analyze(sample_input()).await,
+            Err(AgentError::ToolExecution(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn rig_timeout_fails_over_to_fallback_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((_stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+        let primary = Arc::new(
+            RigRefundAgent::from_sidrune(
+                &SecretString::from("sk-timeout-test"),
+                &format!("http://{addr}/v1"),
+                "test-model",
+                orders.clone(),
+                cases.clone(),
+                audit_logs.clone(),
+                RefundPolicyConfig::default(),
+            )
+            .with_call_timeout(Duration::from_millis(100))
+            .with_max_tokens(Some(512)),
+        );
+        let fallback = Arc::new(MockRefundAgent::new(
+            orders,
+            cases,
+            audit_logs,
+            RefundPolicyConfig::default(),
+        ));
+        let agent = FallbackRefundAgent::new(primary, fallback, "sidrune", "mock");
+
+        let out = agent.analyze(sample_input()).await.unwrap();
+        server_task.abort();
+        assert!(matches!(
+            out.decision,
+            RefundIntentDecision::NeedClarification { .. }
+        ));
+    }
+
+    #[test]
+    fn build_refund_agent_supports_fallback_provider_and_rejects_duplicate() {
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+        let mut config = AppConfig::from_lookup(|_| None).unwrap();
+        config.llm_provider = LlmProviderKind::Sidrune;
+        config.sidrune_api_key = Some(SecretString::from("sk-sidrune"));
+        config.llm_max_tokens = Some(1024);
+
+        config.llm_fallback_provider = Some(LlmProviderKind::Gemini);
+        config.gemini_api_key = None;
+        assert!(matches!(
+            build_refund_agent(
+                &config,
+                orders.clone(),
+                cases.clone(),
+                audit_logs.clone(),
+                RefundPolicyConfig::default(),
+            ),
+            Err(AgentError::Configuration(_))
+        ));
+
+        config.gemini_api_key = Some(SecretString::from("gemini-key"));
+        assert!(
+            build_refund_agent(
+                &config,
+                orders.clone(),
+                cases.clone(),
+                audit_logs.clone(),
+                RefundPolicyConfig::default(),
+            )
+            .is_ok()
+        );
+
+        config.llm_fallback_provider = Some(LlmProviderKind::Sidrune);
+        assert!(matches!(
+            build_refund_agent(
+                &config,
+                orders,
+                cases,
+                audit_logs,
+                RefundPolicyConfig::default(),
+            ),
+            Err(AgentError::Configuration(_))
         ));
     }
 }

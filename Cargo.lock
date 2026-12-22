@@ -15,6 +15,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "domain",
+ "futures",
  "infrastructure",
  "metrics",
  "rig-core",

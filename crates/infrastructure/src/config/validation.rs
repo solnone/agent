@@ -12,8 +12,8 @@ use super::{
     AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
     types::{
         AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
-        LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MIN_LLM_CALL_TIMEOUT_SECS,
-        MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
+        LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_TOKENS, MIN_LLM_CALL_TIMEOUT_SECS,
+        MIN_LLM_MAX_TOKENS, MIN_SESSION_LOCK_TIMEOUT_MS, PaymentGatewayKind,
     },
 };
 
@@ -23,7 +23,12 @@ impl AppConfig {
         validate_refund_policy(&self.refund_policy)?;
         validate_db_pool(&self.db_pool)?;
         validate_log_file(&self.log_file)?;
-        validate_llm_config(self.llm_call_timeout_secs)?;
+        validate_llm_config(
+            self.llm_provider,
+            self.llm_call_timeout_secs,
+            self.llm_max_tokens,
+            self.llm_fallback_provider,
+        )?;
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
         {
@@ -219,6 +224,12 @@ impl AppConfig {
                     reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
                 });
             }
+            if self.llm_fallback_provider == Some(LlmProviderKind::Mock) {
+                return Err(ConfigError::InsecureConfig {
+                    key: "LLM_FALLBACK_PROVIDER",
+                    reason: "mock fallback LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                });
+            }
             if self.payment_gateway_provider == PaymentGatewayKind::Mock {
                 return Err(ConfigError::InsecureConfig {
                     key: "PAYMENT_GATEWAY_PROVIDER",
@@ -244,7 +255,15 @@ impl AppConfig {
     }
 
     fn validate_production_llm_credentials(&self) -> Result<(), ConfigError> {
-        match self.llm_provider {
+        self.validate_provider_credentials(self.llm_provider)?;
+        if let Some(fallback) = self.llm_fallback_provider {
+            self.validate_provider_credentials(fallback)?;
+        }
+        Ok(())
+    }
+
+    fn validate_provider_credentials(&self, provider: LlmProviderKind) -> Result<(), ConfigError> {
+        match provider {
             LlmProviderKind::OpenAi if self.openai_api_key.is_none() => {
                 Err(ConfigError::MissingEnv("OPENAI_API_KEY"))
             }
@@ -269,13 +288,32 @@ fn validate_log_file(log_file: &LogFileConfig) -> Result<(), ConfigError> {
     Ok(())
 }
 
-fn validate_llm_config(llm_call_timeout_secs: u64) -> Result<(), ConfigError> {
+fn validate_llm_config(
+    llm_provider: LlmProviderKind,
+    llm_call_timeout_secs: u64,
+    llm_max_tokens: Option<u64>,
+    llm_fallback_provider: Option<LlmProviderKind>,
+) -> Result<(), ConfigError> {
     if !(MIN_LLM_CALL_TIMEOUT_SECS..=MAX_LLM_CALL_TIMEOUT_SECS).contains(&llm_call_timeout_secs) {
         return Err(ConfigError::InvalidValue {
             key: "LLM_CALL_TIMEOUT_SECS",
             reason: format!(
                 "must be between {MIN_LLM_CALL_TIMEOUT_SECS} and {MAX_LLM_CALL_TIMEOUT_SECS}"
             ),
+        });
+    }
+    if let Some(max_tokens) = llm_max_tokens
+        && !(MIN_LLM_MAX_TOKENS..=MAX_LLM_MAX_TOKENS).contains(&max_tokens)
+    {
+        return Err(ConfigError::InvalidValue {
+            key: "LLM_MAX_TOKENS",
+            reason: format!("must be between {MIN_LLM_MAX_TOKENS} and {MAX_LLM_MAX_TOKENS}"),
+        });
+    }
+    if llm_fallback_provider == Some(llm_provider) {
+        return Err(ConfigError::InvalidValue {
+            key: "LLM_FALLBACK_PROVIDER",
+            reason: "must differ from LLM_PROVIDER".to_owned(),
         });
     }
     Ok(())

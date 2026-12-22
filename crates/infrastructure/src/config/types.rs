@@ -148,6 +148,18 @@ pub enum LlmProviderKind {
     Sidrune,
 }
 
+impl LlmProviderKind {
+    /// Returns the canonical lowercase identifier used in config and metrics labels.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mock => "mock",
+            Self::OpenAi => "openai",
+            Self::Gemini => "gemini",
+            Self::Sidrune => "sidrune",
+        }
+    }
+}
+
 /// Supported payment gateway backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaymentGatewayKind {
@@ -198,6 +210,10 @@ pub const DEFAULT_LLM_CALL_TIMEOUT_SECS: u64 = 45;
 pub const MIN_LLM_CALL_TIMEOUT_SECS: u64 = 5;
 /// Maximum permitted per-call timeout (seconds) for upstream LLM completion requests.
 pub const MAX_LLM_CALL_TIMEOUT_SECS: u64 = 300;
+/// Minimum permitted `LLM_MAX_TOKENS` output cap when configured.
+pub const MIN_LLM_MAX_TOKENS: u64 = 128;
+/// Maximum permitted `LLM_MAX_TOKENS` output cap when configured.
+pub const MAX_LLM_MAX_TOKENS: u64 = 16_384;
 /// Default bind address for the Worker HTTP probe and Prometheus metrics endpoint.
 pub const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 

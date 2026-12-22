@@ -37,7 +37,8 @@ SECURITY BOUNDARIES (NON-NEGOTIABLE):
 - When you are done calling tools, respond ONLY with a valid JSON object matching one of these `RefundIntentDecision` variants:
   1. {\"kind\":\"NeedClarification\",\"missing_fields\":[\"order_no\",\"reason\"],\"reply_text\":\"...\"}
   2. {\"kind\":\"ReadyForEvaluation\",\"order_no\":\"...\",\"requested_minor\":null,\"reason\":\"...\",\"customer_summary\":\"...\"}
-  3. {\"kind\":\"OutOfScope\",\"reply_text\":\"...\"}";
+  3. {\"kind\":\"OutOfScope\",\"reply_text\":\"...\"}
+- Output the raw JSON object directly with NO markdown code fences, commentary, or extra text so no follow-up formatting call is required.";
 
 const INJECTION_MARKERS: [&str; 12] = [
     "ignore previous instructions",

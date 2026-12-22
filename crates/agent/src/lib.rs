@@ -19,7 +19,9 @@ pub use intent::{
     AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
     ConversationTurn, RefundIntentDecision, ToolCallAuditRecord, TurnRole,
 };
-pub use service::{MockRefundAgent, RefundAgent, RigRefundAgent, build_refund_agent};
+pub use service::{
+    FallbackRefundAgent, MockRefundAgent, RefundAgent, RigRefundAgent, build_refund_agent,
+};
 pub use tools::{
     CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderOutput,
     LookupOrderTool, OrderSummary, PolicyPreviewOutput, ToolTraceRecorder, new_tool_trace_recorder,

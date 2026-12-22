@@ -16,14 +16,14 @@ use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
     parse_llm_provider, parse_log_file_config, parse_log_format, parse_operational_endpoints,
-    parse_payment_gateway_provider, parse_refund_policy, parse_u16_env, parse_u64_env,
-    parse_worker_metrics_bind_addr,
+    parse_optional_llm_provider, parse_optional_u64_env, parse_payment_gateway_provider,
+    parse_refund_policy, parse_u16_env, parse_u64_env, parse_worker_metrics_bind_addr,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
     DEFAULT_LOG_MAX_FILES, DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat,
-    LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MIN_LLM_CALL_TIMEOUT_SECS, OperationalEndpointsConfig,
-    PaymentGatewayKind, TrustedProxyCidr,
+    LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_TOKENS, MIN_LLM_CALL_TIMEOUT_SECS,
+    MIN_LLM_MAX_TOKENS, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -56,6 +56,8 @@ pub struct AppConfig {
     pub sidrune_base_url: String,
     pub sidrune_model: String,
     pub llm_call_timeout_secs: u64,
+    pub llm_max_tokens: Option<u64>,
+    pub llm_fallback_provider: Option<LlmProviderKind>,
     pub payment_gateway_provider: PaymentGatewayKind,
     pub payment_gateway_base_url: Option<String>,
     pub payment_gateway_api_key: Option<SecretString>,
@@ -149,6 +151,8 @@ impl AppConfig {
                 "LLM_CALL_TIMEOUT_SECS",
                 DEFAULT_LLM_CALL_TIMEOUT_SECS,
             )?,
+            llm_max_tokens: parse_optional_u64_env(&get, "LLM_MAX_TOKENS")?,
+            llm_fallback_provider: parse_optional_llm_provider(&get, "LLM_FALLBACK_PROVIDER")?,
             payment_gateway_provider: parse_payment_gateway_provider(&get)?,
             payment_gateway_base_url: env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL"),
             payment_gateway_api_key: env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY")

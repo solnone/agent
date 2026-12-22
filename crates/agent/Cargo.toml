@@ -13,6 +13,7 @@ workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 domain.workspace = true
+futures.workspace = true
 infrastructure.workspace = true
 metrics.workspace = true
 rig-core.workspace = true
