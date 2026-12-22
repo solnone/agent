@@ -1,0 +1,45 @@
+name: LLM Model Availability Check
+
+on:
+  schedule:
+    # Daily at 01:00 UTC (09:00 Asia/Taipei)
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      provider:
+        description: "Provider to check (default: all configured providers)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - openai
+          - gemini
+          - sidrune
+
+permissions:
+  contents: read
+
+jobs:
+  check-llm-models:
+    name: Verify Configured LLM Models
+    runs-on: ubuntu-latest
+    env:
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
+      LLM_FALLBACK_PROVIDER: ${{ vars.LLM_FALLBACK_PROVIDER }}
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+      SIDRUNE_API_KEY: ${{ secrets.SIDRUNE_API_KEY }}
+      SIDRUNE_BASE_URL: ${{ vars.SIDRUNE_BASE_URL }}
+      SIDRUNE_MODEL: ${{ vars.SIDRUNE_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check configured LLM models against provider APIs
+        run: |
+          if [ "${{ inputs.provider }}" = "all" ] || [ -z "${{ inputs.provider }}" ]; then
+            python3 scripts/list_llm_models.py --all --check
+          else
+            python3 scripts/list_llm_models.py --provider "${{ inputs.provider }}" --check
+          fi

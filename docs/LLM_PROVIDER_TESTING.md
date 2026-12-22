@@ -155,7 +155,10 @@ Invoke-RestMethod -Uri "https://generativelanguage.googleapis.com/v1beta/models/
 ## 4. 常見問題與逾時／韌性設計說明
 
 - **`401 Unauthorized` / `403 Forbidden`**：API Key 無效、過期，或 `.env` 未正確填入對應變數。
-- **`404 Not Found`**：`*_MODEL` 名稱不存在（例如 Sidrune 上沒有該模型），或 `SIDRUNE_BASE_URL` 路徑設定有誤。
+- **`404 Not Found` / `model_not_found`（模型下線或名稱錯誤）**：
+  - [`crates/agent/src/service.rs`](../crates/agent/src/service.rs) 會將 HTTP `404` 或 `model_not_found` 分類為 `AgentError::ModelNotFound`，記錄 `llm_model_not_found_total{provider, model}`（對應 Prometheus `LlmModelNotFound` Critical 告警）。
+  - 若有設定 `LLM_FALLBACK_PROVIDER`，`FallbackRefundAgent` 會**立即熔斷主 provider（預設冷卻 `300s`，不等連續失敗 3 次）**並切換至備援 provider；若無備援可用，Temporal 會將其視為 `non_retryable` 錯誤，不白費 4 次重試而是直接觸發 Workflow 優雅降級。
+  - 可透過 `python3 scripts/list_llm_models.py --check`（驗證主／備援模型）或 `--all --check`（驗證所有已設定 API Key 的 provider）即時檢查模型是否仍在清單內；本專案亦附帶每日排程巡檢 workflow [`.github/workflows/llm-model-check.yml`](../.github/workflows/llm-model-check.yml)（需於 GitHub Repository Secrets/Variables 設定對應 `*_API_KEY` 與 `*_MODEL`）。
 - **`transient LLM provider error: rig model call timed out` / `503 Server Unavailable`**：
   - **逾時與重試層級**：
     - 單次 LLM 呼叫由 `LLM_CALL_TIMEOUT_SECS` 控制（預設 `45s`，範圍 `5..=300s`），並會輸出包含 `provider`、`model`、`stage`、`turn`、`message_count`、`prompt_bytes`、`elapsed_ms` 的 `tracing::warn!`。
@@ -178,6 +181,7 @@ Invoke-RestMethod -Uri "https://generativelanguage.googleapis.com/v1beta/models/
 | `llm_provider_calls_total` | `provider`, `stage`, `outcome` | 依 provider 細分的呼叫總數 |
 | `llm_call_duration_seconds` | `stage`, `outcome` | 呼叫延遲直方圖 |
 | `llm_slow_calls_total` | `provider`, `stage` | 成功但耗時達逾時預算 50% 以上的慢請求 |
+| `llm_model_not_found_total` | `provider`, `model` | 上游回傳 HTTP 404 / `model_not_found` 的次數（觸發立即熔斷與 Critical 告警） |
 | `llm_provider_failover_total` | `primary`, `fallback` | 主 provider 失敗後切換至備援的次數 |
 | `llm_provider_circuit_opened_total` | `primary` | 主 provider 熔斷器開啟次數 |
 | `llm_provider_circuit_bypass_total` | `primary`, `fallback` | 熔斷冷卻期間直接走備援的次數 |

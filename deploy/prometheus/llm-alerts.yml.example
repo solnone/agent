@@ -12,10 +12,19 @@ groups:
           summary: "LLM calls are timing out"
           description: "{{ $value }} LLM call(s) timed out in stage={{ $labels.stage }} over the last 5 minutes."
 
+      - alert: LlmModelNotFound
+        expr: sum by (provider, model) (increase(llm_model_not_found_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Configured LLM model not found (HTTP 404)"
+          description: "Provider={{ $labels.provider }} model={{ $labels.model }} returned 404/model_not_found {{ $value }} time(s) in 5m. Update the model configuration immediately."
+
       - alert: LlmCallErrorRateHigh
         expr: |
           (
-            sum(rate(llm_calls_total{outcome=~"error|timeout"}[5m]))
+            sum(rate(llm_calls_total{outcome=~"error|timeout|model_not_found"}[5m]))
             /
             clamp_min(sum(rate(llm_calls_total[5m])), 1e-6)
           ) > 0.10

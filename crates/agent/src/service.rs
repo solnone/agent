@@ -23,7 +23,7 @@ use rig_core::{
     tool::{Tool, ToolContext, tool_definition},
 };
 use secrecy::{ExposeSecret, SecretString};
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     error::AgentError,
@@ -44,6 +44,7 @@ const MAX_TOOL_TURNS: usize = 4;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
 const DEFAULT_FAILOVER_BREAKER_THRESHOLD: u32 = 3;
 const DEFAULT_FAILOVER_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
+const DEFAULT_MODEL_NOT_FOUND_COOLDOWN: Duration = Duration::from_secs(300);
 
 struct ModelMetadata {
     provider: &'static str,
@@ -92,6 +93,23 @@ fn format_timeout(timeout: Duration) -> String {
 
 fn is_slow_call(elapsed: Duration, timeout: Duration) -> bool {
     timeout >= Duration::from_secs(2) && elapsed.saturating_mul(2) >= timeout
+}
+
+fn is_model_not_found_error(err: &rig_core::error::ProviderError) -> bool {
+    let report = err.report();
+    if report.http_status == Some(404) {
+        return true;
+    }
+    if let Some(code) = report.code.as_deref() {
+        let lower = code.to_ascii_lowercase();
+        if lower == "model_not_found" || lower == "not_found" {
+            return true;
+        }
+    }
+    let lower_msg = report.message.to_ascii_lowercase();
+    lower_msg.contains("model_not_found")
+        || (lower_msg.contains("model") && lower_msg.contains("not found"))
+        || lower_msg.contains("does not exist")
 }
 
 fn estimate_prompt_bytes(messages: &[Message]) -> usize {
@@ -297,6 +315,59 @@ impl RefundAgent for RigRefundAgent {
 }
 
 impl RigRefundAgent {
+    fn classify_provider_error(
+        &self,
+        err: &rig_core::error::ProviderError,
+        log_ctx: &CallLogContext<'_>,
+        elapsed_ms: u64,
+    ) -> (&'static str, AgentError) {
+        let message_count = log_ctx.messages.len();
+        let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
+        if is_model_not_found_error(err) {
+            error!(
+                provider = self.meta.provider,
+                model = %self.meta.model_name,
+                stage = log_ctx.stage,
+                turn = log_ctx.turn,
+                message_count,
+                prompt_bytes,
+                elapsed_ms,
+                error = %err,
+                "LLM model not found or deprecated (HTTP 404); update model configuration"
+            );
+            metrics::counter!(
+                "llm_model_not_found_total",
+                "provider" => self.meta.provider,
+                "model" => self.meta.model_name.clone()
+            )
+            .increment(1);
+            return (
+                "model_not_found",
+                AgentError::ModelNotFound {
+                    provider: self.meta.provider,
+                    model: self.meta.model_name.clone(),
+                    detail: format!("{} failed: {err}", log_ctx.stage),
+                },
+            );
+        }
+
+        warn!(
+            provider = self.meta.provider,
+            model = %self.meta.model_name,
+            stage = log_ctx.stage,
+            turn = log_ctx.turn,
+            message_count,
+            prompt_bytes,
+            elapsed_ms,
+            error = %err,
+            "LLM provider call failed"
+        );
+        (
+            "error",
+            AgentError::Provider(format!("{} failed: {err}", log_ctx.stage)),
+        )
+    }
+
     async fn call_model_with_timeout(
         &self,
         request: CompletionRequest,
@@ -329,26 +400,8 @@ impl RigRefundAgent {
                 ("ok", Ok(resp))
             }
             Ok(Err(err)) => {
-                let message_count = log_ctx.messages.len();
-                let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
-                warn!(
-                    provider = self.meta.provider,
-                    model = %self.meta.model_name,
-                    stage = log_ctx.stage,
-                    turn = log_ctx.turn,
-                    message_count,
-                    prompt_bytes,
-                    elapsed_ms,
-                    error = %err,
-                    "LLM provider call failed"
-                );
-                (
-                    "error",
-                    Err(AgentError::Provider(format!(
-                        "{} failed: {err}",
-                        log_ctx.stage
-                    ))),
-                )
+                let (label, mapped) = self.classify_provider_error(&err, &log_ctx, elapsed_ms);
+                (label, Err(mapped))
             }
             Err(_) => {
                 let timeout_display = format_timeout(self.meta.call_timeout);
@@ -569,6 +622,7 @@ pub struct FallbackRefundAgent {
     fallback_name: &'static str,
     breaker_threshold: u32,
     breaker_cooldown: Duration,
+    model_not_found_cooldown: Duration,
     breaker: std::sync::Mutex<CircuitBreakerState>,
 }
 
@@ -587,6 +641,7 @@ impl FallbackRefundAgent {
             fallback_name,
             breaker_threshold: DEFAULT_FAILOVER_BREAKER_THRESHOLD,
             breaker_cooldown: DEFAULT_FAILOVER_BREAKER_COOLDOWN,
+            model_not_found_cooldown: DEFAULT_MODEL_NOT_FOUND_COOLDOWN,
             breaker: std::sync::Mutex::new(CircuitBreakerState::default()),
         }
     }
@@ -596,6 +651,7 @@ impl FallbackRefundAgent {
     pub fn with_circuit_breaker(mut self, failure_threshold: u32, cooldown: Duration) -> Self {
         self.breaker_threshold = failure_threshold.max(1);
         self.breaker_cooldown = cooldown;
+        self.model_not_found_cooldown = cooldown;
         self
     }
 
@@ -625,6 +681,31 @@ impl FallbackRefundAgent {
         } else {
             false
         }
+    }
+
+    fn trip_circuit_immediately(&self, cooldown: Duration) {
+        if let Ok(mut guard) = self.breaker.lock() {
+            guard.consecutive_failures = self.breaker_threshold;
+            guard.open_until = Some(Instant::now() + cooldown);
+        }
+    }
+
+    async fn failover_to_fallback(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+        progress_stage: &str,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        metrics::counter!(
+            "llm_provider_failover_total",
+            "primary" => self.primary_name,
+            "fallback" => self.fallback_name
+        )
+        .increment(1);
+        report_progress(on_progress.as_ref(), progress_stage, 0);
+        self.fallback
+            .analyze_with_progress(input, on_progress)
+            .await
     }
 }
 
@@ -667,6 +748,24 @@ impl RefundAgent for FallbackRefundAgent {
                 self.record_primary_success();
                 Ok(output)
             }
+            Err(err @ AgentError::ModelNotFound { .. }) => {
+                let cooldown = self.model_not_found_cooldown;
+                self.trip_circuit_immediately(cooldown);
+                error!(
+                    primary = self.primary_name,
+                    fallback = self.fallback_name,
+                    cooldown_secs = cooldown.as_secs_f64(),
+                    error = %err,
+                    "primary LLM model not found (404); tripping circuit breaker immediately and failing over"
+                );
+                metrics::counter!(
+                    "llm_provider_circuit_opened_total",
+                    "primary" => self.primary_name
+                )
+                .increment(1);
+                self.failover_to_fallback(input, on_progress, "fallback provider (model not found)")
+                    .await
+            }
             Err(AgentError::Provider(err_msg)) => {
                 if self.record_primary_provider_failure() {
                     warn!(
@@ -687,15 +786,7 @@ impl RefundAgent for FallbackRefundAgent {
                     error = %err_msg,
                     "primary LLM provider failed; failing over to fallback provider"
                 );
-                metrics::counter!(
-                    "llm_provider_failover_total",
-                    "primary" => self.primary_name,
-                    "fallback" => self.fallback_name
-                )
-                .increment(1);
-                report_progress(on_progress.as_ref(), "fallback provider", 0);
-                self.fallback
-                    .analyze_with_progress(input, on_progress)
+                self.failover_to_fallback(input, on_progress, "fallback provider")
                     .await
             }
             Err(other) => Err(other),
@@ -1471,5 +1562,107 @@ mod tests {
             ));
             assert_eq!(primary_calls.load(Ordering::Acquire), expected_calls);
         }
+    }
+
+    #[tokio::test]
+    async fn rig_agent_classifies_http_404_as_model_not_found() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":{"message":"The model `retired-model` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let orders = Arc::new(InMemoryOrderRepository::new());
+        let cases = Arc::new(InMemoryRefundCaseRepository::new());
+        let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+        let agent = RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-404-test"),
+            &format!("http://{addr}/v1"),
+            "retired-model",
+            orders,
+            cases,
+            audit_logs,
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_secs(5));
+
+        let err = agent.analyze(sample_input()).await.unwrap_err();
+        server_task.abort();
+        match err {
+            AgentError::ModelNotFound {
+                provider, model, ..
+            } => {
+                assert_eq!(provider, "sidrune");
+                assert_eq!(model, "retired-model");
+            }
+            other => panic!("expected AgentError::ModelNotFound, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn fallback_circuit_breaker_trips_immediately_on_model_not_found() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ModelNotFoundPrimary {
+            calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait]
+        impl RefundAgent for ModelNotFoundPrimary {
+            async fn analyze(
+                &self,
+                _input: AgentAnalysisInput,
+            ) -> Result<AgentAnalysisOutput, AgentError> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                Err(AgentError::ModelNotFound {
+                    provider: "sidrune",
+                    model: "retired-model".to_owned(),
+                    detail: "HTTP 404".to_owned(),
+                })
+            }
+        }
+
+        let primary_calls = Arc::new(AtomicUsize::new(0));
+        let agent = FallbackRefundAgent::new(
+            Arc::new(ModelNotFoundPrimary {
+                calls: Arc::clone(&primary_calls),
+            }),
+            Arc::new(StubAgent {
+                kind: StubOutcome::OkReply("from fallback"),
+            }),
+            "sidrune",
+            "gemini",
+        )
+        .with_circuit_breaker(3, Duration::from_secs(60));
+
+        // Even with threshold=3, a single 404 immediately trips the circuit and fails over.
+        let first = agent.analyze(sample_input()).await.unwrap();
+        assert!(matches!(
+            first.decision,
+            RefundIntentDecision::NeedClarification { ref reply_text, .. }
+            if reply_text == "from fallback"
+        ));
+        assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+
+        // Second call bypasses primary completely without hitting 404 again.
+        let second = agent.analyze(sample_input()).await.unwrap();
+        assert!(matches!(
+            second.decision,
+            RefundIntentDecision::NeedClarification { ref reply_text, .. }
+            if reply_text == "from fallback"
+        ));
+        assert_eq!(primary_calls.load(Ordering::Acquire), 1);
     }
 }

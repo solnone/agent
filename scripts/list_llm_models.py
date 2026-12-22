@@ -117,9 +117,12 @@ def load_llm_config(env_path: Path) -> dict[str, Any]:
         return None
 
     active_provider = normalize_provider(get_var("LLM_PROVIDER") or "mock")
+    raw_fallback = get_var("LLM_FALLBACK_PROVIDER")
+    fallback_provider = normalize_provider(raw_fallback) if raw_fallback else None
     return {
         "env_file": str(env_path) if env_path.is_file() else None,
         "active_provider": active_provider,
+        "fallback_provider": fallback_provider,
         "providers": {
             "openai": {
                 "api_key": get_var("OPENAI_API_KEY"),
@@ -245,13 +248,30 @@ def fetch_provider_models(
     raise ValueError(f"Unsupported remote provider: {provider}")
 
 
+def _suggest_alternatives(configured: str, available_ids: list[str], limit: int = 5) -> list[str]:
+    tokens = [tok for tok in configured.lower().replace("_", "-").split("-") if len(tok) >= 3]
+    scored = [
+        (sum(1 for tok in tokens if tok in model_id.lower()), model_id)
+        for model_id in available_ids
+    ]
+    matched = [model_id for score, model_id in sorted(scored, key=lambda pair: (-pair[0], pair[1])) if score > 0]
+    return (matched or available_ids)[:limit]
+
+
 def _print_config_summary(config: dict[str, Any]) -> None:
     print(_color("=== Current LLM Configuration ===", "36"))
     print(f"Env file        : {config['env_file'] or '(none, using process env)'}")
     print(f"LLM_PROVIDER    : {_color(config['active_provider'], '32')}")
+    if config.get("fallback_provider"):
+        print(f"LLM_FALLBACK    : {_color(config['fallback_provider'], '33')}")
     for name in ("openai", "gemini", "sidrune"):
         pcfg = config["providers"][name]
-        marker = " (active)" if name == config["active_provider"] else ""
+        tags = []
+        if name == config["active_provider"]:
+            tags.append("active")
+        if name == config.get("fallback_provider"):
+            tags.append("fallback")
+        marker = f" ({', '.join(tags)})" if tags else ""
         print(f"\n[{name}]{marker}")
         print(f"  model         : {pcfg['model']}")
         print(f"  base_url      : {pcfg['base_url']}")
@@ -299,6 +319,11 @@ def main() -> int:
         action="store_true",
         help="Output result as JSON.",
     )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify that each target provider's configured model exists in its available model list; exit non-zero if any is missing or unreachable.",
+    )
     args = parser.parse_args()
 
     try:
@@ -317,6 +342,9 @@ def main() -> int:
         targets = [args.provider]
     else:
         targets = [config["active_provider"]]
+        fallback = config.get("fallback_provider")
+        if args.check and fallback and fallback not in targets:
+            targets.append(fallback)
 
     results: dict[str, Any] = {}
     has_error = False
@@ -327,22 +355,36 @@ def main() -> int:
             if name == "mock":
                 results["mock"] = {
                     "configured_model": "mock",
+                    "model_available": True,
                     "models": [{"id": "mock", "note": "Local deterministic mock agent"}],
                 }
                 continue
             pcfg = config["providers"][name]
             try:
-                models = fetch_provider_models(name, pcfg, args.timeout)
-                if filter_lower:
-                    models = [m for m in models if filter_lower in m["id"].lower()]
-                results[name] = {
-                    "configured_model": pcfg["model"],
-                    "models": models,
+                all_models = fetch_provider_models(name, pcfg, args.timeout)
+                available_ids = [m["id"] for m in all_models]
+                configured = pcfg["model"]
+                model_available = configured in set(available_ids)
+                filtered_models = (
+                    [m for m in all_models if filter_lower in m["id"].lower()]
+                    if filter_lower
+                    else all_models
+                )
+                entry: dict[str, Any] = {
+                    "configured_model": configured,
+                    "model_available": model_available,
+                    "total_available": len(all_models),
+                    "models": filtered_models,
                 }
+                if args.check and not model_available:
+                    has_error = True
+                    entry["suggestions"] = _suggest_alternatives(configured, available_ids)
+                results[name] = entry
             except Exception as exc:  # noqa: BLE001
                 has_error = True
                 results[name] = {
                     "configured_model": pcfg["model"],
+                    "model_available": False,
                     "error": str(exc),
                 }
 
@@ -356,12 +398,15 @@ def main() -> int:
             }
             for name, pcfg in config["providers"].items()
         }
-        output = {
+        output: dict[str, Any] = {
             "env_file": config["env_file"],
             "active_provider": config["active_provider"],
+            "fallback_provider": config.get("fallback_provider"),
             "providers": sanitized_providers,
             "models": results,
         }
+        if args.check:
+            output["check_passed"] = not has_error
         print(json.dumps(output, indent=2, ensure_ascii=False))
         return 1 if has_error else 0
 
@@ -377,6 +422,22 @@ def main() -> int:
             )
         )
         return 0
+
+    if args.check:
+        print(_color("\n=== Model Availability Check ===", "36"))
+        for name in targets:
+            entry = results[name]
+            configured = entry["configured_model"]
+            if "error" in entry:
+                print(_color(f"[ERROR]   {name}: {configured} -> {entry['error']}", "31"))
+            elif entry.get("model_available"):
+                total = entry.get("total_available", len(entry.get("models", [])))
+                print(_color(f"[OK]      {name}: {configured} (found among {total} models)", "32"))
+            else:
+                suggestions = entry.get("suggestions") or []
+                hint = f" | suggestions: {', '.join(suggestions)}" if suggestions else ""
+                print(_color(f"[MISSING] {name}: {configured} not found in provider model list{hint}", "31"))
+        return 1 if has_error else 0
 
     for name in targets:
         entry = results[name]

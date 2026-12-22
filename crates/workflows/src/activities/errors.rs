@@ -16,6 +16,7 @@ pub(super) fn map_agent_error(err: AgentError) -> ActivityError {
         AgentError::Provider(msg) => {
             ActivityError::from(anyhow::anyhow!("transient LLM provider error: {msg}"))
         }
+        AgentError::ModelNotFound { .. } => non_retryable(err.to_string()),
         AgentError::Configuration(msg)
         | AgentError::ToolExecution(msg)
         | AgentError::InvalidOutput(msg) => non_retryable(msg),
@@ -64,6 +65,14 @@ mod tests {
         assert_non_retryable(
             map_agent_error(AgentError::Provider("rate limit".to_owned())),
             false,
+        );
+        assert_non_retryable(
+            map_agent_error(AgentError::ModelNotFound {
+                provider: "openai",
+                model: "retired-model".to_owned(),
+                detail: "HTTP 404".to_owned(),
+            }),
+            true,
         );
         assert_non_retryable(
             map_agent_error(AgentError::Configuration("missing key".to_owned())),

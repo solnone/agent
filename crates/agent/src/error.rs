@@ -14,6 +14,14 @@ pub enum AgentError {
     #[error("LLM provider error: {0}")]
     Provider(String),
 
+    /// Configured LLM model was not found or has been deprecated/removed upstream (HTTP 404).
+    #[error("LLM model not found ({provider}/{model}): {detail}")]
+    ModelNotFound {
+        provider: &'static str,
+        model: String,
+        detail: String,
+    },
+
     /// Read-only tool execution failed.
     #[error("tool execution error: {0}")]
     ToolExecution(String),
