@@ -14,8 +14,8 @@ pub use error::DomainError;
 pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, CaseAttachment,
     CreateCaseAttachment, DownloadedLineContent, IdempotencyRecord, IdempotencyStatus,
-    MAX_ATTACHMENT_BYTES, NewAuditLog, Order, OrderStatus, RateLimitDecision, RefundCase,
-    RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+    MAX_ATTACHMENT_BYTES, ManualResolutionKind, NewAuditLog, Order, OrderStatus, RateLimitDecision,
+    RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
     canonical_provider_idempotency_key, extract_order_no, validate_image_attachment,
 };
 pub use money::{Currency, Money};
@@ -25,9 +25,10 @@ pub use policy::{
 };
 pub use ports::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
-    CreateRefundCase, CustomerSessionLock, GatewayError, GatewayQueryResult, GatewayRefundRequest,
-    GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore, LineContentFetcher,
-    LineNotifier, OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
+    CaseListFilter, CreateRefundCase, CustomerSessionLock, GatewayError, GatewayQueryResult,
+    GatewayRefundRequest, GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore,
+    LineContentFetcher, LineNotifier, ManualResolveCaseCommand, ManualResolveCaseOutcome,
+    OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
     RefundSettlementRepository, RefundTransactionRepository, SessionLockGuard, SettleRefundCommand,
     SettleRefundOutcome, TokenRevocationStore, TransitionRefundTxCommand,
     TransitionRefundTxOutcome, UpdateUserCommand, UserRepository,

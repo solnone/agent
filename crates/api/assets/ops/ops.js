@@ -37,6 +37,7 @@
 
   const canCreateOrders = (role) => role === "ADMIN" || role === "SERVICE_ACCOUNT";
   const canManageUsers = (role) => role === "ADMIN";
+  const canResolveManualCases = (role) => role === "FINANCE_APPROVER" || role === "ADMIN";
   const USER_ROLES = [
     "CUSTOMER_SUPPORT",
     "REFUND_REVIEWER",
@@ -132,6 +133,7 @@
     const logoutBtn = document.getElementById("logoutBtn");
     const createSection = document.getElementById("createOrderSection");
     const userOpsCard = document.getElementById("userOpsCard");
+    const manualReviewCard = document.getElementById("manualReviewCard");
     const roleHint = document.getElementById("orderRoleHint");
 
     if (currentUserRole) {
@@ -141,6 +143,11 @@
         userOpsCard?.classList.remove("hidden");
       } else {
         userOpsCard?.classList.add("hidden");
+      }
+      if (canReadApprovals(currentUserRole)) {
+        manualReviewCard?.classList.remove("hidden");
+      } else {
+        manualReviewCard?.classList.add("hidden");
       }
       if (canCreateOrders(currentUserRole)) {
         createSection?.classList.remove("hidden");
@@ -160,6 +167,7 @@
       logoutBtn.classList.add("hidden");
       createSection?.classList.add("hidden");
       userOpsCard?.classList.add("hidden");
+      manualReviewCard?.classList.add("hidden");
       if (roleHint) {
         roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
       }
@@ -187,7 +195,7 @@
     }
     const tasks = [];
     if (canReadApprovals(data.role)) {
-      tasks.push(loadApprovals());
+      tasks.push(loadApprovals(), loadCases());
     }
     if (canReadAuditLogs(data.role)) {
       tasks.push(loadRecentLineCustomers());
@@ -227,6 +235,10 @@
     if (userRows) {
       userRows.innerHTML =
         '<tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
+    }
+    const manualRows = document.getElementById("manualReviewRows");
+    if (manualRows) {
+      manualRows.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
     }
     out(data ?? { status });
   }
@@ -290,27 +302,74 @@
     document.getElementById("caseDetailCard").classList.add("hidden");
   }
 
-  async function inspectCase(caseId, taskId) {
+  function renderCaseTransactions(el, txResOk, txs) {
+    if (!el) return;
+    if (!txResOk || !Array.isArray(txs)) {
+      el.innerHTML = '<span class="muted">讀取金流交易紀錄失敗</span>';
+      return;
+    }
+    if (txs.length === 0) {
+      el.innerHTML = '<span class="muted">本案尚無金流交易紀錄</span>';
+      return;
+    }
+    const rows = txs
+      .map(
+        (tx) => `
+        <tr>
+          <td><code>${escapeHtml(tx.provider_idempotency_key)}</code></td>
+          <td>${escapeHtml(tx.status)}</td>
+          <td>${escapeHtml(formatMoney(tx.amount_minor, tx.currency))}</td>
+          <td><code>${escapeHtml(tx.provider_tx_id || "—")}</code></td>
+          <td>${escapeHtml(String(tx.attempt_count ?? 0))}</td>
+          <td><span class="muted">${escapeHtml(tx.failure_reason || "—")}</span></td>
+        </tr>`
+      )
+      .join("");
+    el.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>Idempotency Key</th>
+            <th>狀態</th>
+            <th>金額</th>
+            <th>Provider TX</th>
+            <th>嘗試次數</th>
+            <th>失敗原因</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }
+
+  async function inspectCase(caseId, taskId = "") {
     const seq = ++activeInspectSeq;
-    activeDetailTaskId = taskId;
+    activeDetailTaskId = taskId || "";
     revokePreviewUrls();
     const card = document.getElementById("caseDetailCard");
     const metaEl = document.getElementById("caseDetailMeta");
     const attEl = document.getElementById("caseAttachments");
+    const txEl = document.getElementById("caseTransactions");
     const quickEl = document.getElementById("detailQuickActions");
     card.classList.remove("hidden");
     metaEl.innerHTML = '<span class="muted">載入案件中...</span>';
     attEl.innerHTML = '<span class="muted">載入附件中...</span>';
-    const safeTask = escapeHtml(taskId);
-    quickEl.innerHTML = `
-      <button type="button" class="approve" data-action="decide" data-task-id="${safeTask}" data-decision="APPROVE">核准</button>
-      <button type="button" class="reject" data-action="decide" data-task-id="${safeTask}" data-decision="REJECT">拒絕</button>
-      <button type="button" class="info" data-action="decide" data-task-id="${safeTask}" data-decision="REQUEST_INFO">要求補件</button>`;
+    if (txEl) txEl.innerHTML = '<span class="muted">載入金流交易紀錄中...</span>';
+    if (activeDetailTaskId) {
+      const safeTask = escapeHtml(activeDetailTaskId);
+      quickEl.innerHTML = `
+        <button type="button" class="approve" data-action="decide" data-task-id="${safeTask}" data-decision="APPROVE">核准</button>
+        <button type="button" class="reject" data-action="decide" data-task-id="${safeTask}" data-decision="REJECT">拒絕</button>
+        <button type="button" class="info" data-action="decide" data-task-id="${safeTask}" data-decision="REQUEST_INFO">要求補件</button>`;
+    } else {
+      quickEl.innerHTML = "";
+    }
 
-    const authHeaders = { Authorization: `Bearer ${jwtToken}` };
-    const [caseRes, attRes] = await Promise.all([
-      fetch(`/api/v1/cases/${encodeURIComponent(caseId)}`, { headers: authHeaders }),
-      fetch(`/api/v1/cases/${encodeURIComponent(caseId)}/attachments`, { headers: authHeaders }),
+    const headers = authHeaders();
+    const encodedId = encodeURIComponent(caseId);
+    const [caseRes, attRes, txRes] = await Promise.all([
+      fetch(`/api/v1/cases/${encodedId}`, { headers }),
+      fetch(`/api/v1/cases/${encodedId}/attachments`, { headers }),
+      fetch(`/api/v1/cases/${encodedId}/transactions`, { headers }),
     ]);
     if (seq !== activeInspectSeq) return;
     const caseData = await caseRes.json();
@@ -329,6 +388,10 @@
       <div class="detail-item span-2"><div class="muted">退款原因</div><div>${escapeHtml(caseData.reason || "—")}</div></div>
       <div class="detail-item span-2"><div class="muted">Workflow ID</div><div><code>${escapeHtml(caseData.workflow_id)}</code> · <span class="muted">${escapeHtml(caseData.updated_at)}</span></div></div>`;
 
+    const txs = await txRes.json().catch(() => null);
+    if (seq !== activeInspectSeq) return;
+    renderCaseTransactions(txEl, txRes.ok, txs);
+
     const attachments = await attRes.json();
     if (seq !== activeInspectSeq) return;
     if (!attRes.ok) {
@@ -346,7 +409,7 @@
       const wrapper = document.createElement("div");
       wrapper.className = "evidence-card";
       const contentRes = await fetch(`/api/v1/attachments/${encodeURIComponent(att.id)}/content`, {
-        headers: authHeaders,
+        headers,
       });
       if (seq !== activeInspectSeq) return;
       if (contentRes.ok) {
@@ -709,6 +772,108 @@
     }
   }
 
+  async function loadCases() {
+    const tbody = document.getElementById("manualReviewRows");
+    if (!tbody || !jwtToken || !canReadApprovals(currentUserRole)) return;
+    const filterVal = document.getElementById("caseStatusFilter")?.value || "FAILED_MANUAL_REVIEW";
+    const qs =
+      filterVal && filterVal !== "ALL"
+        ? `?status=${encodeURIComponent(filterVal)}&limit=100`
+        : "?limit=100";
+    const { ok, data } = await fetchJson(`/api/v1/cases${qs}`, { headers: authHeaders() });
+    if (!ok || !Array.isArray(data)) {
+      out(data);
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">載入案件失敗</td></tr>';
+      return;
+    }
+    if (data.length === 0) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無符合條件的案件</td></tr>';
+      return;
+    }
+    const showResolve = canResolveManualCases(currentUserRole);
+    tbody.innerHTML = data
+      .map((c) => {
+        const caseId = escapeHtml(c.id);
+        const canAct = showResolve && c.status === "FAILED_MANUAL_REVIEW";
+        const resolveButtons = canAct
+          ? `<button type="button" class="approve" data-action="manual-resolve" data-case-id="${caseId}" data-resolution="MARK_REFUNDED">人工標記已退</button>
+             <button type="button" class="reject" data-action="manual-resolve" data-case-id="${caseId}" data-resolution="CLOSE_REJECTED">駁回結案</button>`
+          : "";
+        return `
+        <tr>
+          <td>
+            <div><strong>${escapeHtml(c.case_no)}</strong></div>
+            <div class="muted">${escapeHtml(c.customer_line_id)} · <code>${caseId.slice(0, 8)}</code></div>
+          </td>
+          <td>
+            <div>${escapeHtml(formatMoney(c.requested_minor, c.currency))}</div>
+            <div class="mt-4">${riskBadge(c.risk_level)}</div>
+          </td>
+          <td>
+            <div><strong>${escapeHtml(c.status)}</strong></div>
+            <div class="reason" title="${escapeHtml(c.reason || "—")}">${escapeHtml(c.reason || "—")}</div>
+          </td>
+          <td><span class="muted">${escapeHtml(c.updated_at)}</span></td>
+          <td class="row">
+            <button type="button" class="secondary" data-action="inspect-case" data-case-id="${caseId}">檢視詳情</button>
+            ${resolveButtons}
+          </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  async function manualResolveCase(caseId, resolution) {
+    if (!jwtToken || !canResolveManualCases(currentUserRole)) {
+      out("僅 FINANCE_APPROVER 或 ADMIN 可執行異常案件人工結案");
+      return;
+    }
+    let manualReference = null;
+    let note = null;
+    if (resolution === "MARK_REFUNDED") {
+      const refInput = prompt("請輸入線下退款／匯款憑證編號（必填）:");
+      if (refInput === null) return;
+      manualReference = refInput.trim();
+      if (!manualReference) {
+        out("MARK_REFUNDED 必須填寫 manual_reference 憑證編號");
+        return;
+      }
+      const noteInput = prompt("請輸入結案備註（選填）:");
+      if (noteInput === null) return;
+      note = noteInput.trim() || null;
+    } else {
+      const noteInput = prompt("請輸入駁回結案原因（必填）:");
+      if (noteInput === null) return;
+      note = noteInput.trim();
+      if (!note) {
+        out("CLOSE_REJECTED 必須填寫 note 駁回原因");
+        return;
+      }
+    }
+
+    const { ok, data } = await fetchJson(
+      `/api/v1/cases/${encodeURIComponent(caseId)}/manual-resolution`,
+      {
+        method: "POST",
+        headers: authHeaders({
+          "Content-Type": "application/json",
+          "Idempotency-Key": `manual-${caseId}-${resolution}-${Date.now()}`,
+        }),
+        body: JSON.stringify({
+          resolution,
+          manual_reference: manualReference,
+          note,
+          notify_customer: true,
+        }),
+      }
+    );
+    out(data);
+    if (ok) {
+      closeCaseDetail();
+      await loadCases();
+    }
+  }
+
   async function verifyAudit() {
     const res = await fetch("/api/v1/audit-logs/verify", {
       headers: { Authorization: `Bearer ${jwtToken}` },
@@ -731,6 +896,8 @@
     document.getElementById("createOrderBtn")?.addEventListener("click", createOrder);
     document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
     document.getElementById("createUserBtn")?.addEventListener("click", createUser);
+    document.getElementById("refreshCasesBtn")?.addEventListener("click", loadCases);
+    document.getElementById("caseStatusFilter")?.addEventListener("change", loadCases);
     document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
       const val = event.target.value;
       if (val) {
@@ -753,6 +920,14 @@
       const action = target.dataset.action;
       if (action === "inspect" && target.dataset.caseId && target.dataset.taskId) {
         inspectCase(target.dataset.caseId, target.dataset.taskId);
+      } else if (action === "inspect-case" && target.dataset.caseId) {
+        inspectCase(target.dataset.caseId, "");
+      } else if (
+        action === "manual-resolve" &&
+        target.dataset.caseId &&
+        target.dataset.resolution
+      ) {
+        manualResolveCase(target.dataset.caseId, target.dataset.resolution);
       } else if (action === "decide" && target.dataset.taskId && target.dataset.decision) {
         decide(target.dataset.taskId, target.dataset.decision);
       } else if (action === "update-user-role" && target.dataset.userId) {

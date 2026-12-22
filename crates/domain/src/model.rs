@@ -279,6 +279,29 @@ impl ApprovalDecisionKind {
     }
 }
 
+/// Finance/Admin manual resolution action permitted only for `FailedManualReview` cases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ManualResolutionKind {
+    MarkRefunded,
+    CloseRejected,
+}
+
+impl_str_enum!(ManualResolutionKind, "manual resolution kind", {
+    MarkRefunded => "MARK_REFUNDED",
+    CloseRejected => "CLOSE_REJECTED",
+});
+
+impl ManualResolutionKind {
+    /// Resulting case status when this manual resolution is applied.
+    pub const fn target_status(self) -> RefundCaseStatus {
+        match self {
+            Self::MarkRefunded => RefundCaseStatus::Refunded,
+            Self::CloseRejected => RefundCaseStatus::HumanRejected,
+        }
+    }
+}
+
 /// Current status of a human-in-the-loop approval task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]

@@ -14,8 +14,9 @@ use infrastructure::{
     PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore, PgOrderRepository,
     PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
     PgRefundTransactionRepository, PgTokenRevocationStore, PgUserRepository,
-    build_attachment_storage, build_line_content_fetcher, build_payment_gateway, connect_database,
-    connect_session_lock_database, init_tracing_with_file, seed_demo_data, shutdown_signal,
+    build_attachment_storage, build_line_content_fetcher, build_line_notifier,
+    build_payment_gateway, connect_database, connect_session_lock_database, init_tracing_with_file,
+    seed_demo_data, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -138,6 +139,8 @@ async fn build_app_state(
         build_payment_gateway(&config).context("failed to initialize payment gateway")?;
     let line_content_fetcher =
         build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
+    let line_notifier =
+        build_line_notifier(&config).context("failed to initialize LINE notifier")?;
     let attachment_storage =
         build_attachment_storage(&config).context("failed to initialize attachment storage")?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
@@ -159,6 +162,7 @@ async fn build_app_state(
         attachments: Arc::new(PgCaseAttachmentRepository::new(db.clone())),
         attachment_storage,
         line_content_fetcher,
+        line_notifier,
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
         settlement: Arc::new(

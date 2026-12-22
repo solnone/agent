@@ -2,7 +2,7 @@
 
 use crate::{
     error::DomainError,
-    model::{RefundCaseStatus, RefundTxStatus},
+    model::{ManualResolutionKind, RefundCaseStatus, RefundTxStatus},
 };
 
 impl RefundCaseStatus {
@@ -53,6 +53,18 @@ impl RefundCaseStatus {
                 to: target.to_string(),
             })
         }
+    }
+
+    /// Validates an explicit manual finance/admin resolution out of `FailedManualReview`.
+    pub fn resolve_manually(self, resolution: ManualResolutionKind) -> Result<Self, DomainError> {
+        let target = resolution.target_status();
+        if self != Self::FailedManualReview {
+            return Err(DomainError::InvalidStateTransition {
+                from: self.to_string(),
+                to: target.to_string(),
+            });
+        }
+        Ok(target)
     }
 }
 

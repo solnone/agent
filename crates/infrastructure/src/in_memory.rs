@@ -9,7 +9,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     ApprovalDecisionKind, ApprovalStatus, ApprovalTask, ApprovalTaskRepository, AuditLogEntry,
-    AuditLogRepository, CreateRefundCase, DomainError, Money, NewAuditLog, Order, OrderRepository,
+    AuditLogRepository, CaseListFilter, CreateRefundCase, DomainError, ManualResolutionKind,
+    ManualResolveCaseCommand, ManualResolveCaseOutcome, Money, NewAuditLog, Order, OrderRepository,
     OrderStatus, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, RiskLevel, SettleRefundCommand,
     SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome, UpdateUserCommand,
@@ -331,6 +332,25 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         Ok(active)
     }
 
+    async fn list_filtered(&self, filter: CaseListFilter) -> Result<Vec<RefundCase>, DomainError> {
+        let customer_filter = filter
+            .customer_line_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<RefundCase> = guard
+            .values()
+            .filter(|c| filter.status.is_none_or(|s| c.status == s))
+            .filter(|c| customer_filter.is_none_or(|cid| c.customer_line_id == cid))
+            .cloned()
+            .collect();
+        items.sort_by_key(|c| std::cmp::Reverse((c.updated_at, c.id)));
+        let skip = usize::try_from(filter.offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(filter.limit.max(1)).unwrap_or(usize::MAX);
+        Ok(items.into_iter().skip(skip).take(take).collect())
+    }
+
     async fn update_status_optimistic(
         &self,
         id: Uuid,
@@ -574,6 +594,17 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
             .values()
             .find(|t| t.provider_idempotency_key == provider_idempotency_key)
             .cloned())
+    }
+
+    async fn list_by_case(&self, case_id: Uuid) -> Result<Vec<RefundTransaction>, DomainError> {
+        let guard = self.txs.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<RefundTransaction> = guard
+            .values()
+            .filter(|t| t.case_id == case_id)
+            .cloned()
+            .collect();
+        items.sort_by_key(|t| (t.created_at, t.id));
+        Ok(items)
     }
 
     async fn update_status(
@@ -951,6 +982,71 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         Ok(TransitionRefundTxOutcome {
             tx: tx.clone(),
             case: case.clone(),
+        })
+    }
+
+    async fn resolve_manual_review(
+        &self,
+        cmd: ManualResolveCaseCommand,
+    ) -> Result<ManualResolveCaseOutcome, DomainError> {
+        let _guard = self.settlement_lock.lock().map_err(|e| lock_err(&e))?;
+        let txs_guard = self.refund_txs.txs.lock().map_err(|e| lock_err(&e))?;
+        let mut cases_guard = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
+        let mut orders_guard = self.orders.orders.lock().map_err(|e| lock_err(&e))?;
+
+        let case = cases_guard.get_mut(&cmd.case_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
+        })?;
+        let next_status = case.status.resolve_manually(cmd.resolution)?;
+
+        if txs_guard
+            .values()
+            .any(|t| t.case_id == cmd.case_id && t.status == RefundTxStatus::Succeeded)
+        {
+            return Err(DomainError::Conflict(
+                "case already has a succeeded gateway refund transaction".to_owned(),
+            ));
+        }
+
+        let now = Utc::now();
+        let updated_order = match cmd.resolution {
+            ManualResolutionKind::MarkRefunded => {
+                let amount = case.requested_amount.ok_or_else(|| {
+                    DomainError::Validation(
+                        "refund case has no requested amount to settle".to_owned(),
+                    )
+                })?;
+                let oid = case.order_id.ok_or_else(|| {
+                    DomainError::Validation("refund case is not linked to an order".to_owned())
+                })?;
+                let order = orders_guard
+                    .get_mut(&oid)
+                    .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))?;
+                let (new_refunded, next_order_status) = order.apply_refund(amount)?;
+                order.refunded = new_refunded;
+                order.status = next_order_status;
+                order.updated_at = now;
+                Some(order.clone())
+            }
+            ManualResolutionKind::CloseRejected => case
+                .order_id
+                .and_then(|oid| orders_guard.get(&oid).cloned()),
+        };
+
+        case.status = next_status;
+        case.version = case
+            .version
+            .checked_add(1)
+            .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+        case.updated_at = now;
+
+        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
+            audit_repo.append_sync(audit_entry)?;
+        }
+
+        Ok(ManualResolveCaseOutcome {
+            case: case.clone(),
+            order: updated_order,
         })
     }
 }

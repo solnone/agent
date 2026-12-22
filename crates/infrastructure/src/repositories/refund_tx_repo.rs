@@ -8,8 +8,8 @@ use domain::{
     Currency, DomainError, Money, RefundTransaction, RefundTransactionRepository, RefundTxStatus,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -82,6 +82,20 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
             .map_err(|err| DomainError::Infrastructure(format!("refund tx query failed: {err}")))?;
 
         row.map(model_to_domain).transpose()
+    }
+
+    async fn list_by_case(&self, case_id: Uuid) -> Result<Vec<RefundTransaction>, DomainError> {
+        let rows = refund_transactions::Entity::find()
+            .filter(refund_transactions::Column::CaseId.eq(case_id))
+            .order_by_asc(refund_transactions::Column::CreatedAt)
+            .order_by_asc(refund_transactions::Column::Id)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund tx list query failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
     }
 
     async fn update_status(

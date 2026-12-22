@@ -1,6 +1,6 @@
 //! Refund case lookup and tamper-evident audit log inspection/verification endpoints.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, str::FromStr};
 
 use axum::{
     Json,
@@ -9,7 +9,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
-use domain::{AuditLogEntry, CaseAttachment, RefundCase};
+use domain::{
+    AuditLogEntry, CaseAttachment, CaseListFilter, RefundCase, RefundCaseStatus, RefundTransaction,
+};
 use infrastructure::verify_audit_log_window_with_key;
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -28,6 +30,53 @@ const DEFAULT_AUDIT_VERIFY_MAX_ENTRIES: u64 = 10_000;
 const MAX_AUDIT_VERIFY_ENTRIES: u64 = 100_000;
 const DEFAULT_AUDIT_LIST_LIMIT: u64 = 200;
 const MAX_AUDIT_LIST_LIMIT: u64 = 1_000;
+const DEFAULT_CASE_LIST_LIMIT: u64 = 100;
+const MAX_CASE_LIST_LIMIT: u64 = 500;
+
+/// Filter and pagination parameters for `GET /api/v1/cases`.
+#[derive(Debug, Clone, Deserialize, IntoParams)]
+pub struct CaseListQuery {
+    pub status: Option<String>,
+    pub customer_line_id: Option<String>,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
+
+/// Serialized payment gateway refund transaction returned by `GET /api/v1/cases/{case_id}/transactions`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RefundTransactionDto {
+    pub id: Uuid,
+    pub case_id: Uuid,
+    pub provider_idempotency_key: String,
+    pub amount_minor: i64,
+    pub currency: String,
+    pub status: String,
+    pub provider_tx_id: Option<String>,
+    pub failure_reason: Option<String>,
+    pub attempt_count: i32,
+    pub last_reconciled_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<RefundTransaction> for RefundTransactionDto {
+    fn from(tx: RefundTransaction) -> Self {
+        Self {
+            id: tx.id,
+            case_id: tx.case_id,
+            provider_idempotency_key: tx.provider_idempotency_key,
+            amount_minor: tx.amount.minor(),
+            currency: tx.amount.currency().as_str().to_owned(),
+            status: tx.status.as_str().to_owned(),
+            provider_tx_id: tx.provider_tx_id,
+            failure_reason: tx.failure_reason,
+            attempt_count: tx.attempt_count,
+            last_reconciled_at: tx.last_reconciled_at,
+            created_at: tx.created_at,
+            updated_at: tx.updated_at,
+        }
+    }
+}
 
 /// Serialized refund case returned by `GET /api/v1/cases/{case_id}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -199,6 +248,87 @@ pub async fn get_workflow_status(
         })?;
 
     Ok(Json(WorkflowStatusResponse::from(snapshot)))
+}
+
+/// Lists refund cases matching optional status and customer filters with pagination.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cases",
+    params(CaseListQuery),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Filtered refund cases", body = [RefundCaseDto]),
+        (status = 400, description = "Invalid status filter"),
+        (status = 403, description = "Forbidden role")
+    )
+)]
+pub async fn list_cases(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    TraceId(trace_id): TraceId,
+    Query(query): Query<CaseListQuery>,
+) -> Result<Json<Vec<RefundCaseDto>>, ApiError> {
+    require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
+
+    let status = query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(RefundCaseStatus::from_str)
+        .transpose()
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_CASE_LIST_LIMIT)
+        .clamp(1, MAX_CASE_LIST_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+
+    let cases = state
+        .cases
+        .list_filtered(CaseListFilter {
+            status,
+            customer_line_id: query.customer_line_id,
+            limit,
+            offset,
+        })
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    Ok(Json(cases.into_iter().map(RefundCaseDto::from).collect()))
+}
+
+/// Lists payment gateway refund transactions associated with a refund case.
+#[utoipa::path(
+    get,
+    path = "/api/v1/cases/{case_id}/transactions",
+    params(("case_id" = Uuid, Path, description = "Refund case ID")),
+    security(("bearer_auth" = [])),
+    responses(
+        (status = 200, description = "Case refund transactions", body = [RefundTransactionDto]),
+        (status = 403, description = "Forbidden role"),
+        (status = 404, description = "Case not found")
+    )
+)]
+pub async fn list_case_transactions(
+    State(state): State<AppState>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    TraceId(trace_id): TraceId,
+    Path(case_id): Path<Uuid>,
+) -> Result<Json<Vec<RefundTransactionDto>>, ApiError> {
+    require_role(&user, ORDER_READ_ROLES, &trace_id)?;
+    let _case = load_case(&state, case_id, &trace_id).await?;
+
+    let txs = state
+        .refund_txs
+        .list_by_case(case_id)
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    Ok(Json(
+        txs.into_iter().map(RefundTransactionDto::from).collect(),
+    ))
 }
 
 /// Fetches a refund case by ID.

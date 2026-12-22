@@ -11,6 +11,8 @@ use crate::{error::ApiError, state::AppState};
 
 pub const ADMIN_ONLY_ROLES: &[UserRole] = &[UserRole::Admin];
 
+pub const MANUAL_RESOLUTION_ROLES: &[UserRole] = &[UserRole::FinanceApprover, UserRole::Admin];
+
 pub const ORDER_READ_ROLES: &[UserRole] = &[
     UserRole::CustomerSupport,
     UserRole::RefundReviewer,

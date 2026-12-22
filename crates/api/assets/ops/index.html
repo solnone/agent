@@ -56,6 +56,40 @@
       <div id="caseDetailMeta" class="detail-grid"></div>
       <h3>佐證附件 (Evidence Attachments)</h3>
       <div id="caseAttachments" class="evidence-grid"><span class="muted">載入中...</span></div>
+      <h3 class="mt-10">金流交易紀錄 (Refund Transactions)</h3>
+      <div id="caseTransactions" class="mt-10"><span class="muted">載入中...</span></div>
+    </div>
+
+    <div class="card hidden" id="manualReviewCard">
+      <div class="row space-between mb-10">
+        <h2>案件查詢與異常人工處理 (Cases &amp; Manual Review)</h2>
+        <div class="row">
+          <select id="caseStatusFilter">
+            <option value="FAILED_MANUAL_REVIEW" selected>FAILED_MANUAL_REVIEW</option>
+            <option value="ALL">ALL</option>
+            <option value="REFUNDED">REFUNDED</option>
+            <option value="HUMAN_REJECTED">HUMAN_REJECTED</option>
+            <option value="PENDING_HUMAN_APPROVAL">PENDING_HUMAN_APPROVAL</option>
+            <option value="ESCALATED_APPROVAL">ESCALATED_APPROVAL</option>
+            <option value="RECONCILING">RECONCILING</option>
+          </select>
+          <button id="refreshCasesBtn" type="button" class="secondary">重新整理案件</button>
+        </div>
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>案件編號 / 顧客</th>
+            <th>申請金額 / 風險</th>
+            <th>狀態 / 退款原因</th>
+            <th>更新時間</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody id="manualReviewRows">
+          <tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>
+        </tbody>
+      </table>
     </div>
 
     <div class="card" id="orderOpsCard">

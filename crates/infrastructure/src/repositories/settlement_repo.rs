@@ -3,12 +3,13 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    DomainError, Order, RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus,
-    SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
+    DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome, Order,
+    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus, SettleRefundCommand,
+    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
 };
 use sea_orm::{
-    ActiveModelTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, QuerySelect, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -166,6 +167,88 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             case: updated_case,
         })
     }
+
+    async fn resolve_manual_review(
+        &self,
+        cmd: ManualResolveCaseCommand,
+    ) -> Result<ManualResolveCaseOutcome, DomainError> {
+        let db_tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("manual resolve tx begin failed: {err}"))
+        })?;
+
+        // Global lock order matching `lock_tx_and_case`:
+        // refund_transactions (id ASC) -> refund_cases -> orders -> audit advisory lock.
+        let tx_models = refund_transactions::Entity::find()
+            .filter(refund_transactions::Column::CaseId.eq(cmd.case_id))
+            .order_by_asc(refund_transactions::Column::Id)
+            .lock_exclusive()
+            .all(&db_tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("case refund tx lock query failed: {err}"))
+            })?;
+
+        let case_model = refund_cases::Entity::find_by_id(cmd.case_id)
+            .lock_exclusive()
+            .one(&db_tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("case lock query failed: {err}")))?
+            .ok_or_else(|| {
+                DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
+            })?;
+        let domain_case = refund_case_repo::model_to_domain(case_model)?;
+        let next_status = domain_case.status.resolve_manually(cmd.resolution)?;
+
+        for tx_model in tx_models {
+            let parsed = refund_tx_repo::model_to_domain(tx_model)?;
+            if parsed.status == RefundTxStatus::Succeeded {
+                return Err(DomainError::Conflict(
+                    "case already has a succeeded gateway refund transaction".to_owned(),
+                ));
+            }
+        }
+
+        let updated_order = match cmd.resolution {
+            ManualResolutionKind::MarkRefunded => {
+                let amount = domain_case.requested_amount.ok_or_else(|| {
+                    DomainError::Validation(
+                        "refund case has no requested amount to settle".to_owned(),
+                    )
+                })?;
+                let order_id = domain_case.order_id.ok_or_else(|| {
+                    DomainError::Validation("refund case is not linked to an order".to_owned())
+                })?;
+                let order = load_optional_order(&db_tx, Some(order_id), true)
+                    .await?
+                    .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
+                Some(persist_order_refund_in_tx(&db_tx, &order, amount).await?)
+            }
+            ManualResolutionKind::CloseRejected => {
+                load_optional_order(&db_tx, domain_case.order_id, false).await?
+            }
+        };
+
+        let final_case = persist_case_status_in_tx(&db_tx, domain_case, next_status).await?;
+
+        if let Some(audit_entry) = cmd.audit_entry {
+            append_audit_in_tx(
+                &db_tx,
+                self.audit_shard_count,
+                self.audit_hmac_key.as_ref(),
+                audit_entry,
+            )
+            .await?;
+        }
+
+        db_tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("manual resolve tx commit failed: {err}"))
+        })?;
+
+        Ok(ManualResolveCaseOutcome {
+            case: final_case,
+            order: updated_order,
+        })
+    }
 }
 
 async fn lock_tx_and_case(
@@ -262,7 +345,17 @@ async fn apply_order_refund_in_tx(
     let Some(domain_order) = load_optional_order(db_tx, case.order_id, true).await? else {
         return Ok(None);
     };
-    let (new_refunded, next_status) = domain_order.apply_refund(tx.amount)?;
+    persist_order_refund_in_tx(db_tx, &domain_order, tx.amount)
+        .await
+        .map(Some)
+}
+
+async fn persist_order_refund_in_tx(
+    db_tx: &DatabaseTransaction,
+    domain_order: &Order,
+    refund_amount: domain::Money,
+) -> Result<Order, DomainError> {
+    let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
     let active = orders::ActiveModel {
         id: Set(domain_order.id),
         refunded_minor: Set(new_refunded.minor()),
@@ -274,7 +367,7 @@ async fn apply_order_refund_in_tx(
         .update(db_tx)
         .await
         .map_err(|err| DomainError::Infrastructure(format!("order refund update failed: {err}")))?;
-    order_repo::model_to_domain(updated).map(Some)
+    order_repo::model_to_domain(updated)
 }
 
 async fn mark_tx_succeeded_in_tx(
@@ -311,6 +404,14 @@ async fn update_case_status_in_tx(
         return Ok(case);
     }
     let validated_status = case.status.transition_to(next_status)?;
+    persist_case_status_in_tx(db_tx, case, validated_status).await
+}
+
+async fn persist_case_status_in_tx(
+    db_tx: &DatabaseTransaction,
+    case: RefundCase,
+    validated_status: RefundCaseStatus,
+) -> Result<RefundCase, DomainError> {
     let next_version = case
         .version
         .checked_add(1)

@@ -9,8 +9,9 @@ use uuid::Uuid;
 use crate::{
     error::DomainError,
     model::{
-        ApprovalDecisionKind, ApprovalTask, AuditLogEntry, NewAuditLog, Order, OrderStatus,
-        RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
+        ApprovalDecisionKind, ApprovalTask, AuditLogEntry, ManualResolutionKind, NewAuditLog,
+        Order, OrderStatus, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus,
+        RiskLevel, User, UserRole,
     },
     money::Money,
 };
@@ -136,6 +137,15 @@ pub struct CreateRefundCase {
     pub initiator_user_id: Option<Uuid>,
 }
 
+/// Filter and pagination options for listing refund cases.
+#[derive(Debug, Clone, Default)]
+pub struct CaseListFilter {
+    pub status: Option<RefundCaseStatus>,
+    pub customer_line_id: Option<String>,
+    pub limit: u64,
+    pub offset: u64,
+}
+
 /// Persistence port for refund cases.
 #[async_trait]
 pub trait RefundCaseRepository: Send + Sync {
@@ -153,6 +163,8 @@ pub trait RefundCaseRepository: Send + Sync {
         &self,
         customer_line_id: &str,
     ) -> Result<Vec<RefundCase>, DomainError>;
+    /// Lists refund cases matching optional status and customer filters, ordered most recently updated first.
+    async fn list_filtered(&self, filter: CaseListFilter) -> Result<Vec<RefundCase>, DomainError>;
     async fn update_status_optimistic(
         &self,
         id: Uuid,
@@ -219,6 +231,8 @@ pub trait RefundTransactionRepository: Send + Sync {
         &self,
         provider_idempotency_key: &str,
     ) -> Result<Option<RefundTransaction>, DomainError>;
+    /// Lists all refund transactions belonging to `case_id`, ordered oldest first.
+    async fn list_by_case(&self, case_id: Uuid) -> Result<Vec<RefundTransaction>, DomainError>;
     async fn update_status(
         &self,
         id: Uuid,
@@ -269,6 +283,21 @@ pub struct TransitionRefundTxOutcome {
     pub case: RefundCase,
 }
 
+/// Command for atomically resolving a `FailedManualReview` case via finance/admin intervention.
+#[derive(Debug, Clone)]
+pub struct ManualResolveCaseCommand {
+    pub case_id: Uuid,
+    pub resolution: ManualResolutionKind,
+    pub audit_entry: Option<NewAuditLog>,
+}
+
+/// Outcome of atomically resolving a `FailedManualReview` case.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualResolveCaseOutcome {
+    pub case: RefundCase,
+    pub order: Option<Order>,
+}
+
 /// Atomic multi-table persistence port preventing partial-refund double-deduction on retries.
 #[async_trait]
 pub trait RefundSettlementRepository: Send + Sync {
@@ -286,6 +315,13 @@ pub trait RefundSettlementRepository: Send + Sync {
         &self,
         cmd: TransitionRefundTxCommand,
     ) -> Result<TransitionRefundTxOutcome, DomainError>;
+
+    /// Atomically resolves a `FailedManualReview` case (deducting order balance on `MarkRefunded`),
+    /// rejecting cases that already have a `Succeeded` gateway transaction, and appends `audit_entry`.
+    async fn resolve_manual_review(
+        &self,
+        cmd: ManualResolveCaseCommand,
+    ) -> Result<ManualResolveCaseOutcome, DomainError>;
 }
 
 /// Distributed/DB-backed idempotency store port.

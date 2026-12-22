@@ -51,6 +51,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_keyed_hmac_audit_chain(&db).await.unwrap();
     verify_pg_session_lock(&db).await.unwrap();
     verify_user_management(&db).await.unwrap();
+    verify_manual_review_resolution(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -936,5 +937,116 @@ async fn verify_user_management(db: &DatabaseConnection) -> TestResult {
             .await;
         assert!(matches!(err, Err(DomainError::Conflict(_))));
     }
+    Ok(())
+}
+
+async fn create_manual_review_case(
+    case_repo: &PgRefundCaseRepository,
+    order_id: Uuid,
+    cust: &str,
+    amount_minor: i64,
+    reason: &str,
+) -> TestResult<domain::RefundCase> {
+    Ok(case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-MR-{}", Uuid::new_v4()),
+            order_id: Some(order_id),
+            workflow_id: format!("wf-mr-{}", Uuid::new_v4()),
+            customer_line_id: cust.to_owned(),
+            requested_amount: Some(Money::new(amount_minor, Currency::Twd)?),
+            reason: Some(reason.to_owned()),
+            status: RefundCaseStatus::FailedManualReview,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await?)
+}
+
+async fn verify_manual_review_resolution(db: &DatabaseConnection) -> TestResult {
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+    let cust = format!("U-MR-{}", Uuid::new_v4());
+
+    let order = order_repo
+        .create(
+            &format!("ORD-MR-{}", Uuid::new_v4()),
+            &cust,
+            Money::new(3_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+
+    let case =
+        create_manual_review_case(&case_repo, order.id, &cust, 1_200, "manual payout").await?;
+    let tx = tx_repo
+        .create_pending(
+            case.id,
+            &format!("idem-mr-{}", Uuid::new_v4()),
+            Money::new(1_200, Currency::Twd)?,
+        )
+        .await?;
+    tx_repo
+        .update_status(
+            tx.id,
+            RefundTxStatus::Failed,
+            None,
+            Some("declined".to_owned()),
+            false,
+            None,
+        )
+        .await?;
+
+    let filtered = case_repo
+        .list_filtered(domain::CaseListFilter {
+            status: Some(RefundCaseStatus::FailedManualReview),
+            customer_line_id: Some(cust.clone()),
+            limit: 50,
+            offset: 0,
+        })
+        .await?;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(tx_repo.list_by_case(case.id).await?.len(), 1);
+
+    let resolved = settlement_repo
+        .resolve_manual_review(domain::ManualResolveCaseCommand {
+            case_id: case.id,
+            resolution: domain::ManualResolutionKind::MarkRefunded,
+            audit_entry: None,
+        })
+        .await?;
+    assert_eq!(resolved.case.status, RefundCaseStatus::Refunded);
+    assert_eq!(
+        resolved.order.as_ref().map(|o| o.refunded.minor()),
+        Some(1_200)
+    );
+
+    let dup_err = settlement_repo
+        .resolve_manual_review(domain::ManualResolveCaseCommand {
+            case_id: case.id,
+            resolution: domain::ManualResolutionKind::MarkRefunded,
+            audit_entry: None,
+        })
+        .await;
+    assert!(matches!(
+        dup_err,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+
+    let reject_case = create_manual_review_case(&case_repo, order.id, &cust, 500, "reject").await?;
+    let rejected = settlement_repo
+        .resolve_manual_review(domain::ManualResolveCaseCommand {
+            case_id: reject_case.id,
+            resolution: domain::ManualResolutionKind::CloseRejected,
+            audit_entry: None,
+        })
+        .await?;
+    assert_eq!(rejected.case.status, RefundCaseStatus::HumanRejected);
+    assert_eq!(
+        rejected.order.as_ref().map(|o| o.refunded.minor()),
+        Some(1_200)
+    );
     Ok(())
 }

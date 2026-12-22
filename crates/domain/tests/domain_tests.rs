@@ -706,6 +706,39 @@ fn state_machine_exhaustive_terminal_and_tx_invariants() {
 }
 
 #[test]
+fn state_machine_manual_resolution_only_allows_failed_manual_review() {
+    let all_case_statuses = [
+        RefundCaseStatus::Analyzing,
+        RefundCaseStatus::WaitingCustomerInfo,
+        RefundCaseStatus::EvaluatingEligibility,
+        RefundCaseStatus::AutoRejected,
+        RefundCaseStatus::PendingHumanApproval,
+        RefundCaseStatus::EscalatedApproval,
+        RefundCaseStatus::HumanRejected,
+        RefundCaseStatus::RefundExecuting,
+        RefundCaseStatus::Reconciling,
+        RefundCaseStatus::Refunded,
+        RefundCaseStatus::FailedManualReview,
+        RefundCaseStatus::Expired,
+    ];
+    for from in all_case_statuses {
+        for kind in [
+            ManualResolutionKind::MarkRefunded,
+            ManualResolutionKind::CloseRejected,
+        ] {
+            if from == RefundCaseStatus::FailedManualReview {
+                assert_eq!(from.resolve_manually(kind), Ok(kind.target_status()));
+            } else {
+                assert!(matches!(
+                    from.resolve_manually(kind),
+                    Err(DomainError::InvalidStateTransition { .. })
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 fn money_formatting_and_order_refund_errors() {
     assert_eq!(twd(1500).to_string(), "TWD 1500");
     assert_eq!(

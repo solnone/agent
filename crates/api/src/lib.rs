@@ -27,7 +27,9 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
-    handlers::{approvals, auth, cases_audit, health, ops, orders, refunds, users, webhooks},
+    handlers::{
+        approvals, auth, cases_audit, health, manual_review, ops, orders, refunds, users, webhooks,
+    },
     middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
 };
@@ -140,7 +142,16 @@ fn build_core_routes() -> Router<AppState> {
             "/api/v1/approvals/{task_id}/decision",
             post(approvals::submit_approval_decision),
         )
+        .route("/api/v1/cases", get(cases_audit::list_cases))
         .route("/api/v1/cases/{case_id}", get(cases_audit::get_case))
+        .route(
+            "/api/v1/cases/{case_id}/transactions",
+            get(cases_audit::list_case_transactions),
+        )
+        .route(
+            "/api/v1/cases/{case_id}/manual-resolution",
+            post(manual_review::resolve_manual_review_case),
+        )
         .route(
             "/api/v1/cases/{case_id}/attachments",
             get(cases_audit::list_case_attachments),

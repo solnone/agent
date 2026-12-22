@@ -3326,3 +3326,472 @@ async fn user_management_guards_openapi_and_ops_ui() {
     assert_eq!(dashboard_st, StatusCode::OK);
     assert!(dashboard_body.as_str().unwrap().contains("userOpsCard"));
 }
+
+async fn seed_manual_review_case(
+    ctx: &InMemoryTestContext,
+    case_no: &str,
+    status: RefundCaseStatus,
+    tx_status: Option<RefundTxStatus>,
+    initiator_user_id: Option<uuid::Uuid>,
+) -> TestResult<(RefundCase, domain::Order)> {
+    let order = ctx
+        .orders
+        .create(
+            &format!("ORD-{case_no}"),
+            "U-MR-CUSTOMER",
+            Money::new(4_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let case = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: case_no.to_owned(),
+            order_id: Some(order.id),
+            workflow_id: format!("wf-{case_no}"),
+            customer_line_id: order.customer_line_id.clone(),
+            requested_amount: Some(Money::new(1_500, Currency::Twd)?),
+            reason: Some("bank decline".to_owned()),
+            status,
+            risk_level: RiskLevel::High,
+            initiator_user_id,
+        })
+        .await?;
+    if let Some(st) = tx_status {
+        let tx = ctx
+            .refund_txs
+            .create_pending(
+                case.id,
+                &format!("refund-case-{}", case.id),
+                Money::new(1_500, Currency::Twd)?,
+            )
+            .await?;
+        if st != RefundTxStatus::Pending {
+            ctx.refund_txs
+                .update_status(
+                    tx.id,
+                    st,
+                    (st == RefundTxStatus::Succeeded).then(|| "pgw-already-ok".to_owned()),
+                    (st == RefundTxStatus::Failed).then(|| "declined by issuer".to_owned()),
+                    false,
+                    None,
+                )
+                .await?;
+        }
+    }
+    Ok((case, order))
+}
+
+#[tokio::test]
+async fn cases_list_and_transactions_filtering_and_rbac() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let (mr_case, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-LIST-MR",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::Failed),
+        None,
+    )
+    .await
+    .unwrap();
+    let (_, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-LIST-PEND",
+        RefundCaseStatus::PendingHumanApproval,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (list_st, list_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/cases?status=FAILED_MANUAL_REVIEW&customer_line_id=U-MR-CUSTOMER",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(list_st, StatusCode::OK);
+    let rows = list_body.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["case_no"], "CASE-LIST-MR");
+
+    let (bad_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/cases?status=NOT_A_STATUS",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_st, StatusCode::BAD_REQUEST);
+
+    let svc_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+    let (forbidden_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/cases",
+        Some(&svc_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(forbidden_st, StatusCode::FORBIDDEN);
+
+    let (tx_st, tx_body, _) = send_json(
+        &router,
+        Method::GET,
+        &format!("/api/v1/cases/{}/transactions", mr_case.id),
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(tx_st, StatusCode::OK);
+    let txs = tx_body.as_array().unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0]["status"], "FAILED");
+    assert_eq!(txs[0]["failure_reason"], "declined by issuer");
+}
+
+#[tokio::test]
+async fn manual_resolution_mark_refunded_settles_notifies_and_replays() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let (case, order) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-PAY",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::Failed),
+        None,
+    )
+    .await
+    .unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let url = format!("/api/v1/cases/{}/manual-resolution", case.id);
+    let payload = json!({
+        "resolution": "MARK_REFUNDED",
+        "manual_reference": "BANK-WIRE-20261222-001",
+        "note": "manual transfer completed",
+        "notify_customer": true
+    });
+
+    let (st1, body1, _) = send_json(
+        &router,
+        Method::POST,
+        &url,
+        Some(&finance_tok),
+        &[("idempotency-key", "mr-pay-key-1")],
+        Some(payload.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(body1["case"]["status"], "REFUNDED");
+    assert_eq!(body1["order_status"], "PARTIALLY_REFUNDED");
+    assert_eq!(body1["order_refunded_minor"], 1_500);
+    assert_eq!(body1["customer_notified"], true);
+
+    let (st_replay, body_replay, _) = send_json(
+        &router,
+        Method::POST,
+        &url,
+        Some(&finance_tok),
+        &[("idempotency-key", "mr-pay-key-1")],
+        Some(payload.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_replay, StatusCode::OK);
+    assert_eq!(body_replay, body1);
+
+    // Distinct idempotency key cannot double-settle an already resolved case.
+    let (st_dup, _, _) = send_json(
+        &router,
+        Method::POST,
+        &url,
+        Some(&finance_tok),
+        &[("idempotency-key", "mr-pay-key-2")],
+        Some(payload),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st_dup, StatusCode::CONFLICT);
+
+    let fresh_order = ctx
+        .orders
+        .find_by_order_no(&order.order_no)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh_order.refunded.minor(), 1_500);
+    assert_eq!(ctx.line_notifier.messages().len(), 1);
+    assert!(
+        ctx.line_notifier.messages()[0]
+            .text
+            .contains("BANK-WIRE-20261222-001")
+    );
+
+    let (verify_st, verify_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/audit-logs/verify",
+        Some(&finance_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(verify_st, StatusCode::OK);
+    assert_eq!(verify_body["valid"], true);
+}
+
+async fn assert_manual_resolution_status(
+    router: &Router,
+    case_id: uuid::Uuid,
+    token: &str,
+    headers: &[(&str, &str)],
+    body: Value,
+    expected: StatusCode,
+) -> TestResult {
+    let (st, _, _) = send_json(
+        router,
+        Method::POST,
+        &format!("/api/v1/cases/{case_id}/manual-resolution"),
+        Some(token),
+        headers,
+        Some(body),
+    )
+    .await?;
+    assert_eq!(st, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn manual_resolution_enforces_rbac_and_validation_guards() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let finance = ctx
+        .users
+        .find_by_email("finance@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let (case_rej, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-VAL",
+        RefundCaseStatus::FailedManualReview,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_manual_resolution_status(
+        &router,
+        case_rej.id,
+        &reviewer_tok,
+        &[("idempotency-key", "k-rb")],
+        json!({ "resolution": "CLOSE_REJECTED", "note": "nope" }),
+        StatusCode::FORBIDDEN,
+    )
+    .await
+    .unwrap();
+    assert_manual_resolution_status(
+        &router,
+        case_rej.id,
+        &finance_tok,
+        &[],
+        json!({ "resolution": "CLOSE_REJECTED", "note": "no key" }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await
+    .unwrap();
+    assert_manual_resolution_status(
+        &router,
+        case_rej.id,
+        &finance_tok,
+        &[("idempotency-key", "k-noref")],
+        json!({ "resolution": "MARK_REFUNDED" }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await
+    .unwrap();
+    assert_manual_resolution_status(
+        &router,
+        case_rej.id,
+        &finance_tok,
+        &[("idempotency-key", "k-nonote")],
+        json!({ "resolution": "CLOSE_REJECTED" }),
+        StatusCode::BAD_REQUEST,
+    )
+    .await
+    .unwrap();
+
+    let (own_case, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-OWN",
+        RefundCaseStatus::FailedManualReview,
+        None,
+        Some(finance.id),
+    )
+    .await
+    .unwrap();
+    assert_manual_resolution_status(
+        &router,
+        own_case.id,
+        &finance_tok,
+        &[("idempotency-key", "k-mc")],
+        json!({ "resolution": "CLOSE_REJECTED", "note": "self close" }),
+        StatusCode::FORBIDDEN,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn manual_resolution_close_rejected_leaves_order_untouched() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let (case_rej, order_rej) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-REJ",
+        RefundCaseStatus::FailedManualReview,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let (ok_st, ok_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/cases/{}/manual-resolution", case_rej.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "k-rej-ok")],
+        Some(json!({ "resolution": "CLOSE_REJECTED", "note": "policy exception denied", "notify_customer": false })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_st, StatusCode::OK);
+    assert_eq!(ok_body["case"]["status"], "HUMAN_REJECTED");
+    assert_eq!(ok_body["order_refunded_minor"], 0);
+    assert_eq!(ok_body["customer_notified"], false);
+    assert_eq!(
+        ctx.orders
+            .find_by_order_no(&order_rej.order_no)
+            .await
+            .unwrap()
+            .unwrap()
+            .refunded
+            .minor(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn manual_resolution_blocks_non_manual_status_succeeded_tx_and_checks_ui() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+
+    let (non_mr_case, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-NON",
+        RefundCaseStatus::PendingHumanApproval,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let (non_mr_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/cases/{}/manual-resolution", non_mr_case.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "k-nonmr")],
+        Some(json!({ "resolution": "CLOSE_REJECTED", "note": "wrong state" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(non_mr_st, StatusCode::CONFLICT);
+
+    let (succ_case, _) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-SUCC-TX",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::Succeeded),
+        None,
+    )
+    .await
+    .unwrap();
+    let (succ_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/cases/{}/manual-resolution", succ_case.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "k-succtx")],
+        Some(json!({ "resolution": "MARK_REFUNDED", "manual_reference": "REF-DUP" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(succ_st, StatusCode::CONFLICT);
+
+    let (spec_st, spec_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api-docs/openapi.json",
+        None,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(spec_st, StatusCode::OK);
+    assert!(spec_body["paths"].get("/api/v1/cases").is_some());
+    assert!(
+        spec_body["paths"]
+            .get("/api/v1/cases/{case_id}/transactions")
+            .is_some()
+    );
+    assert!(
+        spec_body["paths"]
+            .get("/api/v1/cases/{case_id}/manual-resolution")
+            .is_some()
+    );
+
+    let (dashboard_st, dashboard_body, _) =
+        send_json(&router, Method::GET, "/ops", None, &[], None)
+            .await
+            .unwrap();
+    assert_eq!(dashboard_st, StatusCode::OK);
+    let html = dashboard_body.as_str().unwrap();
+    assert!(html.contains("manualReviewCard"));
+    assert!(html.contains("caseTransactions"));
+}

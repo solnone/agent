@@ -5,8 +5,8 @@ use std::str::FromStr;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    CreateRefundCase, Currency, DomainError, Money, RefundCase, RefundCaseRepository,
-    RefundCaseStatus, RiskLevel,
+    CaseListFilter, CreateRefundCase, Currency, DomainError, Money, RefundCase,
+    RefundCaseRepository, RefundCaseStatus, RiskLevel,
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
@@ -136,6 +136,33 @@ impl RefundCaseRepository for PgRefundCaseRepository {
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("active refund case list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn list_filtered(&self, filter: CaseListFilter) -> Result<Vec<RefundCase>, DomainError> {
+        let mut query = refund_cases::Entity::find();
+        if let Some(status) = filter.status {
+            query = query.filter(refund_cases::Column::Status.eq(status.as_str()));
+        }
+        if let Some(cid) = filter
+            .customer_line_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            query = query.filter(refund_cases::Column::CustomerLineId.eq(cid));
+        }
+        let rows = query
+            .order_by_desc(refund_cases::Column::UpdatedAt)
+            .order_by_desc(refund_cases::Column::Id)
+            .limit(filter.limit.max(1))
+            .offset(filter.offset)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("filtered refund case list failed: {err}"))
             })?;
 
         rows.into_iter().map(model_to_domain).collect()
