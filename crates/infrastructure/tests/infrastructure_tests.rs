@@ -884,7 +884,10 @@ async fn build_line_notifier_uses_mock_when_simulator_enabled() {
     cfg.line_channel_access_token = SecretString::from("non-empty-token");
 
     let notifier = build_line_notifier(&cfg).unwrap();
-    notifier.reply_text("sim-reply-1", "hello sim").await.unwrap();
+    notifier
+        .reply_text("sim-reply-1", "hello sim")
+        .await
+        .unwrap();
     notifier.push_text("U-SIM-1", "push sim").await.unwrap();
 }
 
@@ -1909,6 +1912,35 @@ fn redact_pii_masks_sensitive_keys_and_free_text_values() {
     assert!(!reason.contains("B234567890"));
     assert_eq!(redacted["notes"][0], "無個資說明");
     assert_eq!(redacted["notes"][1], "backup [REDACTED_PHONE]");
+}
+
+#[test]
+fn redact_pii_preserves_numeric_llm_token_counters_and_redacts_secret_tokens() {
+    let raw = json!({
+        "llm_usage": {
+            "provider": "openai",
+            "model": "gpt-test",
+            "calls": 2,
+            "usage_reported_calls": 2,
+            "input_tokens": 1200,
+            "output_tokens": 150,
+            "cached_input_tokens": 300,
+            "total_tokens": 1350
+        },
+        "input_tokens": "sk-secret",
+        "access_token": "tok-123",
+        "reply_token": "reply-456",
+        "token": 999
+    });
+    let redacted = redact_pii(&raw);
+    assert_eq!(redacted["llm_usage"]["input_tokens"], 1200);
+    assert_eq!(redacted["llm_usage"]["output_tokens"], 150);
+    assert_eq!(redacted["llm_usage"]["cached_input_tokens"], 300);
+    assert_eq!(redacted["llm_usage"]["total_tokens"], 1350);
+    assert_eq!(redacted["input_tokens"], "[REDACTED]");
+    assert_eq!(redacted["access_token"], "[REDACTED]");
+    assert_eq!(redacted["reply_token"], "[REDACTED]");
+    assert_eq!(redacted["token"], "[REDACTED]");
 }
 
 #[tokio::test]

@@ -1,0 +1,1016 @@
+//! Unit and integration tests for `RigRefundAgent`, `FallbackRefundAgent`, and token usage telemetry.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use domain::AuditLogRepository;
+use infrastructure::{
+    InMemoryAuditLogRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+    verify_audit_chain,
+};
+use metrics_exporter_prometheus::PrometheusBuilder;
+use rig_core::completion::{
+    Usage,
+    message::{ToolFunction, ToolName},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+use super::*;
+
+async fn spawn_mock_http_sequence(
+    responses: Vec<(u16, String)>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        for (status, body) in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 8192];
+            let _ = stream.read(&mut buf).await;
+            let reason = match status {
+                200 => "OK",
+                404 => "Not Found",
+                500 => "Internal Server Error",
+                _ => "Status",
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (addr, handle)
+}
+
+fn openai_text_response(content: &str, usage_json: Option<&str>) -> String {
+    let msg = serde_json::json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 1_700_000_000_u64,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": { "role": "assistant", "content": content },
+            "finish_reason": "stop"
+        }]
+    });
+    let mut obj = msg;
+    if let Some(usage) = usage_json {
+        obj["usage"] = serde_json::from_str(usage).unwrap();
+    }
+    obj.to_string()
+}
+
+fn openai_tool_call_response(
+    call_id: &str,
+    tool_name: &str,
+    arguments_json: &str,
+    usage_json: &str,
+) -> String {
+    serde_json::json!({
+        "id": "chatcmpl-tool-test",
+        "object": "chat.completion",
+        "created": 1_700_000_000_u64,
+        "model": "test-model",
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": serde_json::Value::Null,
+                "tool_calls": [{
+                    "id": call_id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_name,
+                        "arguments": arguments_json
+                    }
+                }]
+            },
+            "finish_reason": "tool_calls"
+        }],
+        "usage": serde_json::from_str::<serde_json::Value>(usage_json).unwrap()
+    })
+    .to_string()
+}
+
+fn sample_input() -> AgentAnalysisInput {
+    AgentAnalysisInput {
+        customer_line_id: "U-1".to_owned(),
+        trace_id: "trace-fb".to_owned(),
+        workflow_id: Some("wf-fb".to_owned()),
+        history: Vec::new(),
+        latest_message: "我要退款".to_owned(),
+    }
+}
+
+#[test]
+fn format_timeout_renders_whole_seconds_and_subsecond_millis() {
+    assert_eq!(format_timeout(Duration::from_secs(45)), "45s");
+    assert_eq!(format_timeout(Duration::from_millis(150)), "150ms");
+}
+
+#[test]
+fn is_slow_call_flags_latency_above_half_timeout_budget() {
+    assert!(!is_slow_call(
+        Duration::from_millis(800),
+        Duration::from_secs(1)
+    ));
+    assert!(!is_slow_call(
+        Duration::from_secs(22),
+        Duration::from_secs(45)
+    ));
+    assert!(is_slow_call(
+        Duration::from_millis(22_500),
+        Duration::from_secs(45)
+    ));
+    assert!(is_slow_call(
+        Duration::from_secs(30),
+        Duration::from_secs(45)
+    ));
+}
+
+#[test]
+fn usage_accumulator_sums_multi_turn_handles_partial_missing_and_fallback_total() {
+    let empty = LlmUsageAccumulator::new("openai", "gpt-test");
+    assert_eq!(empty.finish(), None);
+
+    let mut acc = LlmUsageAccumulator::new("sidrune", "gpt-5.4-mini");
+    // Call 1: full usage with cached tokens
+    acc.record(
+        &Usage::new()
+            .input_tokens(1_000)
+            .output_tokens(120)
+            .cached_input_tokens(400)
+            .total_tokens(1_120),
+    );
+    // Call 2: missing total_tokens -> derived from input + output
+    acc.record(&Usage::new().input_tokens(800).output_tokens(80));
+    // Call 3: provider omitted all usage counters
+    acc.record(&Usage::new());
+
+    assert_eq!(
+        acc.finish(),
+        Some(LlmUsageSummary {
+            provider: "sidrune".to_owned(),
+            model: "gpt-5.4-mini".to_owned(),
+            calls: 3,
+            usage_reported_calls: 2,
+            input_tokens: 1_800,
+            output_tokens: 200,
+            cached_input_tokens: Some(400),
+            total_tokens: 2_000,
+        })
+    );
+
+    // Saturating addition avoids overflow panics near u64::MAX.
+    let mut sat = LlmUsageAccumulator::new("gemini", "gemini-test");
+    sat.record(&Usage::new().input_tokens(u64::MAX - 5).output_tokens(10));
+    sat.record(&Usage::new().input_tokens(100).output_tokens(u64::MAX - 5));
+    let summary = sat.finish().unwrap();
+    assert_eq!(summary.input_tokens, u64::MAX);
+    assert_eq!(summary.output_tokens, u64::MAX);
+    assert_eq!(summary.total_tokens, u64::MAX);
+    assert_eq!(summary.cached_input_tokens, None);
+}
+
+#[test]
+fn record_call_usage_metrics_emits_token_counters_histograms_and_missing_counter() {
+    let recorder = PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+
+    metrics::with_local_recorder(&recorder, || {
+        // Complete usage with positive cached_input_tokens
+        record_call_usage_metrics(
+            "openai",
+            "gpt-test",
+            "rig model call",
+            &Usage::new()
+                .input_tokens(1_200)
+                .output_tokens(150)
+                .cached_input_tokens(300)
+                .total_tokens(1_350),
+        );
+        // Zero cached_input_tokens should not emit cached_input series
+        record_call_usage_metrics(
+            "gemini",
+            "gemini-test",
+            "rig structured finalization",
+            &Usage::new()
+                .input_tokens(500)
+                .output_tokens(75)
+                .cached_input_tokens(0),
+        );
+        // Missing usage emits llm_usage_missing_total
+        record_call_usage_metrics("sidrune", "sidrune-test", "rig model call", &Usage::new());
+    });
+
+    let rendered = handle.render();
+    assert!(
+        rendered.contains(
+            r#"llm_tokens_total{provider="openai",model="gpt-test",stage="rig model call",token_type="input"} 1200"#
+        ),
+        "missing openai input counter in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"llm_tokens_total{provider="openai",model="gpt-test",stage="rig model call",token_type="output"} 150"#
+        ),
+        "missing openai output counter in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"llm_tokens_total{provider="openai",model="gpt-test",stage="rig model call",token_type="cached_input"} 300"#
+        ),
+        "missing openai cached_input counter in:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains(
+            r#"model="gemini-test",stage="rig structured finalization",token_type="cached_input""#
+        ),
+        "zero cached_input_tokens must not emit cached_input series:\n{rendered}"
+    );
+    assert!(
+        rendered.contains("llm_call_tokens"),
+        "missing llm_call_tokens histogram in:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(
+            r#"llm_usage_missing_total{provider="sidrune",model="sidrune-test",stage="rig model call"} 1"#
+        ),
+        "missing llm_usage_missing_total counter in:\n{rendered}"
+    );
+    assert!(!rendered.contains("workflow_id"));
+    assert!(!rendered.contains("trace_id"));
+    assert!(!rendered.contains("customer_line_id"));
+    assert!(!rendered.contains("order_no"));
+}
+
+#[tokio::test]
+async fn rig_agent_records_token_usage_in_audit_log_across_tool_loop_and_finalization() {
+    let responses = vec![
+        (
+            200,
+            openai_tool_call_response(
+                "call-1",
+                LookupOrderTool::NAME,
+                r#"{"order_no":"ORD-MISSING"}"#,
+                r#"{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050,"prompt_tokens_details":{"cached_tokens":200}}"#,
+            ),
+        ),
+        (
+            200,
+            openai_text_response(
+                "我會先幫您確認訂單資訊，請提供退款原因。",
+                Some(r#"{"prompt_tokens":1200,"completion_tokens":80,"total_tokens":1280}"#),
+            ),
+        ),
+        (
+            200,
+            openai_text_response(
+                r#"{"kind":"NeedClarification","missing_fields":["reason"],"reply_text":"請提供退款原因"}"#,
+                Some(r#"{"prompt_tokens":1300,"completion_tokens":40,"total_tokens":1340}"#),
+            ),
+        ),
+    ];
+    let (addr, server_task) = spawn_mock_http_sequence(responses).await;
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-usage-test"),
+        &format!("http://{addr}/v1"),
+        "usage-model",
+        orders,
+        cases,
+        audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    server_task.await.unwrap();
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "請提供退款原因"
+    ));
+    assert_eq!(out.tool_calls.len(), 1);
+
+    let entries = audit_logs.list_all_ordered(20).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let analyzed = entries
+        .iter()
+        .find(|e| e.action == "LLM_AGENT_ANALYZED")
+        .unwrap();
+    assert_eq!(
+        analyzed.payload_json["llm_usage"],
+        serde_json::json!({
+            "provider": "sidrune",
+            "model": "usage-model",
+            "calls": 3,
+            "usage_reported_calls": 3,
+            "input_tokens": 3500,
+            "output_tokens": 170,
+            "cached_input_tokens": 200,
+            "total_tokens": 3670
+        })
+    );
+}
+
+#[tokio::test]
+async fn rig_agent_succeeds_fail_open_when_provider_omits_usage() {
+    let responses = vec![(
+        200,
+        openai_text_response(
+            r#"{"kind":"OutOfScope","reply_text":"僅協助處理退款相關問題。"}"#,
+            None,
+        ),
+    )];
+    let (addr, server_task) = spawn_mock_http_sequence(responses).await;
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-no-usage"),
+        &format!("http://{addr}/v1"),
+        "no-usage-model",
+        orders,
+        cases,
+        audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    server_task.await.unwrap();
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::OutOfScope { .. }
+    ));
+
+    let entries = audit_logs.list_all_ordered(20).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let analyzed = entries
+        .iter()
+        .find(|e| e.action == "LLM_AGENT_ANALYZED")
+        .unwrap();
+    assert_eq!(
+        analyzed.payload_json["llm_usage"],
+        serde_json::json!({
+            "provider": "sidrune",
+            "model": "no-usage-model",
+            "calls": 1,
+            "usage_reported_calls": 0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0
+        })
+    );
+    assert!(
+        analyzed.payload_json["llm_usage"]
+            .get("cached_input_tokens")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn rig_agent_failover_records_fallback_usage_in_audit_log() {
+    let (primary_addr, primary_task) = spawn_mock_http_sequence(vec![(
+        500,
+        r#"{"error":{"message":"upstream failure"}}"#.to_owned(),
+    )])
+    .await;
+    let (fallback_addr, fallback_task) = spawn_mock_http_sequence(vec![(
+        200,
+        openai_text_response(
+            r#"{"kind":"NeedClarification","missing_fields":["order_no"],"reply_text":"請提供訂單編號"}"#,
+            Some(r#"{"prompt_tokens":600,"completion_tokens":30,"total_tokens":630}"#),
+        ),
+    )])
+    .await;
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let primary = Arc::new(
+        RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-primary"),
+            &format!("http://{primary_addr}/v1"),
+            "primary-model",
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_secs(5)),
+    );
+    let fallback = Arc::new(
+        RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-fallback"),
+            &format!("http://{fallback_addr}/v1"),
+            "fallback-model",
+            orders,
+            cases,
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_secs(5)),
+    );
+    let agent = FallbackRefundAgent::new(primary, fallback, "sidrune", "openai");
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    primary_task.await.unwrap();
+    fallback_task.await.unwrap();
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "請提供訂單編號"
+    ));
+
+    let entries = audit_logs.list_all_ordered(20).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let analyzed = entries
+        .iter()
+        .find(|e| e.action == "LLM_AGENT_ANALYZED")
+        .unwrap();
+    assert_eq!(
+        analyzed.payload_json["llm_usage"],
+        serde_json::json!({
+            "provider": "sidrune",
+            "model": "fallback-model",
+            "calls": 1,
+            "usage_reported_calls": 1,
+            "input_tokens": 600,
+            "output_tokens": 30,
+            "total_tokens": 630
+        })
+    );
+}
+
+#[tokio::test]
+async fn mock_agent_omits_llm_usage_from_audit_log() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = MockRefundAgent::new(
+        orders,
+        cases,
+        audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    );
+
+    let _ = agent.analyze(sample_input()).await.unwrap();
+    let entries = audit_logs.list_all_ordered(20).await.unwrap();
+    verify_audit_chain(&entries).unwrap();
+    let analyzed = entries
+        .iter()
+        .find(|e| e.action == "LLM_AGENT_ANALYZED")
+        .unwrap();
+    assert!(analyzed.payload_json.get("llm_usage").is_none());
+}
+
+#[tokio::test]
+async fn rig_agent_enforces_configured_call_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-timeout-test"),
+        &format!("http://{addr}/v1"),
+        "test-model",
+        orders,
+        cases,
+        audit_logs,
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_millis(150));
+
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on_progress: AgentProgressCallback = {
+        let recorded = Arc::clone(&recorded);
+        Arc::new(move |progress| {
+            recorded.lock().unwrap().push(progress);
+        })
+    };
+
+    let err = agent
+        .analyze_with_progress(
+            AgentAnalysisInput {
+                customer_line_id: "U-1".to_owned(),
+                trace_id: "trace-timeout".to_owned(),
+                workflow_id: Some("wf-timeout".to_owned()),
+                history: Vec::new(),
+                latest_message: "我要退款".to_owned(),
+            },
+            Some(on_progress),
+        )
+        .await
+        .unwrap_err();
+
+    server_task.abort();
+    let events = recorded.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec![AgentAnalysisProgress {
+            stage: "rig model call".to_owned(),
+            turn: 0,
+        }]
+    );
+    match err {
+        AgentError::Provider(msg) => {
+            assert!(
+                msg.contains("rig model call timed out after 150ms"),
+                "unexpected provider error message: {msg}"
+            );
+        }
+        other => panic!("expected AgentError::Provider timeout, got {other:?}"),
+    }
+}
+
+#[test]
+fn parse_decision_or_clarify_handles_direct_fenced_and_malformed_json() {
+    let need_json =
+        r#"{"kind":"NeedClarification","missing_fields":["order_no"],"reply_text":"請提供編號"}"#;
+    assert!(matches!(
+        parse_decision_or_clarify(need_json),
+        RefundIntentDecision::NeedClarification { .. }
+    ));
+
+    let ready_fenced = "```json\n{\"kind\":\"ReadyForEvaluation\",\"order_no\":\"ORD-2026-001\",\"requested_minor\":1200,\"reason\":\"wrong item\",\"customer_summary\":\"summary\"}\n```";
+    assert!(matches!(
+        parse_decision_or_clarify(ready_fenced),
+        RefundIntentDecision::ReadyForEvaluation {
+            ref order_no,
+            requested_minor: Some(1200),
+            ..
+        } if order_no == "ORD-2026-001"
+    ));
+
+    let oos_prose = "Here is the output: {\"kind\":\"OutOfScope\",\"reply_text\":\"僅處理退款\"}";
+    assert!(matches!(
+        parse_decision_or_clarify(oos_prose),
+        RefundIntentDecision::OutOfScope { .. }
+    ));
+
+    let malformed = "Sorry, I cannot output JSON right now.";
+    assert!(matches!(
+        parse_decision_or_clarify(malformed),
+        RefundIntentDecision::NeedClarification { .. }
+    ));
+}
+
+#[tokio::test]
+async fn execute_read_only_calls_rejects_unpermitted_tool_and_invalid_args() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let trace = crate::tools::new_tool_trace_recorder();
+    let lookup_tool = LookupOrderTool::new("U-1", orders.clone(), trace.clone());
+    let policy_tool =
+        CheckRefundPolicyTool::new("U-1", orders, cases, RefundPolicyConfig::default(), trace);
+
+    let unpermitted = ToolCall::from_wire(
+        "call-1",
+        ToolFunction::new(
+            ToolName::new("execute_refund").unwrap(),
+            serde_json::json!({ "amount": 9999 }),
+        ),
+    );
+    let results = execute_read_only_calls(&lookup_tool, &policy_tool, &[unpermitted])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 1);
+    match &results[0] {
+        UserContent::ToolResult(res) => match &res.content[0] {
+            ToolResultContent::Json { value } => {
+                assert!(
+                    value["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("is not permitted")
+                );
+            }
+            other => panic!("expected Json tool result, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    }
+
+    let bad_args = ToolCall::from_wire(
+        "call-2",
+        ToolFunction::new(
+            ToolName::new(CheckRefundPolicyTool::NAME).unwrap(),
+            serde_json::json!({ "requested_minor": 100 }),
+        ),
+    );
+    assert!(matches!(
+        execute_read_only_calls(&lookup_tool, &policy_tool, &[bad_args]).await,
+        Err(AgentError::ToolExecution(_))
+    ));
+}
+
+#[tokio::test]
+async fn execute_read_only_calls_runs_multiple_tools_and_preserves_order() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let trace = crate::tools::new_tool_trace_recorder();
+    let lookup_tool = LookupOrderTool::new("U-1", orders.clone(), trace.clone());
+    let policy_tool =
+        CheckRefundPolicyTool::new("U-1", orders, cases, RefundPolicyConfig::default(), trace);
+
+    let calls = vec![
+        ToolCall::from_wire(
+            "call-lookup",
+            ToolFunction::new(
+                ToolName::new(LookupOrderTool::NAME).unwrap(),
+                serde_json::json!({ "order_no": "ORD-MISSING-1" }),
+            ),
+        ),
+        ToolCall::from_wire(
+            "call-policy",
+            ToolFunction::new(
+                ToolName::new(CheckRefundPolicyTool::NAME).unwrap(),
+                serde_json::json!({ "order_no": "ORD-MISSING-1" }),
+            ),
+        ),
+    ];
+
+    let results = execute_read_only_calls(&lookup_tool, &policy_tool, &calls)
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+
+    let ids: Vec<_> = results
+        .iter()
+        .map(|item| match item {
+            UserContent::ToolResult(res) => res.call.clone(),
+            other => panic!("expected ToolResult, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(ids, vec![calls[0].id.clone(), calls[1].id.clone()]);
+}
+
+struct StubAgent {
+    kind: StubOutcome,
+}
+
+enum StubOutcome {
+    OkReply(&'static str),
+    ProviderErr(&'static str),
+    ToolErr(&'static str),
+}
+
+#[async_trait]
+impl RefundAgent for StubAgent {
+    async fn analyze(&self, _input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        match self.kind {
+            StubOutcome::OkReply(reply) => Ok(AgentAnalysisOutput {
+                decision: RefundIntentDecision::NeedClarification {
+                    missing_fields: vec!["order_no".to_owned()],
+                    reply_text: reply.to_owned(),
+                },
+                tool_calls: Vec::new(),
+                injection_flagged: false,
+            }),
+            StubOutcome::ProviderErr(msg) => Err(AgentError::Provider(msg.to_owned())),
+            StubOutcome::ToolErr(msg) => Err(AgentError::ToolExecution(msg.to_owned())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn fallback_agent_fails_over_on_provider_error_and_preserves_non_provider_errors() {
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on_progress: AgentProgressCallback = {
+        let recorded = Arc::clone(&recorded);
+        Arc::new(move |progress| {
+            recorded.lock().unwrap().push(progress);
+        })
+    };
+
+    let failover = FallbackRefundAgent::new(
+        Arc::new(StubAgent {
+            kind: StubOutcome::ProviderErr("upstream timeout"),
+        }),
+        Arc::new(StubAgent {
+            kind: StubOutcome::OkReply("from fallback"),
+        }),
+        "sidrune",
+        "gemini",
+    );
+
+    let out = failover
+        .analyze_with_progress(sample_input(), Some(on_progress))
+        .await
+        .unwrap();
+    assert_eq!(
+        out.decision,
+        RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned()],
+            reply_text: "from fallback".to_owned(),
+        }
+    );
+    let events = recorded.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| e.stage == "fallback provider"),
+        "expected fallback progress event, got {events:?}"
+    );
+
+    let non_provider = FallbackRefundAgent::new(
+        Arc::new(StubAgent {
+            kind: StubOutcome::ToolErr("bad args"),
+        }),
+        Arc::new(StubAgent {
+            kind: StubOutcome::OkReply("should not run"),
+        }),
+        "sidrune",
+        "gemini",
+    );
+    assert!(matches!(
+        non_provider.analyze(sample_input()).await,
+        Err(AgentError::ToolExecution(_))
+    ));
+}
+
+#[tokio::test]
+async fn rig_timeout_fails_over_to_fallback_agent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    });
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let primary = Arc::new(
+        RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-timeout-test"),
+            &format!("http://{addr}/v1"),
+            "test-model",
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_millis(100))
+        .with_max_tokens(Some(512)),
+    );
+    let fallback = Arc::new(MockRefundAgent::new(
+        orders,
+        cases,
+        audit_logs,
+        RefundPolicyConfig::default(),
+    ));
+    let agent = FallbackRefundAgent::new(primary, fallback, "sidrune", "mock");
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    server_task.abort();
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { .. }
+    ));
+}
+
+#[test]
+fn build_refund_agent_supports_fallback_provider_and_rejects_duplicate() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let mut config = AppConfig::from_lookup(|_| None).unwrap();
+    config.llm_provider = LlmProviderKind::Sidrune;
+    config.sidrune_api_key = Some(SecretString::from("sk-sidrune"));
+    config.llm_max_tokens = Some(1024);
+
+    config.llm_fallback_provider = Some(LlmProviderKind::Gemini);
+    config.gemini_api_key = None;
+    assert!(matches!(
+        build_refund_agent(
+            &config,
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        ),
+        Err(AgentError::Configuration(_))
+    ));
+
+    config.gemini_api_key = Some(SecretString::from("gemini-key"));
+    assert!(
+        build_refund_agent(
+            &config,
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .is_ok()
+    );
+
+    config.llm_fallback_provider = Some(LlmProviderKind::Sidrune);
+    assert!(matches!(
+        build_refund_agent(
+            &config,
+            orders,
+            cases,
+            audit_logs,
+            RefundPolicyConfig::default(),
+        ),
+        Err(AgentError::Configuration(_))
+    ));
+}
+
+#[tokio::test]
+async fn fallback_circuit_breaker_opens_after_threshold_bypasses_primary_and_recovers_after_cooldown()
+ {
+    struct CountingPrimaryAgent {
+        calls: Arc<AtomicUsize>,
+        failures: usize,
+    }
+
+    #[async_trait]
+    impl RefundAgent for CountingPrimaryAgent {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            let idx = self.calls.fetch_add(1, Ordering::AcqRel);
+            if idx < self.failures {
+                return Err(AgentError::Provider("primary timeout".to_owned()));
+            }
+            Ok(AgentAnalysisOutput {
+                decision: RefundIntentDecision::NeedClarification {
+                    missing_fields: vec!["order_no".to_owned()],
+                    reply_text: "from primary".to_owned(),
+                },
+                tool_calls: Vec::new(),
+                injection_flagged: false,
+            })
+        }
+    }
+
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let on_progress: AgentProgressCallback = {
+        let recorded = Arc::clone(&recorded);
+        Arc::new(move |progress| {
+            recorded.lock().unwrap().push(progress);
+        })
+    };
+
+    let agent = FallbackRefundAgent::new(
+        Arc::new(CountingPrimaryAgent {
+            calls: Arc::clone(&primary_calls),
+            failures: 2,
+        }),
+        Arc::new(StubAgent {
+            kind: StubOutcome::OkReply("from fallback"),
+        }),
+        "sidrune",
+        "gemini",
+    )
+    .with_circuit_breaker(2, Duration::from_millis(60));
+
+    // Calls 1 & 2 hit primary, fail, and open the circuit breaker.
+    for _ in 0..2 {
+        let out = agent.analyze(sample_input()).await.unwrap();
+        assert!(matches!(
+            out.decision,
+            RefundIntentDecision::NeedClarification { ref reply_text, .. }
+            if reply_text == "from fallback"
+        ));
+    }
+    assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+
+    // Call 3 while circuit is open bypasses primary completely.
+    let bypassed = agent
+        .analyze_with_progress(sample_input(), Some(on_progress))
+        .await
+        .unwrap();
+    assert!(matches!(
+        bypassed.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "from fallback"
+    ));
+    assert_eq!(primary_calls.load(Ordering::Acquire), 2);
+    assert!(
+        recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.stage == "fallback provider (circuit open)")
+    );
+
+    // After cooldown elapses, call 4 probes primary, succeeds, and closes the circuit.
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    for expected_calls in [3, 4] {
+        let out = agent.analyze(sample_input()).await.unwrap();
+        assert!(matches!(
+            out.decision,
+            RefundIntentDecision::NeedClarification { ref reply_text, .. }
+            if reply_text == "from primary"
+        ));
+        assert_eq!(primary_calls.load(Ordering::Acquire), expected_calls);
+    }
+}
+
+#[tokio::test]
+async fn rig_agent_classifies_http_404_as_model_not_found() {
+    let body = r#"{"error":{"message":"The model `retired-model` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#;
+    let (addr, server_task) = spawn_mock_http_sequence(vec![(404, body.to_owned())]).await;
+
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-404-test"),
+        &format!("http://{addr}/v1"),
+        "retired-model",
+        orders,
+        cases,
+        audit_logs,
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let err = agent.analyze(sample_input()).await.unwrap_err();
+    server_task.await.unwrap();
+    match err {
+        AgentError::ModelNotFound {
+            provider, model, ..
+        } => {
+            assert_eq!(provider, "sidrune");
+            assert_eq!(model, "retired-model");
+        }
+        other => panic!("expected AgentError::ModelNotFound, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn fallback_circuit_breaker_trips_immediately_on_model_not_found() {
+    struct ModelNotFoundPrimary {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl RefundAgent for ModelNotFoundPrimary {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Err(AgentError::ModelNotFound {
+                provider: "sidrune",
+                model: "retired-model".to_owned(),
+                detail: "HTTP 404".to_owned(),
+            })
+        }
+    }
+
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let agent = FallbackRefundAgent::new(
+        Arc::new(ModelNotFoundPrimary {
+            calls: Arc::clone(&primary_calls),
+        }),
+        Arc::new(StubAgent {
+            kind: StubOutcome::OkReply("from fallback"),
+        }),
+        "sidrune",
+        "gemini",
+    )
+    .with_circuit_breaker(3, Duration::from_secs(60));
+
+    // Even with threshold=3, a single 404 immediately trips the circuit and fails over.
+    let first = agent.analyze(sample_input()).await.unwrap();
+    assert!(matches!(
+        first.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "from fallback"
+    ));
+    assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+
+    // Second call bypasses primary completely without hitting 404 again.
+    let second = agent.analyze(sample_input()).await.unwrap();
+    assert!(matches!(
+        second.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "from fallback"
+    ));
+    assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+}

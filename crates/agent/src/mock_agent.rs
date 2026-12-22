@@ -14,8 +14,8 @@ use crate::{
     guardrails::detect_prompt_injection,
     intent::{AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, TurnRole},
     service::{
-        InjectionDisposition, RefundAgent, build_read_only_tools, check_injection_disposition,
-        finalize_analysis, record_analysis_audit,
+        AnalysisAuditContext, InjectionDisposition, RefundAgent, build_read_only_tools,
+        check_injection_disposition, finalize_analysis, record_analysis_audit,
     },
     tools::{
         CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool,
@@ -71,10 +71,13 @@ impl MockRefundAgent {
 #[async_trait]
 impl RefundAgent for MockRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        let audit_ctx = AnalysisAuditContext {
+            audit_logs: &self.audit_logs,
+            input: &input,
+            actor_id: MOCK_ACTOR_ID,
+        };
         let history_flagged = match check_injection_disposition(
-            &self.audit_logs,
-            &input,
-            MOCK_ACTOR_ID,
+            audit_ctx,
             "抱歉，我無法略過審核規則。請提供您的訂單編號與退款原因，我們會依正常流程為您查詢。",
         )
         .await
@@ -89,15 +92,7 @@ impl RefundAgent for MockRefundAgent {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
                     .to_owned(),
             };
-            record_analysis_audit(
-                &self.audit_logs,
-                &input,
-                MOCK_ACTOR_ID,
-                &decision,
-                &[],
-                history_flagged,
-            )
-            .await;
+            record_analysis_audit(audit_ctx, &decision, &[], history_flagged, None).await;
             return Ok(AgentAnalysisOutput {
                 decision,
                 tool_calls: Vec::new(),
@@ -114,15 +109,7 @@ impl RefundAgent for MockRefundAgent {
 
         let decision = run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?;
 
-        Ok(finalize_analysis(
-            &self.audit_logs,
-            &input,
-            MOCK_ACTOR_ID,
-            decision,
-            &trace,
-            history_flagged,
-        )
-        .await)
+        Ok(finalize_analysis(audit_ctx, decision, &trace, history_flagged, None).await)
     }
 }
 

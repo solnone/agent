@@ -1,4 +1,4 @@
-# Example Prometheus alerting rules for refund-worker LLM latency, timeouts, failover, and fallbacks.
+# Example Prometheus alerting rules for refund-worker LLM latency, timeouts, token usage, failover, and fallbacks.
 # Load this file via Prometheus `rule_files` when scraping refund-worker `/metrics`.
 groups:
   - name: refund_agent_llm
@@ -99,3 +99,38 @@ groups:
         annotations:
           summary: "Workflow LLM graceful fallback triggered after retry exhaustion"
           description: "{{ $value }} customer message(s) fell back to a temporary busy reply after exhausting all Temporal retries."
+
+      - alert: LlmTokenBurnRateHigh
+        expr: |
+          sum by (provider, model) (increase(llm_tokens_total{token_type=~"input|output"}[1h])) > 500000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM token consumption exceeded hourly threshold"
+          description: "Provider={{ $labels.provider }} model={{ $labels.model }} consumed {{ $value }} input+output tokens over the last hour."
+
+      - alert: LlmUsageTelemetryMissing
+        expr: |
+          sum by (provider, model, stage) (increase(llm_usage_missing_total[15m])) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM provider responses are missing token usage telemetry"
+          description: "{{ $value }} successful call(s) from provider={{ $labels.provider }} model={{ $labels.model }} stage={{ $labels.stage }} omitted usage counts in 15m."
+
+      - alert: LlmFinalizationTokenShareHigh
+        expr: |
+          (
+            sum(increase(llm_tokens_total{stage="rig structured finalization",token_type=~"input|output"}[15m]))
+            /
+            clamp_min(sum(increase(llm_tokens_total{stage="rig model call",token_type=~"input|output"}[15m])), 1)
+          ) > 0.25
+          and sum(increase(llm_tokens_total{stage="rig model call",token_type=~"input|output"}[15m])) >= 5000
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "Structured finalization consumes >25% of LLM tokens"
+          description: "Extra JSON-formatting passes accounted for {{ $value | humanizePercentage }} of primary call tokens over the last 15 minutes."

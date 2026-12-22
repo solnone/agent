@@ -257,11 +257,11 @@ LIMIT 50;
 
 ## 7. 決策與驗收檢核表
 
-若團隊核准執行 **Phase 1（方案 B）**，建議以以下條件作為驗收標準：
+若團隊核准執行 **Phase 1（方案 B）**，建議以以下條件作為驗收標準（**Phase 1 已於 2026-12-22 實作並通過驗證**）：
 
-- [ ] `crates/agent` 完成每次 LLM 呼叫的 Token 擷取與單次 `analyze()` 累計統計（含 `MockRefundAgent` 與 `FallbackRefundAgent` 相容性）。
-- [ ] `refund-worker` 的 `/metrics` 端點正確輸出 `llm_tokens_total`、`llm_call_tokens` 與 `llm_usage_missing_total`，且不含任何高基數 Label。
-- [ ] `audit_logs` 的 `LLM_AGENT_ANALYZED` 紀錄包含 `llm_usage` 欄位，且既有 `audit_logs` 查詢與 Hash-Chain 驗證測試全數通過。
-- [ ] 更新 [`deploy/prometheus/llm-alerts.yml.example`](../deploy/prometheus/llm-alerts.yml.example) 加入 Token 異常告警範例。
-- [ ] 補齊單元測試（含 usage 正常累加、多輪 tool loop 累加、usage 缺失容錯、failover 統計）。
-- [ ] 通過工作區完整驗證：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+- [x] `crates/agent` 完成每次 LLM 呼叫的 Token 擷取與單次 `analyze()` 累計統計（含 `MockRefundAgent` 與 `FallbackRefundAgent` 相容性）。
+- [x] `refund-worker` 的 `/metrics` 端點正確輸出 `llm_tokens_total`、`llm_call_tokens` 與 `llm_usage_missing_total`，且不含任何高基數 Label。
+- [x] `audit_logs` 的 `LLM_AGENT_ANALYZED` 紀錄包含 `llm_usage` 欄位，且既有 `audit_logs` 查詢與 Hash-Chain 驗證測試全數通過。
+- [x] 更新 [`deploy/prometheus/llm-alerts.yml.example`](../deploy/prometheus/llm-alerts.yml.example) 加入 Token 異常告警範例。
+- [x] 補齊單元測試（含 usage 正常累加、多輪 tool loop 累加、usage 缺失容錯、failover 統計）。
+- [x] 通過工作區完整驗證：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。

@@ -267,6 +267,28 @@ mod tests {
         metrics::with_local_recorder(&recorder, || {
             metrics::counter!("llm_calls_total", "stage" => "rig model call", "outcome" => "ok")
                 .increment(2);
+            metrics::counter!(
+                "llm_tokens_total",
+                "provider" => "openai",
+                "model" => "gpt-test",
+                "stage" => "rig model call",
+                "token_type" => "input"
+            )
+            .increment(1_200);
+            metrics::histogram!(
+                "llm_call_tokens",
+                "provider" => "openai",
+                "stage" => "rig model call",
+                "token_type" => "input"
+            )
+            .record(1_200.0);
+            metrics::counter!(
+                "llm_usage_missing_total",
+                "provider" => "sidrune",
+                "model" => "sidrune-test",
+                "stage" => "rig model call"
+            )
+            .increment(1);
         });
 
         let app = build_worker_probe_router(WorkerProbeState {
@@ -296,6 +318,9 @@ mod tests {
         let body = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(body.contains("llm_calls_total"));
         assert!(body.contains("rig model call"));
+        assert!(body.contains("llm_tokens_total"));
+        assert!(body.contains("llm_call_tokens"));
+        assert!(body.contains("llm_usage_missing_total"));
     }
 
     #[tokio::test]

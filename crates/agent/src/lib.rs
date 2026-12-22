@@ -20,7 +20,8 @@ pub use intent::{
     ConversationTurn, RefundIntentDecision, ToolCallAuditRecord, TurnRole,
 };
 pub use service::{
-    FallbackRefundAgent, MockRefundAgent, RefundAgent, RigRefundAgent, build_refund_agent,
+    FallbackRefundAgent, LlmUsageSummary, MockRefundAgent, RefundAgent, RigRefundAgent,
+    build_refund_agent,
 };
 pub use tools::{
     CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderOutput,

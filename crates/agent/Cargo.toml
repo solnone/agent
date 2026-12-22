@@ -27,3 +27,4 @@ tracing.workspace = true
 unicode-normalization.workspace = true
 
 [dev-dependencies]
+metrics-exporter-prometheus.workspace = true

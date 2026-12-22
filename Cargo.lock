@@ -18,6 +18,7 @@ dependencies = [
  "futures",
  "infrastructure",
  "metrics",
+ "metrics-exporter-prometheus",
  "rig-core",
  "schemars",
  "secrecy",

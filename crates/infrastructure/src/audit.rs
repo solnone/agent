@@ -84,6 +84,19 @@ const SENSITIVE_FIELD_MARKERS: [&str; 16] = [
     "id_number",
 ];
 
+/// Non-secret numeric LLM telemetry keys whose names contain `"token"`.
+/// Only exempted when the JSON value is a number (never strings/objects/arrays).
+const SAFE_NUMERIC_TOKEN_TELEMETRY_KEYS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cached_input_tokens",
+    "total_tokens",
+];
+
+fn is_safe_numeric_telemetry_field(lower_key: &str, value: &Value) -> bool {
+    value.is_number() && SAFE_NUMERIC_TOKEN_TELEMETRY_KEYS.contains(&lower_key)
+}
+
 /// Input fields hashed into an immutable audit log chain entry.
 #[derive(Debug, Clone, Copy)]
 pub struct AuditHashInput<'a> {
@@ -106,9 +119,10 @@ pub fn redact_pii(value: &Value) -> Value {
             let mut out = Map::with_capacity(map.len());
             for (k, v) in map {
                 let lower = k.to_ascii_lowercase();
-                if SENSITIVE_FIELD_MARKERS
-                    .iter()
-                    .any(|marker| lower.contains(marker))
+                if !is_safe_numeric_telemetry_field(&lower, v)
+                    && SENSITIVE_FIELD_MARKERS
+                        .iter()
+                        .any(|marker| lower.contains(marker))
                 {
                     out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
                 } else {
