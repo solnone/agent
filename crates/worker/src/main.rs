@@ -89,6 +89,8 @@ async fn main() -> anyhow::Result<()> {
         llm_provider = ?config.llm_provider,
         llm_call_timeout_secs = config.llm_call_timeout_secs,
         llm_max_tokens = ?config.llm_max_tokens,
+        llm_max_history_turns = config.llm_max_history_turns,
+        llm_max_turn_chars = config.llm_max_turn_chars,
         llm_fallback_provider = ?config.llm_fallback_provider,
         "refund-worker started and polling Temporal task queue"
     );

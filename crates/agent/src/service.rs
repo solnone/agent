@@ -90,6 +90,10 @@ fn format_timeout(timeout: Duration) -> String {
     }
 }
 
+fn is_slow_call(elapsed: Duration, timeout: Duration) -> bool {
+    timeout >= Duration::from_secs(2) && elapsed.saturating_mul(2) >= timeout
+}
+
 fn estimate_prompt_bytes(messages: &[Message]) -> usize {
     SYSTEM_PREAMBLE.len() + serde_json::to_string(messages).map_or(0, |s| s.len())
 }
@@ -304,7 +308,26 @@ impl RigRefundAgent {
         let duration_secs = elapsed.as_secs_f64();
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let (label, result) = match outcome {
-            Ok(Ok(resp)) => ("ok", Ok(resp)),
+            Ok(Ok(resp)) => {
+                if is_slow_call(elapsed, self.meta.call_timeout) {
+                    warn!(
+                        provider = self.meta.provider,
+                        model = %self.meta.model_name,
+                        stage = log_ctx.stage,
+                        turn = log_ctx.turn,
+                        elapsed_ms,
+                        timeout_secs = self.meta.call_timeout.as_secs_f64(),
+                        "LLM provider call succeeded slowly (>=50% of timeout budget)"
+                    );
+                    metrics::counter!(
+                        "llm_slow_calls_total",
+                        "provider" => self.meta.provider,
+                        "stage" => log_ctx.stage.to_owned()
+                    )
+                    .increment(1);
+                }
+                ("ok", Ok(resp))
+            }
             Ok(Err(err)) => {
                 let message_count = log_ctx.messages.len();
                 let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
@@ -353,6 +376,13 @@ impl RigRefundAgent {
         };
         metrics::counter!("llm_calls_total", "stage" => log_ctx.stage.to_owned(), "outcome" => label)
             .increment(1);
+        metrics::counter!(
+            "llm_provider_calls_total",
+            "provider" => self.meta.provider,
+            "stage" => log_ctx.stage.to_owned(),
+            "outcome" => label
+        )
+        .increment(1);
         metrics::histogram!(
             "llm_call_duration_seconds",
             "stage" => log_ctx.stage.to_owned(),
@@ -953,6 +983,26 @@ mod tests {
     fn format_timeout_renders_whole_seconds_and_subsecond_millis() {
         assert_eq!(format_timeout(Duration::from_secs(45)), "45s");
         assert_eq!(format_timeout(Duration::from_millis(150)), "150ms");
+    }
+
+    #[test]
+    fn is_slow_call_flags_latency_above_half_timeout_budget() {
+        assert!(!is_slow_call(
+            Duration::from_millis(800),
+            Duration::from_secs(1)
+        ));
+        assert!(!is_slow_call(
+            Duration::from_secs(22),
+            Duration::from_secs(45)
+        ));
+        assert!(is_slow_call(
+            Duration::from_millis(22_500),
+            Duration::from_secs(45)
+        ));
+        assert!(is_slow_call(
+            Duration::from_secs(30),
+            Duration::from_secs(45)
+        ));
     }
 
     #[tokio::test]

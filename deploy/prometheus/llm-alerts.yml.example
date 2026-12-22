@@ -1,0 +1,92 @@
+# Example Prometheus alerting rules for refund-worker LLM latency, timeouts, failover, and fallbacks.
+# Load this file via Prometheus `rule_files` when scraping refund-worker `/metrics`.
+groups:
+  - name: refund_agent_llm
+    rules:
+      - alert: LlmCallTimeoutSpike
+        expr: increase(llm_calls_total{outcome="timeout"}[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM calls are timing out"
+          description: "{{ $value }} LLM call(s) timed out in stage={{ $labels.stage }} over the last 5 minutes."
+
+      - alert: LlmCallErrorRateHigh
+        expr: |
+          (
+            sum(rate(llm_calls_total{outcome=~"error|timeout"}[5m]))
+            /
+            clamp_min(sum(rate(llm_calls_total[5m])), 1e-6)
+          ) > 0.10
+          and sum(increase(llm_calls_total[5m])) >= 5
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM call error/timeout rate exceeds 10%"
+          description: "Combined LLM error and timeout rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: LlmCallLatencyHighP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, stage) (rate(llm_call_duration_seconds_bucket[5m]))
+          ) > 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM P95 call latency exceeds 20s"
+          description: "Stage {{ $labels.stage }} P95 latency is {{ $value | humanizeDuration }}."
+
+      - alert: LlmSlowCallsElevated
+        expr: sum by (provider, stage) (increase(llm_slow_calls_total[5m])) >= 3
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Repeated slow LLM calls (>=50% of timeout budget)"
+          description: "{{ $value }} slow call(s) observed for provider={{ $labels.provider }} stage={{ $labels.stage }} in 5m."
+
+      - alert: LlmStructuredFinalizationRatioHigh
+        expr: |
+          (
+            sum(increase(llm_calls_total{stage="rig structured finalization"}[15m]))
+            /
+            clamp_min(sum(increase(llm_calls_total{stage="rig model call"}[15m])), 1)
+          ) > 0.30
+          and sum(increase(llm_calls_total{stage="rig model call"}[15m])) >= 10
+        for: 5m
+        labels:
+          severity: info
+        annotations:
+          summary: "High rate of extra structured finalization LLM calls"
+          description: "More than 30% of model turns required a second JSON-formatting pass over the last 15 minutes."
+
+      - alert: LlmProviderFailoverActive
+        expr: sum by (primary, fallback) (increase(llm_provider_failover_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM failover triggered"
+          description: "{{ $value }} request(s) failed over from {{ $labels.primary }} to {{ $labels.fallback }} in 5m."
+
+      - alert: LlmProviderCircuitBreakerOpen
+        expr: sum by (primary) (increase(llm_provider_circuit_opened_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Primary LLM circuit breaker opened"
+          description: "Circuit breaker opened for primary provider={{ $labels.primary }}; traffic is bypassing to fallback during cooldown."
+
+      - alert: LlmWorkflowGracefulFallbackTriggered
+        expr: increase(llm_workflow_fallback_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Workflow LLM graceful fallback triggered after retry exhaustion"
+          description: "{{ $value }} customer message(s) fell back to a temporary busy reply after exhausting all Temporal retries."

@@ -6,7 +6,7 @@
 
 ## 1. 支援的 Provider 與環境變數
 
-參考 [`.env.example`](../.env.example)、[`crates/infrastructure/src/config.rs`](../crates/infrastructure/src/config.rs) 與 [`crates/agent/src/service.rs`](../crates/agent/src/service.rs)，在專案根目錄的 `.env` 設定 `LLM_PROVIDER` 及對應參數：
+參考 [`.env.example`](../.env.example)、[`crates/infrastructure/src/config/mod.rs`](../crates/infrastructure/src/config/mod.rs) 與 [`crates/agent/src/service.rs`](../crates/agent/src/service.rs)，在專案根目錄的 `.env` 設定 `LLM_PROVIDER` 及對應參數：
 
 | `LLM_PROVIDER` | 必要環境變數 | 模型／端點預設值 | 說明 |
 | :--- | :--- | :--- | :--- |
@@ -15,8 +15,18 @@
 | `gemini` | `GEMINI_API_KEY` | `GEMINI_MODEL=gemini-3.5-flash-lite` | Google Gemini API |
 | `sidrune` | `SIDRUNE_API_KEY` | `SIDRUNE_BASE_URL=https://global.sidrune.ai/v1`<br>`SIDRUNE_MODEL=gpt-5.4-mini` | Sidrune AI（OpenAI 相容端點，請依帳號可用模型調整 `SIDRUNE_MODEL`） |
 
+#### 選用逾時、輸出上限、上下文與備援設定
+
+| 環境變數 | 預設值 | 合法範圍 | 說明 |
+| :--- | :--- | :--- | :--- |
+| `LLM_CALL_TIMEOUT_SECS` | `45` | `5..=300` | 單次 LLM 呼叫／structured finalization 逾時秒數 |
+| `LLM_MAX_TOKENS` | 空（provider 預設） | `0` 或 `128..=16384` | 單次輸出 token 上限；避免冗長或思考鏈拖長延遲 |
+| `LLM_MAX_HISTORY_TURNS` | `12` | `1..=50` | 帶入 prompt 的歷史對話輪數上限 |
+| `LLM_MAX_TURN_CHARS` | `2000` | `200..=10000` | 單輪對話保留字元數上限 |
+| `LLM_FALLBACK_PROVIDER` | 空（停用） | `mock` / `openai` / `gemini` / `sidrune` | 主 provider 發生 `AgentError::Provider` 時自動 failover；不得與 `LLM_PROVIDER` 相同，且 `production` 禁止 `mock` 並需設定備援 API Key |
+
 > [!NOTE]
-> 當 `APP_ENV=production` 且 `LLM_PROVIDER` 非 `mock` 時，啟動檢查會強制要求對應的 `*_API_KEY` 不可為空。
+> 當 `APP_ENV=production` 且 `LLM_PROVIDER`（或 `LLM_FALLBACK_PROVIDER`）非 `mock` 時，啟動檢查會強制要求對應的 `*_API_KEY` 不可為空。
 
 ---
 
@@ -142,11 +152,33 @@ Invoke-RestMethod -Uri "https://generativelanguage.googleapis.com/v1beta/models/
 
 ---
 
-## 4. 常見問題與逾時設計說明
+## 4. 常見問題與逾時／韌性設計說明
 
 - **`401 Unauthorized` / `403 Forbidden`**：API Key 無效、過期，或 `.env` 未正確填入對應變數。
 - **`404 Not Found`**：`*_MODEL` 名稱不存在（例如 Sidrune 上沒有該模型），或 `SIDRUNE_BASE_URL` 路徑設定有誤。
-- **`timed out after 20s` / `503 Server Unavailable`**：
-  - [`crates/agent/src/service.rs`](../crates/agent/src/service.rs) 對單次 LLM 呼叫設有 `LLM_CALL_TIMEOUT_SECS = 20` 秒逾時保護，而 [`crates/workflows/src/refund_workflow.rs`](../crates/workflows/src/refund_workflow.rs) 的 `STANDARD_ACTIVITY_TIMEOUT_SECS` 為 `30` 秒。
-  - 若直接以 `curl` 或 PowerShell 實測也出現逾時或 `503`，代表上游 LLM 閘道或模型服務暫時不可用，並非專案程式碼問題；建議先切換至 `gemini` 或 `mock` 繼續開發測試。
-  - 若未來需使用回應時間超過 20 秒的推理模型，請同步評估調高 `LLM_CALL_TIMEOUT_SECS` 與 Temporal Activity 的 `start_to_close_timeout`。
+- **`transient LLM provider error: rig model call timed out` / `503 Server Unavailable`**：
+  - **逾時與重試層級**：
+    - 單次 LLM 呼叫由 `LLM_CALL_TIMEOUT_SECS` 控制（預設 `45s`，範圍 `5..=300s`），並會輸出包含 `provider`、`model`、`stage`、`turn`、`message_count`、`prompt_bytes`、`elapsed_ms` 的 `tracing::warn!`。
+    - Temporal Activity `analyze_customer_message` 使用專屬 `llm_activity_options()`：`start_to_close_timeout = 180s`、`heartbeat_timeout = 60s`（每 `15s` 週期與每輪 tool turn 主動回報 heartbeat），`RetryPolicy` 為初始 `2s`、退避係數 `2.0`、上限 `30s`、最多 `4` 次重試。
+  - **備援 Failover 與 Circuit Breaker**：
+    - 設定 `LLM_FALLBACK_PROVIDER` 後，主 provider 發生逾時或上游錯誤時會自動切換至備援 provider。
+    - 連續失敗達 `3` 次會開啟 circuit breaker 並冷卻 `60s`（期間直接 bypass 主 provider 至備援，避免每則訊息重複空等逾時）。
+  - **Workflow 優雅降級**：
+    - 若所有重試仍耗盡，Workflow 不會直接崩潰，而是回補 `clarification_turns` 配額、發送友善 LINE 忙碌提示並停在 `WaitingCustomerInfo` 等待客戶重試；連續 `3` 次訊息皆失敗才關閉諮詢。
+  - **排查步驟**：
+    1. 檢視 `refund-worker` 日誌中的 `LLM provider call timed out` 與 `LLM provider call succeeded slowly`（超過逾時預算 50% 即預警）。
+    2. 以 `curl` / PowerShell 直連上游測試延遲，或啟用低延遲模型與 `LLM_MAX_TOKENS=1024`、`LLM_MAX_HISTORY_TURNS=6`、`LLM_MAX_TURN_CHARS=800`。
+    3. 確認 `LLM_FALLBACK_PROVIDER` 與備援金鑰已配置，並參考 [Prometheus 告警規則範本](../deploy/prometheus/llm-alerts.yml.example)。
+
+### 觀測指標（`refund-worker` `/metrics`）
+
+| 指標 | 標籤 | 說明 |
+| :--- | :--- | :--- |
+| `llm_calls_total` | `stage`, `outcome` | 呼叫總數（`ok` / `error` / `timeout`） |
+| `llm_provider_calls_total` | `provider`, `stage`, `outcome` | 依 provider 細分的呼叫總數 |
+| `llm_call_duration_seconds` | `stage`, `outcome` | 呼叫延遲直方圖 |
+| `llm_slow_calls_total` | `provider`, `stage` | 成功但耗時達逾時預算 50% 以上的慢請求 |
+| `llm_provider_failover_total` | `primary`, `fallback` | 主 provider 失敗後切換至備援的次數 |
+| `llm_provider_circuit_opened_total` | `primary` | 主 provider 熔斷器開啟次數 |
+| `llm_provider_circuit_bypass_total` | `primary`, `fallback` | 熔斷冷卻期間直接走備援的次數 |
+| `llm_workflow_fallback_total` | 無 | Temporal 重試耗盡後觸發友善降級的次數 |

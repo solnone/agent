@@ -54,7 +54,7 @@ python3 scripts/init_prod_env.py --storage local
 編輯 `.env.prod`（此檔案已被 `.gitignore` 忽略，**嚴禁提交至 Git**），補齊以下欄位：
 
 - **LINE Messaging API**：`LINE_CHANNEL_SECRET`、`LINE_CHANNEL_ACCESS_TOKEN`
-- **LLM Provider**：設定 `LLM_PROVIDER`（`openai` / `gemini` / `sidrune`）與對應 `*_API_KEY`
+- **LLM Provider**：設定 `LLM_PROVIDER`（`openai` / `gemini` / `sidrune`）與對應 `*_API_KEY`；可視流量與模型延遲調整選用的 `LLM_CALL_TIMEOUT_SECS`（預設 `45`）、`LLM_MAX_TOKENS`、`LLM_MAX_HISTORY_TURNS`、`LLM_MAX_TURN_CHARS`，以及備援 `LLM_FALLBACK_PROVIDER`（設定時須一併填入備援 API Key）
 - **Payment Gateway**：`PAYMENT_GATEWAY_BASE_URL`（須為 `https://`）、`PAYMENT_GATEWAY_API_KEY`
 - **附件儲存**：
   - 多主機高可用推薦預設的 `ATTACHMENT_STORAGE_PROVIDER=s3`，並填入 `ATTACHMENT_S3_ENDPOINT`、`ATTACHMENT_S3_BUCKET`、`ATTACHMENT_S3_ACCESS_KEY_ID`、`ATTACHMENT_S3_SECRET_ACCESS_KEY`
@@ -120,6 +120,12 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --scale wor
 ```
 
 多主機部署時務必設定 `ATTACHMENT_STORAGE_PROVIDER=s3`，避免附件儲存在單機 volume 導致其他節點無法讀取。
+
+### LLM 逾時監控與告警
+
+`refund-worker` 於 `/metrics`（預設容器內 `0.0.0.0:9091`，須搭配 `METRICS_BEARER_TOKEN`）暴露 `llm_calls_total`、`llm_provider_calls_total`、`llm_call_duration_seconds`、`llm_slow_calls_total`、`llm_provider_failover_total`、`llm_provider_circuit_opened_total`、`llm_provider_circuit_bypass_total` 與 `llm_workflow_fallback_total`。
+
+可直接匯入 [llm-alerts.yml.example](../deploy/prometheus/llm-alerts.yml.example) 至 Prometheus `rule_files`；逾時排查流程與環境變數詳見 [LLM_PROVIDER_TESTING.md](LLM_PROVIDER_TESTING.md)。
 
 ### 初始管理員 / 審核員帳號建立
 
