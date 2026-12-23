@@ -344,6 +344,11 @@ impl LineContentFetcher for MockLineContentFetcher {
 /// When `ENABLE_LINE_SIMULATOR=true`, always uses [`MockLineNotifier::with_logging`] so
 /// simulator traffic never calls the real LINE API and outbound messages are visible in logs.
 pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, DomainError> {
+    if config.app_env == AppEnvironment::Production && config.enable_line_simulator {
+        return Err(DomainError::Validation(
+            "LINE simulator must be disabled in production".to_owned(),
+        ));
+    }
     if config.enable_line_simulator {
         tracing::info!(
             "ENABLE_LINE_SIMULATOR=true; using MockLineNotifier with outbound message logging"
@@ -357,9 +362,9 @@ pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, 
         .is_empty()
     {
         if config.app_env == AppEnvironment::Production {
-            tracing::warn!(
-                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineNotifier"
-            );
+            return Err(DomainError::Validation(
+                "LINE_CHANNEL_ACCESS_TOKEN is required in production".to_owned(),
+            ));
         }
         return Ok(Arc::new(MockLineNotifier::new()));
     }
@@ -379,9 +384,9 @@ pub fn build_line_content_fetcher(
         .is_empty()
     {
         if config.app_env == AppEnvironment::Production {
-            tracing::warn!(
-                "LINE_CHANNEL_ACCESS_TOKEN is empty in production; falling back to MockLineContentFetcher"
-            );
+            return Err(DomainError::Validation(
+                "LINE_CHANNEL_ACCESS_TOKEN is required in production".to_owned(),
+            ));
         }
         return Ok(Arc::new(MockLineContentFetcher::new()));
     }

@@ -208,10 +208,10 @@ impl AppConfig {
         match url {
             Some(u) if u.starts_with("https://") => Ok(()),
             Some(u) if u.starts_with("http://") => {
-                if self.app_env == AppEnvironment::Production && !self.allow_prod_mocks {
+                if self.app_env == AppEnvironment::Production {
                     return Err(ConfigError::InsecureConfig {
                         key,
-                        reason: "must use https:// in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
+                        reason: "must use https:// in production".to_owned(),
                     });
                 }
                 Ok(())
@@ -254,45 +254,43 @@ impl AppConfig {
                 reason: "LINE simulator endpoint must be disabled in production".to_owned(),
             });
         }
-        if !self.allow_prod_mocks {
-            if !self.temporal_enabled {
-                return Err(ConfigError::InsecureConfig {
-                    key: "TEMPORAL_ENABLED",
-                    reason: "TEMPORAL_ENABLED must be true in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                });
-            }
-            if self.llm_provider == LlmProviderKind::Mock {
-                return Err(ConfigError::InsecureConfig {
-                    key: "LLM_PROVIDER",
-                    reason: "mock LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                });
-            }
-            if self.llm_fallback_provider == Some(LlmProviderKind::Mock) {
-                return Err(ConfigError::InsecureConfig {
-                    key: "LLM_FALLBACK_PROVIDER",
-                    reason: "mock fallback LLM provider is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                });
-            }
-            if self.payment_gateway_provider == PaymentGatewayKind::Mock {
-                return Err(ConfigError::InsecureConfig {
-                    key: "PAYMENT_GATEWAY_PROVIDER",
-                    reason: "mock payment gateway is forbidden in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                });
-            }
-            if self
-                .line_channel_access_token
-                .expose_secret()
-                .trim()
-                .is_empty()
-            {
-                return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
-            }
-            if self.operational_endpoints.metrics && self.metrics_bearer_token.is_none() {
-                return Err(ConfigError::InsecureConfig {
-                    key: "METRICS_BEARER_TOKEN",
-                    reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true in production (set ALLOW_PROD_MOCKS=true to override)".to_owned(),
-                });
-            }
+        if !self.temporal_enabled {
+            return Err(ConfigError::InsecureConfig {
+                key: "TEMPORAL_ENABLED",
+                reason: "TEMPORAL_ENABLED must be true in production".to_owned(),
+            });
+        }
+        if self.llm_provider == LlmProviderKind::Mock {
+            return Err(ConfigError::InsecureConfig {
+                key: "LLM_PROVIDER",
+                reason: "mock LLM provider is forbidden in production".to_owned(),
+            });
+        }
+        if self.llm_fallback_provider == Some(LlmProviderKind::Mock) {
+            return Err(ConfigError::InsecureConfig {
+                key: "LLM_FALLBACK_PROVIDER",
+                reason: "mock fallback LLM provider is forbidden in production".to_owned(),
+            });
+        }
+        if self.payment_gateway_provider == PaymentGatewayKind::Mock {
+            return Err(ConfigError::InsecureConfig {
+                key: "PAYMENT_GATEWAY_PROVIDER",
+                reason: "mock payment gateway is forbidden in production".to_owned(),
+            });
+        }
+        if self
+            .line_channel_access_token
+            .expose_secret()
+            .trim()
+            .is_empty()
+        {
+            return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
+        }
+        if self.operational_endpoints.metrics && self.metrics_bearer_token.is_none() {
+            return Err(ConfigError::InsecureConfig {
+                key: "METRICS_BEARER_TOKEN",
+                reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true in production".to_owned(),
+            });
         }
         self.validate_production_llm_credentials()
     }

@@ -4,6 +4,25 @@ fn default_test_config() -> AppConfig {
     AppConfig::from_lookup(|_| None).unwrap()
 }
 
+fn production_lookup(key: &str) -> Option<String> {
+    match key {
+        "APP_ENV" => Some("production".to_owned()),
+        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
+        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
+        "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
+        "LLM_PROVIDER" => Some("openai".to_owned()),
+        "OPENAI_API_KEY" => Some("sk-prod-test".to_owned()),
+        "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
+        "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
+        "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        _ => None,
+    }
+}
+
+fn production_test_config() -> AppConfig {
+    AppConfig::from_lookup(production_lookup).unwrap()
+}
+
 #[test]
 fn default_config_loads_without_missing_env() {
     let cfg = default_test_config();
@@ -40,7 +59,6 @@ fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
 fn production_config_rejects_default_secrets_and_simulator() {
     let mut cfg = default_test_config();
     cfg.app_env = AppEnvironment::Production;
-    cfg.allow_prod_mocks = true;
 
     assert!(matches!(
         cfg.validate(),
@@ -69,9 +87,6 @@ fn production_config_rejects_default_secrets_and_simulator() {
     ));
 
     cfg.enable_line_simulator = false;
-    assert!(cfg.validate().is_ok());
-
-    cfg.allow_prod_mocks = false;
     assert!(matches!(
         cfg.validate(),
         Err(ConfigError::InsecureConfig {
@@ -123,7 +138,7 @@ fn production_config_rejects_default_secrets_and_simulator() {
 }
 
 #[test]
-fn production_config_rejects_temporal_disabled_unless_prod_mocks_allowed() {
+fn production_config_rejects_temporal_disabled_even_with_legacy_override() {
     let base_lookup = |allow_prod_mocks: Option<&str>| {
         let allow = allow_prod_mocks.map(str::to_owned);
         AppConfig::from_lookup(move |key| match key {
@@ -149,16 +164,103 @@ fn production_config_rejects_temporal_disabled_unless_prod_mocks_allowed() {
             ..
         })
     ));
-    let overridden = base_lookup(Some("true")).unwrap();
-    assert!(!overridden.temporal_enabled);
-    assert!(overridden.allow_prod_mocks);
+    assert!(matches!(
+        base_lookup(Some("true")),
+        Err(ConfigError::InsecureConfig {
+            key: "TEMPORAL_ENABLED",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn legacy_prod_mocks_flag_cannot_bypass_production_invariants() {
+    let cases = [
+        ("LLM_PROVIDER", "mock"),
+        ("LLM_FALLBACK_PROVIDER", "mock"),
+        ("PAYMENT_GATEWAY_PROVIDER", "mock"),
+        ("LINE_CHANNEL_ACCESS_TOKEN", ""),
+        ("LINE_CHANNEL_ACCESS_TOKEN", "   "),
+        ("ENABLE_LINE_SIMULATOR", "true"),
+        ("PAYMENT_GATEWAY_BASE_URL", "http://psp.example.com"),
+        ("ENABLE_METRICS_ENDPOINT", "true"),
+    ];
+    for legacy_value in [None, Some("false"), Some("true")] {
+        for (target_key, value) in cases {
+            let result = AppConfig::from_lookup(|key| {
+                if key == target_key {
+                    Some(value.to_owned())
+                } else if key == "ALLOW_PROD_MOCKS" {
+                    legacy_value.map(str::to_owned)
+                } else {
+                    production_lookup(key)
+                }
+            });
+            let expected_key = if target_key == "ENABLE_METRICS_ENDPOINT" {
+                "METRICS_BEARER_TOKEN"
+            } else {
+                target_key
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(ConfigError::InsecureConfig { key, .. } | ConfigError::MissingEnv(key))
+                        if key == expected_key
+                ),
+                "{target_key}={value} with legacy override {legacy_value:?}: {result:?}"
+            );
+        }
+        assert!(
+            AppConfig::from_lookup(|key| {
+                if key == "ALLOW_PROD_MOCKS" {
+                    legacy_value.map(str::to_owned)
+                } else {
+                    production_lookup(key)
+                }
+            })
+            .is_ok()
+        );
+    }
+}
+
+#[test]
+fn production_adapter_builders_reject_mock_even_after_config_mutation() {
+    let mut cfg = production_test_config();
+    cfg.payment_gateway_provider = PaymentGatewayKind::Mock;
+    assert!(matches!(
+        crate::build_payment_gateway(&cfg),
+        Err(ConfigError::InsecureConfig {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            ..
+        })
+    ));
+
+    for token in ["", "   "] {
+        cfg.line_channel_access_token = SecretString::from(token);
+        assert!(crate::build_line_notifier(&cfg).is_err());
+        assert!(crate::build_line_content_fetcher(&cfg).is_err());
+    }
+    cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    cfg.enable_line_simulator = true;
+    assert!(crate::build_line_notifier(&cfg).is_err());
+}
+
+#[test]
+fn non_production_mock_adapters_remain_available() {
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "APP_ENV" => Some("development".to_owned()),
+        "ENABLE_LINE_SIMULATOR" => Some("false".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(crate::build_payment_gateway(&cfg).is_ok());
+    assert!(crate::build_line_notifier(&cfg).is_ok());
+    assert!(crate::build_line_content_fetcher(&cfg).is_ok());
 }
 
 #[test]
 fn production_config_requires_sidrune_api_key_when_selected() {
-    let mut cfg = default_test_config();
-    cfg.app_env = AppEnvironment::Production;
-    cfg.allow_prod_mocks = true;
+    let mut cfg = production_test_config();
     cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
     cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
     cfg.enable_line_simulator = false;
@@ -188,7 +290,12 @@ fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() 
     ));
 
     cfg.app_env = AppEnvironment::Production;
-    cfg.allow_prod_mocks = true;
+    cfg.temporal_enabled = true;
+    cfg.payment_gateway_provider = PaymentGatewayKind::Http;
+    cfg.payment_gateway_base_url = Some("https://psp.example.com".to_owned());
+    cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
+    cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    cfg.operational_endpoints = OperationalEndpointsConfig::all_disabled();
     cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
     cfg.enable_line_simulator = false;
     cfg.line_channel_secret = SecretString::from("   ");
@@ -224,14 +331,7 @@ fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() 
 
 #[test]
 fn production_defaults_disable_ops_swagger_and_metrics_endpoints() {
-    let prod_cfg = AppConfig::from_lookup(|key| match key {
-        "APP_ENV" => Some("production".to_owned()),
-        "ALLOW_PROD_MOCKS" => Some("true".to_owned()),
-        "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
-        "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
-        _ => None,
-    })
-    .unwrap();
+    let prod_cfg = production_test_config();
     assert_eq!(
         prod_cfg.operational_endpoints,
         OperationalEndpointsConfig::all_disabled()
@@ -393,8 +493,13 @@ fn production_requires_https_gateway_and_empty_default_cors() {
             ..
         })
     ));
-    let overridden = prod_lookup("http://psp.example.com", Some("true")).unwrap();
-    assert_eq!(overridden.cors_allowed_origins, Vec::<String>::new());
+    assert!(matches!(
+        prod_lookup("http://psp.example.com", Some("true")),
+        Err(ConfigError::InsecureConfig {
+            key: "PAYMENT_GATEWAY_BASE_URL",
+            ..
+        })
+    ));
 
     let secure = prod_lookup("https://psp.example.com", None).unwrap();
     assert_eq!(secure.cors_allowed_origins, Vec::<String>::new());
@@ -452,6 +557,7 @@ fn s3_attachment_storage_validates_required_fields_and_https_in_prod() {
         "ATTACHMENT_S3_BUCKET" => Some("refund-evidence".to_owned()),
         "ATTACHMENT_S3_ACCESS_KEY_ID" => Some("ak".to_owned()),
         "ATTACHMENT_S3_SECRET_ACCESS_KEY" => Some("sk".to_owned()),
+        "ALLOW_PROD_MOCKS" => Some("true".to_owned()),
         _ => None,
     });
     assert!(matches!(

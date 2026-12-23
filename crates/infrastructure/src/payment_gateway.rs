@@ -411,6 +411,14 @@ impl From<GatewayQueryResultParseError<'_>> for GatewayError {
 
 /// Builds the configured [`PaymentGateway`] adapter from [`AppConfig`].
 pub fn build_payment_gateway(config: &AppConfig) -> Result<Arc<dyn PaymentGateway>, ConfigError> {
+    if config.app_env == crate::config::AppEnvironment::Production
+        && config.payment_gateway_provider == PaymentGatewayKind::Mock
+    {
+        return Err(ConfigError::InsecureConfig {
+            key: "PAYMENT_GATEWAY_PROVIDER",
+            reason: "mock payment gateway is forbidden in production".to_owned(),
+        });
+    }
     match config.payment_gateway_provider {
         PaymentGatewayKind::Mock => Ok(Arc::new(MockPaymentGateway::new())),
         PaymentGatewayKind::Http => {

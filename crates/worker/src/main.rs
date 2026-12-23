@@ -10,7 +10,7 @@ use std::sync::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AppConfig, AppEnvironment, PaymentGatewayKind, PgApprovalTaskRepository, PgAuditLogRepository,
+    AppConfig, AppEnvironment, PgApprovalTaskRepository, PgAuditLogRepository,
     PgCaseAttachmentRepository, PgOrderRepository, PgRefundCaseRepository,
     PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
     build_attachment_storage, build_line_content_fetcher, build_line_notifier,
@@ -200,11 +200,6 @@ async fn init_activities(
     let line_content_fetcher =
         build_line_content_fetcher(config).context("failed to initialize LINE content fetcher")?;
 
-    if config.app_env == AppEnvironment::Production
-        && config.payment_gateway_provider == PaymentGatewayKind::Mock
-    {
-        warn!("MockPaymentGateway is active in production; no real PSP payouts will occur");
-    }
     let payment_gateway =
         build_payment_gateway(config).context("failed to initialize payment gateway")?;
 

@@ -668,6 +668,13 @@ fn build_provider_agent(
     audit_logs: Arc<dyn AuditLogRepository>,
     policy: RefundPolicyConfig,
 ) -> Result<Arc<dyn RefundAgent>, AgentError> {
+    if config.app_env == infrastructure::AppEnvironment::Production
+        && provider == LlmProviderKind::Mock
+    {
+        return Err(AgentError::Configuration(
+            "mock LLM provider is forbidden in production".to_owned(),
+        ));
+    }
     match provider {
         LlmProviderKind::Mock => Ok(Arc::new(MockRefundAgent::new(
             orders, cases, audit_logs, policy,

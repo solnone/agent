@@ -212,16 +212,13 @@ async fn build_workflow_dispatcher(
             client,
             config.temporal_task_queue.clone(),
         )))
-    } else {
-        if config.app_env == infrastructure::AppEnvironment::Production {
-            warn!(
-                "TEMPORAL_ENABLED=false in production via ALLOW_PROD_MOCKS override; using RecordingWorkflowDispatcher"
-            );
-        } else {
-            info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
-        }
-        Ok(Arc::new(RecordingWorkflowDispatcher::new()))
     }
+
+    if config.app_env == infrastructure::AppEnvironment::Production {
+        anyhow::bail!("TEMPORAL_ENABLED must be true in production");
+    }
+    info!("TEMPORAL_ENABLED=false; using RecordingWorkflowDispatcher");
+    Ok(Arc::new(RecordingWorkflowDispatcher::new()))
 }
 
 fn spawn_background_gc_task(
@@ -273,4 +270,17 @@ fn spawn_background_gc_task(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn production_rejects_recording_workflow_dispatcher() {
+        let mut config = AppConfig::from_lookup(|_| None).unwrap();
+        assert!(build_workflow_dispatcher(&config).await.is_ok());
+        config.app_env = AppEnvironment::Production;
+        assert!(build_workflow_dispatcher(&config).await.is_err());
+    }
 }

@@ -789,6 +789,52 @@ async fn rig_timeout_fails_over_to_fallback_agent() {
 }
 
 #[test]
+fn build_refund_agent_rejects_production_mock_primary_and_fallback() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let mut config = AppConfig::from_lookup(|_| None).unwrap();
+
+    // Development's offline mock remains available.
+    assert!(
+        build_refund_agent(
+            &config,
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        )
+        .is_ok()
+    );
+
+    config.app_env = infrastructure::AppEnvironment::Production;
+    assert!(matches!(
+        build_refund_agent(
+            &config,
+            orders.clone(),
+            cases.clone(),
+            audit_logs.clone(),
+            RefundPolicyConfig::default(),
+        ),
+        Err(AgentError::Configuration(reason)) if reason.contains("mock LLM")
+    ));
+
+    config.llm_provider = LlmProviderKind::Sidrune;
+    config.sidrune_api_key = Some(SecretString::from("sk-sidrune"));
+    config.llm_fallback_provider = Some(LlmProviderKind::Mock);
+    assert!(matches!(
+        build_refund_agent(
+            &config,
+            orders,
+            cases,
+            audit_logs,
+            RefundPolicyConfig::default(),
+        ),
+        Err(AgentError::Configuration(reason)) if reason.contains("mock LLM")
+    ));
+}
+
+#[test]
 fn build_refund_agent_supports_fallback_provider_and_rejects_duplicate() {
     let orders = Arc::new(InMemoryOrderRepository::new());
     let cases = Arc::new(InMemoryRefundCaseRepository::new());
