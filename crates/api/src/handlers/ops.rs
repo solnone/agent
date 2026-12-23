@@ -6,7 +6,7 @@
 use std::sync::OnceLock;
 
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
 };
@@ -17,6 +17,13 @@ const OPS_HTML_TEMPLATE: &str = include_str!("../../assets/ops/index.html");
 const OPS_CSS: &str = include_str!("../../assets/ops/ops.css");
 const OPS_JS: &str = include_str!("../../assets/ops/ops.js");
 const OPS_SIMULATOR_JS: &str = include_str!("../../assets/ops/simulator.js");
+const OPS_MOD_STATE_JS: &str = include_str!("../../assets/ops/modules/state.js");
+const OPS_MOD_API_JS: &str = include_str!("../../assets/ops/modules/api.js");
+const OPS_MOD_CASE_DETAIL_JS: &str = include_str!("../../assets/ops/modules/case_detail.js");
+const OPS_MOD_APPROVALS_JS: &str = include_str!("../../assets/ops/modules/approvals.js");
+const OPS_MOD_CASES_JS: &str = include_str!("../../assets/ops/modules/cases.js");
+const OPS_MOD_ORDERS_JS: &str = include_str!("../../assets/ops/modules/orders.js");
+const OPS_MOD_USERS_JS: &str = include_str!("../../assets/ops/modules/users.js");
 
 const SIMULATOR_SCRIPT_TAG: &str = r#"<script src="/ops/assets/simulator.js" defer></script>"#;
 const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
@@ -83,6 +90,21 @@ pub async fn ops_css() -> Response {
 /// Serves the external JavaScript bundle for `/ops`.
 pub async fn ops_js() -> Response {
     static_asset_response("application/javascript; charset=utf-8", OPS_JS)
+}
+
+/// Serves an allow-listed ES module script under `/ops/assets/modules/{file}`.
+pub async fn ops_module_js(Path(file): Path<String>) -> Response {
+    let body = match file.as_str() {
+        "state.js" => OPS_MOD_STATE_JS,
+        "api.js" => OPS_MOD_API_JS,
+        "case_detail.js" => OPS_MOD_CASE_DETAIL_JS,
+        "approvals.js" => OPS_MOD_APPROVALS_JS,
+        "cases.js" => OPS_MOD_CASES_JS,
+        "orders.js" => OPS_MOD_ORDERS_JS,
+        "users.js" => OPS_MOD_USERS_JS,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    static_asset_response("application/javascript; charset=utf-8", body)
 }
 
 /// Serves the development-only LINE simulator script for `/ops`.

@@ -12,15 +12,40 @@
     }
   };
 
+  async function safeFetchJson(url, options = {}) {
+    if (window.__opsHelpers && typeof window.__opsHelpers.fetchJson === "function") {
+      return window.__opsHelpers.fetchJson(url, options);
+    }
+    try {
+      const res = await fetch(url, options);
+      const rawText = await res.text();
+      let data = null;
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { status: res.status, message: rawText };
+        }
+      }
+      return { ok: res.ok, status: res.status, data };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 0,
+        data: { error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  }
+
   async function sendSim() {
     const customer_line_id = document.getElementById("simUser").value;
     const text = document.getElementById("simText").value;
-    const res = await fetch("/dev/line-simulator/send", {
+    const { data } = await safeFetchJson("/dev/line-simulator/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ customer_line_id, text }),
     });
-    writeOut(await res.json());
+    writeOut(data);
   }
 
   async function sendSimImage() {
@@ -39,7 +64,7 @@
     });
     const commaIdx = dataUrl.indexOf(",");
     const content_base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-    const res = await fetch("/dev/line-simulator/send-image", {
+    const { data } = await safeFetchJson("/dev/line-simulator/send-image", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -48,7 +73,7 @@
         content_base64,
       }),
     });
-    writeOut(await res.json());
+    writeOut(data);
   }
 
   document.addEventListener("DOMContentLoaded", () => {

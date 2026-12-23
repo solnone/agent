@@ -58,7 +58,8 @@ pub fn build_router(state: AppState) -> Router {
         router = router
             .route("/ops", get(ops::ops_dashboard))
             .route("/ops/assets/ops.css", get(ops::ops_css))
-            .route("/ops/assets/ops.js", get(ops::ops_js));
+            .route("/ops/assets/ops.js", get(ops::ops_js))
+            .route("/ops/assets/modules/{file}", get(ops::ops_module_js));
         if state.enable_line_simulator {
             router = router.route("/ops/assets/simulator.js", get(ops::ops_simulator_js));
         }

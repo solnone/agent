@@ -1,0 +1,82 @@
+import { getJwtToken } from "./state.js";
+
+export const authHeaders = (extra = {}) => ({
+  Authorization: `Bearer ${getJwtToken()}`,
+  ...extra,
+});
+
+export async function fetchJson(url, options = {}) {
+  try {
+    const res = await fetch(url, options);
+    const rawText = await res.text();
+    let data = null;
+    if (rawText) {
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = { status: res.status, message: rawText };
+      }
+    }
+    return { ok: res.ok, status: res.status, data };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      data: { error: err instanceof Error ? err.message : String(err) },
+    };
+  }
+}
+
+export const escapeHtml = (v) =>
+  String(v ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[c]));
+
+export const out = (v) => {
+  const el = document.getElementById("output");
+  if (el) {
+    el.textContent = typeof v === "string" ? v : JSON.stringify(v, null, 2);
+  }
+};
+
+export function formatMoney(minor, currency) {
+  if (minor === null || minor === undefined || !currency) return "—";
+  const cur = String(currency).toUpperCase();
+  if (cur === "USD") {
+    return `USD ${(Number(minor) / 100).toLocaleString("en-US", {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })}`;
+  }
+  return `${cur} ${Number(minor).toLocaleString("en-US")}`;
+}
+
+export function formatBytes(bytes) {
+  const n = Number(bytes ?? 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function riskBadge(risk) {
+  const label = String(risk ?? "UNKNOWN").toUpperCase();
+  return `<span class="badge ${escapeHtml(label.toLowerCase())}">${escapeHtml(label)}</span>`;
+}
+
+export function generateOrderNo() {
+  const suffix = String(Date.now()).slice(-6);
+  const rand = Math.floor(Math.random() * 90 + 10);
+  return `ORD-TEST-${suffix}${rand}`;
+}
+
+export function toDatetimeLocalValue(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}`
+  );
+}
