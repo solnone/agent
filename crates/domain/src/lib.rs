@@ -6,6 +6,7 @@
 pub mod error;
 pub mod model;
 pub mod money;
+pub mod notification_templates;
 pub mod policy;
 pub mod ports;
 pub mod state_machine;

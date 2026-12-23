@@ -10,6 +10,7 @@ use agent::{AgentAnalysisInput, ConversationTurn, RefundIntentDecision, TurnRole
 use domain::{
     ApprovalDecisionKind, EligibilityOutcome, Money, NotificationEventKind, RefundCaseStatus,
     canonical_case_notification_dedupe_key, canonical_provider_idempotency_key,
+    notification_templates,
 };
 use temporalio_common::RetryPolicy;
 use temporalio_macros::{workflow, workflow_methods};
@@ -254,10 +255,8 @@ async fn handle_human_review_step(
         }
         HumanStepOutcome::Rejected(note) => {
             let summary = note.unwrap_or_else(|| "人工審核未通過".to_owned());
-            let msg = format!(
-                "很抱歉，您的訂單 {} 退款申請經人工審核後未通過：{summary}",
-                eval.order_no
-            );
+            let msg =
+                notification_templates::refund_human_rejected_message(&eval.order_no, &summary);
             Ok(Some(
                 finish_with_notification(
                     ctx,
@@ -301,10 +300,7 @@ async fn handle_human_review_step(
         }
         HumanStepOutcome::EscalationTimedOut => {
             let timeout_reason = "escalated human approval timed out";
-            let msg = format!(
-                "您的訂單 {} 退款人工審核等候逾時，已轉入主管人工處理佇列。",
-                eval.order_no
-            );
+            let msg = notification_templates::refund_approval_timeout_message(&eval.order_no);
             Ok(Some(
                 complete_case_terminal(
                     ctx,
@@ -757,33 +753,28 @@ async fn execute_and_reconcile_refund(
     let timings = ctx.state(|s| s.timings.clone());
 
     for _attempt in 0..timings.max_payment_attempts.max(1) {
-        let exec_res = match run_single_payment_attempt(
-            ctx,
-            eval,
-            reason,
-            &provider_idempotency_key,
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(err) if matches!(*err, ActivityExecutionError::Cancelled(_)) => {
-                return Err((*err).into());
-            }
-            Err(err) => {
-                let failure_reason = format!("refund payment activity failed after retries: {err}");
-                let msg = format!(
-                    "您的訂單 {} 退款撥款暫時未能完成，已轉請財務專員人工確認，請放心不會重複扣款或漏退。",
-                    eval.order_no
-                );
-                return escalate_refund_to_manual_review(ctx, eval, &failure_reason, &msg).await;
-            }
-        };
+        let exec_res =
+            match run_single_payment_attempt(ctx, eval, reason, &provider_idempotency_key).await {
+                Ok(res) => res,
+                Err(err) if matches!(*err, ActivityExecutionError::Cancelled(_)) => {
+                    return Err((*err).into());
+                }
+                Err(err) => {
+                    let failure_reason =
+                        format!("refund payment activity failed after retries: {err}");
+                    let msg = notification_templates::refund_payment_retry_exhausted_message(
+                        &eval.order_no,
+                    );
+                    return escalate_refund_to_manual_review(ctx, eval, &failure_reason, &msg)
+                        .await;
+                }
+            };
 
         match exec_res {
             ExecuteRefundActivityOutput::Succeeded { provider_tx_id, .. } => {
-                let msg = format!(
-                    "您的訂單 {} 已完成退款（交易編號 {}），款項將退回原付款方式。",
-                    eval.order_no, provider_tx_id
+                let msg = notification_templates::refund_succeeded_message(
+                    &eval.order_no,
+                    &provider_tx_id,
                 );
                 return finish_with_notification(
                     ctx,
@@ -799,10 +790,8 @@ async fn execute_and_reconcile_refund(
                 .await;
             }
             ExecuteRefundActivityOutput::HardDeclined { reason, .. } => {
-                let msg = format!(
-                    "您的訂單 {} 退款撥款暫時未能完成（原因：{reason}），已轉由財務專員人工處理。",
-                    eval.order_no
-                );
+                let msg =
+                    notification_templates::refund_hard_declined_message(&eval.order_no, &reason);
                 return finish_with_notification(
                     ctx,
                     WorkflowCompletion {
@@ -824,10 +813,7 @@ async fn execute_and_reconcile_refund(
         }
     }
 
-    let msg = format!(
-        "您的訂單 {} 退款對帳次數達上限，已轉請財務專員人工確認，請放心不會重複扣款或漏退。",
-        eval.order_no
-    );
+    let msg = notification_templates::refund_reconcile_attempts_exhausted_message(&eval.order_no);
     escalate_refund_to_manual_review(ctx, eval, "reconciliation attempts exhausted", &msg).await
 }
 
@@ -909,10 +895,8 @@ async fn reconcile_after_timeout(
         Err(err @ ActivityExecutionError::Cancelled(_)) => return Err(err.into()),
         Err(err) => {
             let reason = format!("refund reconciliation activity failed after retries: {err}");
-            let msg = format!(
-                "您的訂單 {} 退款對帳暫時未能完成，已轉請財務專員人工確認，請放心不會重複扣款或漏退。",
-                eval.order_no
-            );
+            let msg =
+                notification_templates::refund_reconcile_activity_failed_message(&eval.order_no);
             let output = escalate_refund_to_manual_review(ctx, eval, &reason, &msg).await?;
             return Ok(Some(output));
         }
@@ -920,9 +904,9 @@ async fn reconcile_after_timeout(
 
     match rec {
         ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
-            let msg = format!(
-                "您的訂單 {} 已透過系統對帳確認退款成功（交易編號 {}），未發生重複退款。",
-                eval.order_no, provider_tx_id
+            let msg = notification_templates::refund_reconcile_succeeded_message(
+                &eval.order_no,
+                &provider_tx_id,
             );
             Ok(Some(
                 finish_with_notification(
@@ -940,10 +924,8 @@ async fn reconcile_after_timeout(
             ))
         }
         ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
-            let msg = format!(
-                "您的訂單 {} 退款經對帳確認失敗（{reason}），已轉交人工專員協助。",
-                eval.order_no
-            );
+            let msg =
+                notification_templates::refund_reconcile_failed_message(&eval.order_no, &reason);
             Ok(Some(
                 finish_with_notification(
                     ctx,

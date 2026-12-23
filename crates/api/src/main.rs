@@ -10,13 +10,9 @@ use api::{
 use chrono::Utc;
 use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
 use infrastructure::{
-    AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore,
-    PgNotificationOutboxRepository, PgOrderRepository, PgRateLimitStore, PgRefundCaseRepository,
-    PgRefundSettlementRepository, PgRefundTransactionRepository, PgTokenRevocationStore,
-    PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_line_notifier,
-    build_payment_gateway, connect_database, connect_session_lock_database, init_tracing_with_file,
-    seed_demo_data, shutdown_signal,
+    AppConfig, CoreInfrastructure, JwtService, PgCustomerSessionLock, PgIdempotencyStore,
+    PgRateLimitStore, PgTokenRevocationStore, connect_database, connect_session_lock_database,
+    init_tracing_with_file, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -133,14 +129,9 @@ async fn build_app_state(
     session_lock_db: infrastructure::DatabaseConnection,
     metrics_handle: metrics_exporter_prometheus::PrometheusHandle,
 ) -> anyhow::Result<BuiltAppState> {
-    let users = Arc::new(PgUserRepository::new(db.clone()));
-    let orders = Arc::new(PgOrderRepository::new(db.clone()));
-    if config.app_env == AppEnvironment::Development {
-        seed_demo_data(users.as_ref(), orders.as_ref())
-            .await
-            .context("failed to seed development demo data")?;
-        info!("development demo users and orders seeded");
-    }
+    let infra = CoreInfrastructure::from_config(&config, &db)
+        .await
+        .context("failed to initialize core infrastructure")?;
 
     let jwt_service = JwtService::with_key_rotation(
         config.jwt_key_id.clone(),
@@ -151,51 +142,32 @@ async fn build_app_state(
     let token_revocations: Arc<dyn TokenRevocationStore> =
         Arc::new(PgTokenRevocationStore::new(db.clone()));
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
-    let payment_gateway =
-        build_payment_gateway(&config).context("failed to initialize payment gateway")?;
-    let line_content_fetcher =
-        build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
-    let line_notifier =
-        build_line_notifier(&config).context("failed to initialize LINE notifier")?;
-    let notification_outbox = Arc::new(PgNotificationOutboxRepository::new(db.clone()));
-    let attachment_storage =
-        build_attachment_storage(&config).context("failed to initialize attachment storage")?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
     let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
         PgCustomerSessionLock::new(session_lock_db)
             .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
     );
-    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
+    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
 
-    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
-        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
-    }
-
     let state = AppState {
-        users,
-        orders,
-        cases: Arc::new(PgRefundCaseRepository::new(db.clone())),
-        attachments: Arc::new(PgCaseAttachmentRepository::new(db.clone())),
-        attachment_storage,
-        line_content_fetcher,
-        line_notifier,
-        notification_outbox,
+        users: infra.users,
+        orders: infra.orders,
+        cases: infra.cases,
+        attachments: infra.attachments,
+        attachment_storage: infra.attachment_storage,
+        line_content_fetcher: infra.line_content_fetcher,
+        line_notifier: infra.line_notifier,
+        notification_outbox: infra.notification_outbox,
         notification_outbox_config: config.notification_outbox,
-        approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
-        refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
-        settlement: Arc::new(
-            PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
-                .with_audit_hmac_key(config.audit_hmac_key.clone()),
-        ),
+        approvals: infra.approvals,
+        refund_txs: infra.refund_txs,
+        settlement: infra.settlement,
         idempotency: Arc::clone(&idempotency),
         session_lock,
-        audit_logs: Arc::new(
-            PgAuditLogRepository::with_shards(db, config.audit_chain_shards)
-                .with_hmac_key(config.audit_hmac_key.clone()),
-        ),
+        audit_logs: infra.audit_logs,
         audit_hmac_key: config.audit_hmac_key,
-        payment_gateway,
+        payment_gateway: infra.payment_gateway,
         workflow_dispatcher,
         jwt_service,
         token_revocations: Arc::clone(&token_revocations),
@@ -294,6 +266,7 @@ fn spawn_background_gc_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use infrastructure::AppEnvironment;
 
     #[tokio::test]
     async fn production_rejects_recording_workflow_dispatcher() {

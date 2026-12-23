@@ -10,19 +10,15 @@ use std::sync::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AppConfig, AppEnvironment, NotificationOutboxService, PgApprovalTaskRepository,
-    PgAuditLogRepository, PgCaseAttachmentRepository, PgNotificationOutboxRepository,
-    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, build_attachment_storage,
-    build_line_content_fetcher, build_line_notifier, build_payment_gateway, connect_database,
-    init_tracing_with_file, seed_demo_data, wait_for_shutdown_signal,
+    AppConfig, CoreInfrastructure, NotificationOutboxService, connect_database,
+    init_tracing_with_file, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
 use sea_orm::DatabaseConnection;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tokio::{net::TcpListener, sync::watch};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
 use probes::{DbReadinessProbe, WorkerProbeState, build_worker_probe_router};
@@ -180,67 +176,34 @@ async fn init_activities(
         .await
         .context("failed to run SeaORM database migrations")?;
 
-    let orders = Arc::new(PgOrderRepository::new(db.clone()));
-    if config.app_env == AppEnvironment::Development {
-        let users = PgUserRepository::new(db.clone());
-        seed_demo_data(&users, orders.as_ref())
-            .await
-            .context("failed to seed development demo data")?;
-        info!("development demo users and orders seeded for worker");
-    }
-
-    if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
-        warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
-    }
-
-    let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
-    let approvals = Arc::new(PgApprovalTaskRepository::new(db.clone()));
-    let refund_txs = Arc::new(PgRefundTransactionRepository::new(db.clone()));
-    let settlement = Arc::new(
-        PgRefundSettlementRepository::with_audit_shards(db.clone(), config.audit_chain_shards)
-            .with_audit_hmac_key(config.audit_hmac_key.clone()),
-    );
-    let attachments = Arc::new(PgCaseAttachmentRepository::new(db.clone()));
-    let attachment_storage =
-        build_attachment_storage(config).context("failed to initialize attachment storage")?;
-    let audit_logs = Arc::new(
-        PgAuditLogRepository::with_shards(db.clone(), config.audit_chain_shards)
-            .with_hmac_key(config.audit_hmac_key.clone()),
-    );
+    let infra = CoreInfrastructure::from_config(config, &db)
+        .await
+        .context("failed to initialize core infrastructure")?;
     let policy = config.refund_policy.clone();
 
     let agent = build_refund_agent(
         config,
-        orders.clone(),
-        cases.clone(),
-        audit_logs.clone(),
+        Arc::clone(&infra.orders),
+        Arc::clone(&infra.cases),
+        Arc::clone(&infra.audit_logs),
         policy.clone(),
     )
     .context("failed to initialize LLM RefundAgent")?;
 
-    let line_notifier =
-        build_line_notifier(config).context("failed to initialize LINE notifier")?;
-    let notification_outbox = Arc::new(PgNotificationOutboxRepository::new(db.clone()));
-    let line_content_fetcher =
-        build_line_content_fetcher(config).context("failed to initialize LINE content fetcher")?;
-
-    let payment_gateway =
-        build_payment_gateway(config).context("failed to initialize payment gateway")?;
-
     let activities = RefundActivities {
         agent,
-        orders,
-        cases,
-        approvals,
-        refund_txs,
-        settlement,
-        audit_logs,
-        attachments,
-        attachment_storage,
-        line_content_fetcher,
-        payment_gateway,
-        line_notifier,
-        notification_outbox,
+        orders: infra.orders,
+        cases: infra.cases,
+        approvals: infra.approvals,
+        refund_txs: infra.refund_txs,
+        settlement: infra.settlement,
+        audit_logs: infra.audit_logs,
+        attachments: infra.attachments,
+        attachment_storage: infra.attachment_storage,
+        line_content_fetcher: infra.line_content_fetcher,
+        payment_gateway: infra.payment_gateway,
+        line_notifier: infra.line_notifier,
+        notification_outbox: infra.notification_outbox,
         notification_config: config.notification_outbox,
         policy,
     };

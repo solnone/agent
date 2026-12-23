@@ -6,6 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use domain::{
     CreateRefundCase, DomainError, EligibilityOutcome, Money, Order, OrderRepository, RefundCase,
     RefundCaseRepository, RefundCaseStatus, RiskLevel, evaluate_refund_eligibility,
+    notification_templates,
 };
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
@@ -269,10 +270,7 @@ async fn finalize_evaluation_state(
             Ok((
                 updated,
                 None,
-                format!(
-                    "您的訂單 {} 退款申請符合自動核准條件，正在為您辦理退款中。",
-                    input.order_no
-                ),
+                notification_templates::refund_auto_approved_message(&input.order_no),
             ))
         }
         EligibilityOutcome::EligibleNeedsHumanReview {
@@ -298,9 +296,9 @@ async fn finalize_evaluation_state(
             Ok((
                 updated,
                 Some(task_id),
-                format!(
-                    "已收到您的訂單 {} 退款申請（案件編號 {}），目前由專員人工審核中，完成後將立即通知您。",
-                    input.order_no, case_no
+                notification_templates::refund_pending_human_review_message(
+                    &input.order_no,
+                    &case_no,
                 ),
             ))
         }
@@ -316,7 +314,7 @@ async fn finalize_evaluation_state(
             Ok((
                 updated,
                 None,
-                format!("很抱歉，訂單 {} 無法辦理退款：{reason}", input.order_no),
+                notification_templates::refund_auto_rejected_message(&input.order_no, reason),
             ))
         }
     }

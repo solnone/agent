@@ -13,7 +13,7 @@ use domain::{
     PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, SettleRefundCommand,
     TransitionRefundTxCommand, canonical_case_notification_dedupe_key,
-    canonical_provider_idempotency_key,
+    canonical_provider_idempotency_key, notification_templates,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -422,10 +422,7 @@ impl RefundExecutionService {
             case,
             &cmd.trace_id,
             NotificationEventKind::RefundSucceeded,
-            format!(
-                "您的訂單 {} 已完成退款（交易編號 {}），款項將退回原付款方式。",
-                cmd.order_no, resp.provider_tx_id
-            ),
+            notification_templates::refund_succeeded_message(&cmd.order_no, &resp.provider_tx_id),
             cmd.actor_type,
             self.notification_max_attempts,
         ));
@@ -543,10 +540,7 @@ impl RefundExecutionService {
             case,
             &cmd.trace_id,
             NotificationEventKind::RefundFailedManualReview,
-            format!(
-                "您的訂單 {} 退款撥款暫時未能完成（原因：{reason}），已轉由財務專員人工處理。",
-                cmd.order_no
-            ),
+            notification_templates::refund_hard_declined_message(&cmd.order_no, &reason),
             cmd.actor_type,
             self.notification_max_attempts,
         ));
@@ -591,9 +585,7 @@ impl RefundExecutionService {
             case,
             &cmd.trace_id,
             NotificationEventKind::RefundSucceeded,
-            format!(
-                "您的訂單 {label} 已透過系統對帳確認退款成功（交易編號 {provider_tx_id}），未發生重複退款。"
-            ),
+            notification_templates::refund_reconcile_succeeded_message(label, &provider_tx_id),
             cmd.actor_type,
             self.notification_max_attempts,
         ));
@@ -716,7 +708,7 @@ impl RefundExecutionService {
             case,
             &cmd.trace_id,
             NotificationEventKind::RefundFailedManualReview,
-            format!("您的訂單 {label} 退款經對帳確認失敗（{reason}），已轉交人工專員協助。"),
+            notification_templates::refund_reconcile_failed_message(label, &reason),
             cmd.actor_type,
             self.notification_max_attempts,
         ));

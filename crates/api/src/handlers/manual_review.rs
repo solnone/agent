@@ -10,6 +10,7 @@ use chrono::{Duration, Utc};
 use domain::{
     ActorType, ManualResolutionKind, ManualResolveCaseCommand, NewAuditLog, NewNotificationOutbox,
     NotificationChannel, NotificationEventKind, RefundCase, canonical_case_notification_dedupe_key,
+    notification_templates,
 };
 use infrastructure::DeliveryAttemptResult;
 use serde::{Deserialize, Serialize};
@@ -122,17 +123,15 @@ fn format_resolution_message(
 ) -> String {
     match resolution {
         ManualResolutionKind::MarkRefunded => {
-            let reference = validated.manual_reference.as_deref().unwrap_or("—");
-            format!(
-                "您的退款案件 {} 已由財務專員人工完成撥款（憑證編號 {}），請留意原付款帳戶入帳通知。",
-                case.case_no, reference
+            notification_templates::manual_resolution_refunded_message(
+                &case.case_no,
+                validated.manual_reference.as_deref(),
             )
         }
         ManualResolutionKind::CloseRejected => {
-            let reason = validated.note.as_deref().unwrap_or("經人工覆核未通過");
-            format!(
-                "很抱歉，您的退款案件 {} 經人工覆核後未能辦理退款：{reason}",
-                case.case_no
+            notification_templates::manual_resolution_rejected_message(
+                &case.case_no,
+                validated.note.as_deref(),
             )
         }
     }

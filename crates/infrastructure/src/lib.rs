@@ -6,6 +6,7 @@ pub mod attachment_ingestion;
 pub mod audit;
 pub mod audit_pii;
 pub mod auth;
+pub mod bootstrap;
 pub mod config;
 pub mod db;
 pub(crate) mod entities;
@@ -42,6 +43,7 @@ pub use auth::{
     PasswordService, compute_line_signature, validate_user_email, validate_user_password,
     verify_bearer_secret, verify_line_signature,
 };
+pub use bootstrap::{BootstrapError, CoreInfrastructure};
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
     DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
