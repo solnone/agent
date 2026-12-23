@@ -804,6 +804,7 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             customer_line_id: "U-1".to_owned(),
             reply_token: Some("expired".to_owned()),
             message: "fallback message".to_owned(),
+            outbox: None,
         },
     )
     .await
@@ -815,6 +816,7 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             customer_line_id: "U-1".to_owned(),
             reply_token: None,
             message: "direct push".to_owned(),
+            outbox: None,
         },
     )
     .await
@@ -828,6 +830,92 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             ("U-1".to_owned(), "direct push".to_owned()),
         ]
     );
+}
+
+#[tokio::test]
+async fn notify_line_customer_with_outbox_persists_failure_and_dedupes_sent() {
+    use domain::{NotificationEventKind, NotificationOutboxRepository, NotificationStatus};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use workflows::NotifyOutboxMeta;
+
+    struct FlakyNotifier {
+        fail: AtomicBool,
+        pushes: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl LineNotifier for FlakyNotifier {
+        async fn reply_text(&self, _reply_token: &str, _text: &str) -> Result<(), DomainError> {
+            Err(DomainError::Infrastructure("reply expired".to_owned()))
+        }
+
+        async fn push_text(&self, _customer_line_id: &str, text: &str) -> Result<(), DomainError> {
+            if self.fail.load(Ordering::Acquire) {
+                return Err(DomainError::Infrastructure("LINE 503".to_owned()));
+            }
+            self.pushes.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    let mut harness = common::setup_harness().await.unwrap();
+    let flaky = Arc::new(FlakyNotifier {
+        fail: AtomicBool::new(true),
+        pushes: Mutex::new(Vec::new()),
+    });
+    harness.activities.line_notifier = flaky.clone();
+    let outbox = harness.notification_outbox.clone();
+
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities)
+        .build();
+
+    let case_id = Uuid::now_v7();
+    let dedupe_key = format!("case:{case_id}:REFUND_SUCCEEDED");
+    let input = NotifyCustomerInput {
+        customer_line_id: "U-OUTBOX-1".to_owned(),
+        reply_token: Some("tok-1".to_owned()),
+        message: "refund done".to_owned(),
+        outbox: Some(NotifyOutboxMeta {
+            dedupe_key: dedupe_key.clone(),
+            case_id: Some(case_id),
+            workflow_id: "wf-outbox-1".to_owned(),
+            trace_id: "trace-outbox-1".to_owned(),
+            event_kind: NotificationEventKind::RefundSucceeded,
+        }),
+    };
+
+    assert!(
+        env.run(RefundActivities::notify_line_customer, input.clone())
+            .await
+            .is_err()
+    );
+    let failed = outbox
+        .find_by_dedupe_key(&dedupe_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.status, NotificationStatus::Pending);
+    assert_eq!(failed.attempt_count, 1);
+
+    flaky.fail.store(false, Ordering::Release);
+    env.run(RefundActivities::notify_line_customer, input.clone())
+        .await
+        .unwrap();
+    let sent = outbox
+        .find_by_dedupe_key(&dedupe_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sent.status, NotificationStatus::Sent);
+    assert_eq!(sent.delivered_via.as_deref(), Some("LINE_PUSH"));
+    assert_eq!(flaky.pushes.lock().unwrap().len(), 1);
+
+    // Calling again with the same dedupe_key must NOT send a duplicate LINE push.
+    env.run(RefundActivities::notify_line_customer, input)
+        .await
+        .unwrap();
+    assert_eq!(flaky.pushes.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

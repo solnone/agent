@@ -17,7 +17,10 @@ use uuid::Uuid;
 use crate::{
     audit::{MAX_AUDIT_CHAIN_SHARDS, append_audit_in_tx},
     entities::{orders, refund_cases, refund_transactions},
-    repositories::{order_repo, refund_case_repo, refund_tx_repo},
+    repositories::{
+        notification_outbox_repo::{enqueue_outbox_in_tx, find_outbox_by_dedupe_in_tx},
+        order_repo, refund_case_repo, refund_tx_repo,
+    },
 };
 
 /// `SeaORM`-backed atomic settlement repository locking tx, case, order, and audit chain in one DB transaction.
@@ -76,6 +79,10 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             let final_case =
                 persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
             let order = load_optional_order(&db_tx, final_case.order_id, false).await?;
+            let outbox_notification = match cmd.outbox_notification {
+                Some(notif) => find_outbox_by_dedupe_in_tx(&db_tx, &notif.dedupe_key).await?,
+                None => None,
+            };
             db_tx.commit().await.map_err(|err| {
                 DomainError::Infrastructure(format!("settlement tx commit failed: {err}"))
             })?;
@@ -84,6 +91,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 order,
                 case: final_case,
                 already_settled: true,
+                outbox_notification,
             });
         }
 
@@ -104,6 +112,14 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         .await?;
         let final_case =
             persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
+
+        // Enqueue durable notification inside the same DB transaction strictly BEFORE
+        // acquiring the audit advisory lock to preserve global lock ordering:
+        // refund_transactions -> refund_cases -> orders -> notification_outbox -> audit lock.
+        let outbox_notification = match cmd.outbox_notification {
+            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
+            None => None,
+        };
 
         // Acquire the audit advisory lock strictly AFTER row locks on tx, case, and order
         // to preserve a consistent global lock order and prevent deadlocks.
@@ -126,6 +142,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             order: updated_order,
             case: final_case,
             already_settled: false,
+            outbox_notification,
         })
     }
 
@@ -148,6 +165,11 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         let updated_case =
             update_case_status_in_tx(&db_tx, domain_case, cmd.next_case_status).await?;
 
+        let outbox_notification = match cmd.outbox_notification {
+            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
+            None => None,
+        };
+
         // Acquire the audit advisory lock strictly AFTER row locks on tx and case.
         if let Some(audit_entry) = cmd.audit_entry {
             append_audit_in_tx(
@@ -166,6 +188,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         Ok(TransitionRefundTxOutcome {
             tx: updated_tx,
             case: updated_case,
+            outbox_notification,
         })
     }
 
@@ -227,6 +250,11 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let final_case = persist_case_status_in_tx(&db_tx, domain_case, next_status).await?;
 
+        let outbox_notification = match cmd.outbox_notification {
+            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
+            None => None,
+        };
+
         if let Some(audit_entry) = cmd.audit_entry {
             append_audit_in_tx(
                 &db_tx,
@@ -244,6 +272,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         Ok(ManualResolveCaseOutcome {
             case: final_case,
             order: updated_order,
+            outbox_notification,
         })
     }
 }

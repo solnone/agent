@@ -1033,3 +1033,80 @@ fn llm_context_window_bounds_default_and_validate() {
         ));
     }
 }
+
+#[test]
+fn notification_outbox_config_defaults_parses_and_validates_bounds() {
+    let default_cfg = default_test_config();
+    assert!(default_cfg.notification_outbox.enabled);
+    assert_eq!(default_cfg.notification_outbox.poll_interval_secs, 5);
+    assert_eq!(default_cfg.notification_outbox.batch_size, 20);
+    assert_eq!(default_cfg.notification_outbox.lease_secs, 60);
+    assert_eq!(default_cfg.notification_outbox.base_backoff_secs, 30);
+    assert_eq!(default_cfg.notification_outbox.max_backoff_secs, 1_800);
+    assert_eq!(default_cfg.notification_outbox.max_attempts, 10);
+
+    let custom = AppConfig::from_lookup(|key| match key {
+        "NOTIFICATION_OUTBOX_ENABLED" => Some("false".to_owned()),
+        "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS" => Some("15".to_owned()),
+        "NOTIFICATION_OUTBOX_BATCH_SIZE" => Some("50".to_owned()),
+        "NOTIFICATION_OUTBOX_LEASE_SECS" => Some("120".to_owned()),
+        "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS" => Some("10".to_owned()),
+        "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS" => Some("600".to_owned()),
+        "NOTIFICATION_OUTBOX_MAX_ATTEMPTS" => Some("7".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!custom.notification_outbox.enabled);
+    assert_eq!(custom.notification_outbox.poll_interval_secs, 15);
+    assert_eq!(custom.notification_outbox.batch_size, 50);
+    assert_eq!(custom.notification_outbox.lease_secs, 120);
+    assert_eq!(custom.notification_outbox.base_backoff_secs, 10);
+    assert_eq!(custom.notification_outbox.max_backoff_secs, 600);
+    assert_eq!(custom.notification_outbox.max_attempts, 7);
+
+    assert!(matches!(
+        AppConfig::from_lookup(
+            |k| (k == "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS").then(|| "0".to_owned())
+        ),
+        Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AppConfig::from_lookup(
+            |k| (k == "NOTIFICATION_OUTBOX_BATCH_SIZE").then(|| "501".to_owned())
+        ),
+        Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_BATCH_SIZE",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AppConfig::from_lookup(|k| (k == "NOTIFICATION_OUTBOX_LEASE_SECS").then(|| "4".to_owned())),
+        Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_LEASE_SECS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AppConfig::from_lookup(|k| match k {
+            "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS" => Some("60".to_owned()),
+            "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS" => Some("30".to_owned()),
+            _ => None,
+        }),
+        Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS",
+            ..
+        })
+    ));
+    assert!(matches!(
+        AppConfig::from_lookup(
+            |k| (k == "NOTIFICATION_OUTBOX_MAX_ATTEMPTS").then(|| "0".to_owned())
+        ),
+        Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
+            ..
+        })
+    ));
+}

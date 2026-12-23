@@ -8,8 +8,8 @@ use std::{
 
 use agent::{AgentAnalysisInput, ConversationTurn, RefundIntentDecision, TurnRole};
 use domain::{
-    ApprovalDecisionKind, EligibilityOutcome, Money, RefundCaseStatus,
-    canonical_provider_idempotency_key,
+    ApprovalDecisionKind, EligibilityOutcome, Money, NotificationEventKind, RefundCaseStatus,
+    canonical_case_notification_dedupe_key, canonical_provider_idempotency_key,
 };
 use temporalio_common::RetryPolicy;
 use temporalio_macros::{workflow, workflow_methods};
@@ -25,7 +25,7 @@ use crate::{
         AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, CustomerMessageSignal,
         EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput,
         ExecuteRefundActivityOutput, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
-        IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
+        IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput, NotifyOutboxMeta,
         ReconcileRefundActivityInput, ReconcileRefundActivityOutput, RefundWorkflowInput,
         RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
     },
@@ -223,67 +223,99 @@ impl RefundWorkflow {
                     return execute_and_reconcile_refund(ctx, &eval, &ready.reason).await;
                 }
                 EligibilityOutcome::EligibleNeedsHumanReview { .. } => {
-                    let _ = notify_customer_best_effort(ctx, &eval.customer_message).await?;
-                    match wait_and_apply_human_decision(ctx, &eval).await? {
-                        HumanStepOutcome::Approved => {
-                            return execute_and_reconcile_refund(ctx, &eval, &ready.reason).await;
-                        }
-                        HumanStepOutcome::Rejected(note) => {
-                            let summary = note.unwrap_or_else(|| "人工審核未通過".to_owned());
-                            let msg = format!(
-                                "很抱歉，您的訂單 {} 退款申請經人工審核後未通過：{summary}",
-                                eval.order_no
-                            );
-                            return finish_with_notification(
-                                ctx,
-                                WorkflowCompletion {
-                                    phase: RefundCaseStatus::HumanRejected,
-                                    case_id: Some(eval.case_id),
-                                    order_no: Some(eval.order_no),
-                                    provider_tx_id: None,
-                                    customer_message: &msg,
-                                    summary,
-                                },
-                            )
-                            .await;
-                        }
-                        HumanStepOutcome::RequestInfo(note) => {
-                            let prompt = note.unwrap_or_else(|| {
-                                "審核專員請您補充說明退款原因或商品狀況，請直接回覆訊息。"
-                                    .to_owned()
-                            });
-                            ctx.state_mut(|s| {
-                                s.approval_task_id = None;
-                                s.sla_escalated = false;
-                                s.clarification_turns = 0;
-                                s.consecutive_llm_failures = 0;
-                                s.request_info_rounds += 1;
-                                s.history.push(ConversationTurn {
-                                    role: TurnRole::Assistant,
-                                    text: prompt.clone(),
-                                });
-                            });
-                            let _ = notify_customer_best_effort(ctx, &prompt).await?;
-                        }
-                        HumanStepOutcome::EscalationTimedOut => {
-                            let reason = "escalated human approval timed out";
-                            let msg = format!(
-                                "您的訂單 {} 退款人工審核等候逾時，已轉入主管人工處理佇列。",
-                                eval.order_no
-                            );
-                            return complete_case_terminal(
-                                ctx,
-                                eval.case_id,
-                                eval.order_no,
-                                RefundCaseStatus::FailedManualReview,
-                                reason,
-                                &msg,
-                            )
-                            .await;
-                        }
+                    if let Some(output) =
+                        handle_human_review_step(ctx, &eval, &ready.reason).await?
+                    {
+                        return Ok(output);
                     }
                 }
             }
+        }
+    }
+}
+
+async fn handle_human_review_step(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    eval: &EvaluateCaseOutput,
+    reason: &str,
+) -> WorkflowResult<Option<RefundWorkflowOutput>> {
+    let round = ctx.state(|s| s.request_info_rounds);
+    let _ = notify_case_milestone(
+        ctx,
+        eval.case_id,
+        NotificationEventKind::PendingHumanReview,
+        round,
+        &eval.customer_message,
+    )
+    .await?;
+    match wait_and_apply_human_decision(ctx, eval).await? {
+        HumanStepOutcome::Approved => {
+            Ok(Some(execute_and_reconcile_refund(ctx, eval, reason).await?))
+        }
+        HumanStepOutcome::Rejected(note) => {
+            let summary = note.unwrap_or_else(|| "人工審核未通過".to_owned());
+            let msg = format!(
+                "很抱歉，您的訂單 {} 退款申請經人工審核後未通過：{summary}",
+                eval.order_no
+            );
+            Ok(Some(
+                finish_with_notification(
+                    ctx,
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::HumanRejected,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: None,
+                        customer_message: &msg,
+                        summary,
+                    },
+                )
+                .await?,
+            ))
+        }
+        HumanStepOutcome::RequestInfo(note) => {
+            let prompt = note.unwrap_or_else(|| {
+                "審核專員請您補充說明退款原因或商品狀況，請直接回覆訊息。".to_owned()
+            });
+            let next_round = ctx.state_mut(|s| {
+                s.approval_task_id = None;
+                s.sla_escalated = false;
+                s.clarification_turns = 0;
+                s.consecutive_llm_failures = 0;
+                s.request_info_rounds += 1;
+                s.history.push(ConversationTurn {
+                    role: TurnRole::Assistant,
+                    text: prompt.clone(),
+                });
+                s.request_info_rounds
+            });
+            let _ = notify_case_milestone(
+                ctx,
+                eval.case_id,
+                NotificationEventKind::ApprovalInfoRequested,
+                next_round,
+                &prompt,
+            )
+            .await?;
+            Ok(None)
+        }
+        HumanStepOutcome::EscalationTimedOut => {
+            let timeout_reason = "escalated human approval timed out";
+            let msg = format!(
+                "您的訂單 {} 退款人工審核等候逾時，已轉入主管人工處理佇列。",
+                eval.order_no
+            );
+            Ok(Some(
+                complete_case_terminal(
+                    ctx,
+                    eval.case_id,
+                    eval.order_no.clone(),
+                    RefundCaseStatus::FailedManualReview,
+                    timeout_reason,
+                    &msg,
+                )
+                .await?,
+            ))
         }
     }
 }
@@ -947,7 +979,14 @@ async fn finish_with_notification(
     } else {
         completion.customer_message.to_owned()
     };
-    let _ = notify_customer_best_effort(ctx, &final_message).await?;
+    if let Some(case_id) = completion.case_id {
+        let event_kind = notification_event_kind_for_terminal_phase(completion.phase);
+        let dedupe_key = canonical_case_notification_dedupe_key(case_id, event_kind);
+        let _ = notify_customer_durable(ctx, &final_message, Some(case_id), event_kind, dedupe_key)
+            .await?;
+    } else {
+        let _ = notify_customer_best_effort(ctx, &final_message).await?;
+    }
     Ok(RefundWorkflowOutput {
         final_status: completion.phase,
         case_id: completion.case_id,
@@ -1001,16 +1040,67 @@ async fn mark_case_terminal(
     Ok(())
 }
 
+const fn notification_event_kind_for_terminal_phase(
+    phase: RefundCaseStatus,
+) -> NotificationEventKind {
+    match phase {
+        RefundCaseStatus::Refunded => NotificationEventKind::RefundSucceeded,
+        RefundCaseStatus::FailedManualReview => NotificationEventKind::RefundFailedManualReview,
+        RefundCaseStatus::AutoRejected => NotificationEventKind::AutoRejected,
+        RefundCaseStatus::HumanRejected => NotificationEventKind::HumanRejected,
+        RefundCaseStatus::Expired => NotificationEventKind::CaseExpired,
+        _ => NotificationEventKind::WorkflowUpdate,
+    }
+}
+
 async fn notify_customer_best_effort(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     message: &str,
 ) -> WorkflowResult<bool> {
+    dispatch_customer_notification(ctx, message, None).await
+}
+
+async fn notify_case_milestone(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    case_id: Uuid,
+    event_kind: NotificationEventKind,
+    round: u32,
+    message: &str,
+) -> WorkflowResult<bool> {
+    let dedupe_key = format!("case:{case_id}:{}:r{round}", event_kind.as_str());
+    notify_customer_durable(ctx, message, Some(case_id), event_kind, dedupe_key).await
+}
+
+async fn notify_customer_durable(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    message: &str,
+    case_id: Option<Uuid>,
+    event_kind: NotificationEventKind,
+    dedupe_key: String,
+) -> WorkflowResult<bool> {
+    let outbox = ctx.state(|s| NotifyOutboxMeta {
+        dedupe_key,
+        case_id,
+        workflow_id: s.workflow_id.clone(),
+        trace_id: s.trace_id.clone(),
+        event_kind,
+    });
+    dispatch_customer_notification(ctx, message, Some(outbox)).await
+}
+
+async fn dispatch_customer_notification(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    message: &str,
+    outbox: Option<NotifyOutboxMeta>,
+) -> WorkflowResult<bool> {
+    let has_outbox = outbox.is_some();
     let notify_input = ctx.state_mut(|s| {
         s.last_message = Some(message.to_owned());
         NotifyCustomerInput {
             customer_line_id: s.customer_line_id.clone(),
             reply_token: s.last_reply_token.take(),
             message: message.to_owned(),
+            outbox,
         }
     });
     match ctx
@@ -1026,11 +1116,19 @@ async fn notify_customer_best_effort(
         Err(err) => {
             if !ctx.is_replaying() {
                 let workflow_id = ctx.state(|s| s.workflow_id.clone());
-                tracing::warn!(
-                    workflow_id = %workflow_id,
-                    error = %err,
-                    "customer LINE notification failed after retries; continuing workflow"
-                );
+                if has_outbox {
+                    tracing::warn!(
+                        workflow_id = %workflow_id,
+                        error = %err,
+                        "durable LINE notification failed after quick retries; queued in notification_outbox for async relay"
+                    );
+                } else {
+                    tracing::warn!(
+                        workflow_id = %workflow_id,
+                        error = %err,
+                        "customer LINE notification failed after retries; continuing workflow"
+                    );
+                }
             }
             Ok(false)
         }

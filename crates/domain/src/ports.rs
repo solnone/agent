@@ -10,8 +10,9 @@ use crate::{
     error::DomainError,
     model::{
         ApprovalDecisionKind, ApprovalTask, AuditLogEntry, ManualResolutionKind, NewAuditLog,
-        Order, OrderStatus, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus,
-        RiskLevel, User, UserRole,
+        NewNotificationOutbox, NotificationListFilter, NotificationOutboxEntry,
+        NotificationStatusCounts, Order, OrderStatus, RefundCase, RefundCaseStatus,
+        RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
     },
     money::Money,
 };
@@ -255,6 +256,7 @@ pub struct SettleRefundCommand {
     /// confirms the gateway already completed this refund.
     pub allow_failed_manual_review_resolution: bool,
     pub audit_entry: Option<NewAuditLog>,
+    pub outbox_notification: Option<NewNotificationOutbox>,
 }
 
 /// Result of atomically settling a confirmed gateway refund across transaction, order, and case.
@@ -264,6 +266,7 @@ pub struct SettleRefundOutcome {
     pub order: Option<Order>,
     pub case: RefundCase,
     pub already_settled: bool,
+    pub outbox_notification: Option<NotificationOutboxEntry>,
 }
 
 /// Command for atomically updating a refund transaction, its parent case status, and an audit entry.
@@ -277,6 +280,7 @@ pub struct TransitionRefundTxCommand {
     pub reconciled_at: Option<DateTime<Utc>>,
     pub next_case_status: RefundCaseStatus,
     pub audit_entry: Option<NewAuditLog>,
+    pub outbox_notification: Option<NewNotificationOutbox>,
 }
 
 /// Result of atomically transitioning a refund transaction and its parent case.
@@ -284,6 +288,7 @@ pub struct TransitionRefundTxCommand {
 pub struct TransitionRefundTxOutcome {
     pub tx: RefundTransaction,
     pub case: RefundCase,
+    pub outbox_notification: Option<NotificationOutboxEntry>,
 }
 
 /// Command for atomically resolving a `FailedManualReview` case via finance/admin intervention.
@@ -292,6 +297,7 @@ pub struct ManualResolveCaseCommand {
     pub case_id: Uuid,
     pub resolution: ManualResolutionKind,
     pub audit_entry: Option<NewAuditLog>,
+    pub outbox_notification: Option<NewNotificationOutbox>,
 }
 
 /// Outcome of atomically resolving a `FailedManualReview` case.
@@ -299,6 +305,7 @@ pub struct ManualResolveCaseCommand {
 pub struct ManualResolveCaseOutcome {
     pub case: RefundCase,
     pub order: Option<Order>,
+    pub outbox_notification: Option<NotificationOutboxEntry>,
 }
 
 /// Atomic multi-table persistence port preventing partial-refund double-deduction on retries.
@@ -518,4 +525,84 @@ pub trait CustomerSessionLock: Send + Sync {
         &self,
         customer_line_id: &str,
     ) -> Result<Box<dyn SessionLockGuard>, DomainError>;
+}
+
+/// Persistent transactional outbox port for reliable asynchronous customer notification delivery.
+#[async_trait]
+pub trait NotificationOutboxRepository: Send + Sync {
+    /// Inserts a notification idempotently by `dedupe_key`.
+    /// Returns `(entry, true)` when inserted or `(existing, false)` when already present.
+    async fn enqueue_idempotent(
+        &self,
+        input: NewNotificationOutbox,
+    ) -> Result<(NotificationOutboxEntry, bool), DomainError>;
+
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<NotificationOutboxEntry>, DomainError>;
+
+    async fn find_by_dedupe_key(
+        &self,
+        dedupe_key: &str,
+    ) -> Result<Option<NotificationOutboxEntry>, DomainError>;
+
+    async fn list_filtered(
+        &self,
+        filter: NotificationListFilter,
+    ) -> Result<Vec<NotificationOutboxEntry>, DomainError>;
+
+    async fn list_by_case(
+        &self,
+        case_id: Uuid,
+    ) -> Result<Vec<NotificationOutboxEntry>, DomainError>;
+
+    /// Atomically leases up to `batch_size` due `PENDING` or expired `PROCESSING` entries.
+    async fn claim_due_batch(
+        &self,
+        worker_id: &str,
+        now: DateTime<Utc>,
+        lease_secs: i64,
+        batch_size: u64,
+    ) -> Result<Vec<NotificationOutboxEntry>, DomainError>;
+
+    /// Atomically leases a single `PENDING` or lease-expired `PROCESSING` entry for fast-path delivery.
+    /// When `updated_message` is `Some` and `attempt_count == 0`, updates the stored message text.
+    async fn claim_by_id_for_immediate_delivery(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        now: DateTime<Utc>,
+        lease_secs: i64,
+        updated_message: Option<&str>,
+    ) -> Result<Option<NotificationOutboxEntry>, DomainError>;
+
+    /// Marks a leased entry `SENT` using `worker_id` lease fencing.
+    async fn mark_sent(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        delivered_via: &str,
+        sent_at: DateTime<Utc>,
+    ) -> Result<NotificationOutboxEntry, DomainError>;
+
+    /// Records a failed delivery attempt using `worker_id` lease fencing.
+    /// Moves to `DEAD_LETTER` when `permanent` or `attempt_count + 1 >= max_attempts`.
+    async fn mark_attempt_failed(
+        &self,
+        id: Uuid,
+        worker_id: &str,
+        error_message: &str,
+        next_attempt_at: DateTime<Utc>,
+        permanent: bool,
+        failed_at: DateTime<Utc>,
+    ) -> Result<NotificationOutboxEntry, DomainError>;
+
+    /// Requeues a `PENDING`, `DEAD_LETTER`, or lease-expired `PROCESSING` notification for immediate retry.
+    async fn requeue_for_retry(
+        &self,
+        id: Uuid,
+        now: DateTime<Utc>,
+        extra_attempts: i32,
+    ) -> Result<NotificationOutboxEntry, DomainError>;
+
+    /// Returns aggregate counts of outbox entries per lifecycle status.
+    async fn count_by_status(&self) -> Result<NotificationStatusCounts, DomainError>;
 }

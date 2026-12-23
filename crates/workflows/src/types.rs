@@ -2,7 +2,10 @@
 
 use agent::{AgentAnalysisInput, AgentAnalysisOutput};
 use chrono::{DateTime, Utc};
-use domain::{ApprovalDecisionKind, Currency, EligibilityOutcome, Money, RefundCaseStatus};
+use domain::{
+    ApprovalDecisionKind, Currency, EligibilityOutcome, Money, NotificationEventKind,
+    RefundCaseStatus,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -263,12 +266,24 @@ pub enum ReconcileRefundActivityOutput {
     ConfirmedFailed { reason: String },
 }
 
+/// Durable outbox metadata attached to milestone notifications for idempotent persistence and retry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotifyOutboxMeta {
+    pub dedupe_key: String,
+    pub case_id: Option<Uuid>,
+    pub workflow_id: String,
+    pub trace_id: String,
+    pub event_kind: NotificationEventKind,
+}
+
 /// Input for `RefundActivities::notify_line_customer`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyCustomerInput {
     pub customer_line_id: String,
     pub reply_token: Option<String>,
     pub message: String,
+    #[serde(default)]
+    pub outbox: Option<NotifyOutboxMeta>,
 }
 
 /// Input for `RefundActivities::mark_case_terminal`.

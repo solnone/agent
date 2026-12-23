@@ -28,7 +28,8 @@ use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
     handlers::{
-        approvals, auth, cases_audit, health, manual_review, ops, orders, refunds, users, webhooks,
+        approvals, auth, cases_audit, health, manual_review, notifications, ops, orders, refunds,
+        users, webhooks,
     },
     middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
@@ -151,6 +152,18 @@ fn build_core_routes() -> Router<AppState> {
         .route(
             "/api/v1/cases/{case_id}/manual-resolution",
             post(manual_review::resolve_manual_review_case),
+        )
+        .route(
+            "/api/v1/cases/{case_id}/notifications",
+            get(notifications::list_case_notifications),
+        )
+        .route(
+            "/api/v1/notifications",
+            get(notifications::list_notifications),
+        )
+        .route(
+            "/api/v1/notifications/{notification_id}/retry",
+            post(notifications::retry_notification),
         )
         .route(
             "/api/v1/cases/{case_id}/attachments",

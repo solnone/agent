@@ -5,8 +5,12 @@ use secrecy::SecretString;
 
 use super::types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES,
+    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
     DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
-    LogFormat, LogRotation, OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    LogFormat, LogRotation, NotificationOutboxConfig, OperationalEndpointsConfig,
+    PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) fn parse_trusted_proxy_cidrs<F>(get: &F) -> Result<Vec<TrustedProxyCidr>, ConfigError>
@@ -466,5 +470,51 @@ where
             "REFUND_FREQUENT_THRESHOLD",
             default_policy.frequent_refund_threshold,
         )?,
+    })
+}
+
+pub(super) fn parse_notification_outbox_config<F>(
+    get: &F,
+) -> Result<NotificationOutboxConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let max_attempts_i64 = parse_i64_env(
+        get,
+        "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
+        i64::from(DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS),
+    )?;
+    let max_attempts = i32::try_from(max_attempts_i64).map_err(|_| ConfigError::InvalidValue {
+        key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
+        reason: "must fit in signed 32-bit integer".to_owned(),
+    })?;
+    Ok(NotificationOutboxConfig {
+        enabled: parse_bool_env(get, "NOTIFICATION_OUTBOX_ENABLED", true)?,
+        poll_interval_secs: parse_u64_env(
+            get,
+            "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
+            DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
+        )?,
+        batch_size: parse_u64_env(
+            get,
+            "NOTIFICATION_OUTBOX_BATCH_SIZE",
+            DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+        )?,
+        lease_secs: parse_i64_env(
+            get,
+            "NOTIFICATION_OUTBOX_LEASE_SECS",
+            DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+        )?,
+        base_backoff_secs: parse_u64_env(
+            get,
+            "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS",
+            DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+        )?,
+        max_backoff_secs: parse_u64_env(
+            get,
+            "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS",
+            DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+        )?,
+        max_attempts,
     })
 }

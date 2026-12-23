@@ -211,6 +211,7 @@ pub async fn reconcile_refund(
             trace_id: trace_id.clone(),
             tx_id,
             expected_case_id: None,
+            order_no: None,
             actor_type: ActorType::System,
             actor_id: "business-api".to_owned(),
         })

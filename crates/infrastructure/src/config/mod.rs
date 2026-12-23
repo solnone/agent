@@ -16,17 +16,20 @@ use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
     parse_llm_provider, parse_llm_tuning, parse_log_file_config, parse_log_format,
-    parse_operational_endpoints, parse_payment_gateway_provider, parse_refund_policy,
-    parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
+    parse_notification_outbox_config, parse_operational_endpoints, parse_payment_gateway_provider,
+    parse_refund_policy, parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
     DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
+    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
     DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
     MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
     MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
-    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, OperationalEndpointsConfig, PaymentGatewayKind,
-    TrustedProxyCidr,
+    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, NotificationOutboxConfig,
+    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -78,6 +81,7 @@ pub struct AppConfig {
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
+    pub notification_outbox: NotificationOutboxConfig,
     pub cors_allowed_origins: Vec<String>,
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub log_format: LogFormat,
@@ -182,6 +186,7 @@ impl AppConfig {
             )?,
             operational_endpoints: parse_operational_endpoints(&get, app_env)?,
             refund_policy: parse_refund_policy(&get)?,
+            notification_outbox: parse_notification_outbox_config(&get)?,
             cors_allowed_origins: parse_cors_origins(&get, app_env),
             trusted_proxy_cidrs: parse_trusted_proxy_cidrs(&get)?,
             log_format: parse_log_format(&get)?,

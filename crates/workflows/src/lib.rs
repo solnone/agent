@@ -13,8 +13,8 @@ pub use client::connect_temporal_client;
 pub use refund_workflow::RefundWorkflow;
 pub use types::{
     CustomerMessageSignal, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
-    IngestLineImageOutput, RefundWorkflowInput, RefundWorkflowOutput, RefundWorkflowTimings,
-    WorkflowStatusSnapshot,
+    IngestLineImageOutput, NotifyOutboxMeta, RefundWorkflowInput, RefundWorkflowOutput,
+    RefundWorkflowTimings, WorkflowStatusSnapshot,
 };
 
 /// Default `Temporal` task queue name for refund workflows and activities.

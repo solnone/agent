@@ -8,10 +8,10 @@ use agent::MockRefundAgent;
 use domain::{RefundCaseStatus, RefundPolicyConfig};
 use infrastructure::{
     InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
-    InMemoryCaseAttachmentRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
-    InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
-    InMemoryUserRepository, MockLineContentFetcher, MockLineNotifier, MockPaymentGateway,
-    seed_demo_data,
+    InMemoryCaseAttachmentRepository, InMemoryNotificationOutboxRepository,
+    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
+    InMemoryRefundTransactionRepository, InMemoryUserRepository, MockLineContentFetcher,
+    MockLineNotifier, MockPaymentGateway, NotificationOutboxConfig, seed_demo_data,
 };
 use temporalio_client::{
     Client, WorkflowIdReusePolicy, WorkflowQueryOptions, WorkflowStartOptions,
@@ -38,6 +38,7 @@ pub struct WorkflowTestHarness {
     pub line_content_fetcher: Arc<MockLineContentFetcher>,
     pub gateway: Arc<MockPaymentGateway>,
     pub line_notifier: Arc<MockLineNotifier>,
+    pub notification_outbox: Arc<InMemoryNotificationOutboxRepository>,
 }
 
 pub struct LiveTemporalContext {
@@ -55,6 +56,7 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
     let approvals = Arc::new(InMemoryApprovalTaskRepository::new());
     let refund_txs = Arc::new(InMemoryRefundTransactionRepository::new());
     let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let notification_outbox = Arc::new(InMemoryNotificationOutboxRepository::new());
     let attachments = Arc::new(InMemoryCaseAttachmentRepository::new());
     let attachment_storage = Arc::new(InMemoryAttachmentStorage::new());
     let line_content_fetcher = Arc::new(MockLineContentFetcher::new());
@@ -64,7 +66,8 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
             cases.as_ref().clone(),
             refund_txs.as_ref().clone(),
         )
-        .with_audit_logs(audit_logs.as_ref().clone()),
+        .with_audit_logs(audit_logs.as_ref().clone())
+        .with_notification_outbox(notification_outbox.as_ref().clone()),
     );
     let gateway = Arc::new(MockPaymentGateway::new());
     let line_notifier = Arc::new(MockLineNotifier::new());
@@ -89,6 +92,8 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
         line_content_fetcher: line_content_fetcher.clone(),
         payment_gateway: gateway.clone(),
         line_notifier: line_notifier.clone(),
+        notification_outbox: notification_outbox.clone(),
+        notification_config: NotificationOutboxConfig::default(),
         policy,
     };
 
@@ -104,6 +109,7 @@ pub async fn setup_harness() -> TestResult<WorkflowTestHarness> {
         line_content_fetcher,
         gateway,
         line_notifier,
+        notification_outbox,
     })
 }
 

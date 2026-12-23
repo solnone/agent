@@ -38,6 +38,8 @@
   const canCreateOrders = (role) => role === "ADMIN" || role === "SERVICE_ACCOUNT";
   const canManageUsers = (role) => role === "ADMIN";
   const canResolveManualCases = (role) => role === "FINANCE_APPROVER" || role === "ADMIN";
+  const canRetryNotifications = (role) =>
+    role === "REFUND_REVIEWER" || role === "FINANCE_APPROVER" || role === "ADMIN";
   const USER_ROLES = [
     "CUSTOMER_SUPPORT",
     "REFUND_REVIEWER",
@@ -341,6 +343,68 @@
       </table>`;
   }
 
+  function renderCaseNotifications(el, caseId, notifResOk, items) {
+    if (!el) return;
+    if (!notifResOk || !Array.isArray(items)) {
+      el.innerHTML = '<span class="muted">讀取顧客通知紀錄失敗</span>';
+      return;
+    }
+    if (items.length === 0) {
+      el.innerHTML = '<span class="muted">本案尚無持久化通知紀錄</span>';
+      return;
+    }
+    const allowRetry = canRetryNotifications(currentUserRole);
+    const rows = items
+      .map((n) => {
+        const retryable = allowRetry && (n.status === "PENDING" || n.status === "DEAD_LETTER");
+        const retryBtn = retryable
+          ? `<button type="button" class="secondary" data-action="retry-notification" data-notification-id="${escapeHtml(n.id)}" data-case-id="${escapeHtml(caseId)}">重送通知</button>`
+          : "—";
+        return `
+        <tr>
+          <td><code>${escapeHtml(n.event_kind)}</code></td>
+          <td><strong>${escapeHtml(n.status)}</strong></td>
+          <td>${escapeHtml(String(n.attempt_count ?? 0))} / ${escapeHtml(String(n.max_attempts ?? 0))}</td>
+          <td><code>${escapeHtml(n.delivered_via || "—")}</code></td>
+          <td><span class="muted">${escapeHtml(n.last_error || "—")}</span></td>
+          <td>${retryBtn}</td>
+        </tr>`;
+      })
+      .join("");
+    el.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>事件類型</th>
+            <th>狀態</th>
+            <th>嘗試次數</th>
+            <th>送達方式</th>
+            <th>最後錯誤</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>`;
+  }
+
+  async function retryNotification(notificationId, caseId) {
+    if (!jwtToken || !canRetryNotifications(currentUserRole)) {
+      out("權限不足，無法手動重送通知");
+      return;
+    }
+    const { ok, data } = await fetchJson(
+      `/api/v1/notifications/${encodeURIComponent(notificationId)}/retry`,
+      {
+        method: "POST",
+        headers: authHeaders(),
+      }
+    );
+    out(data);
+    if (ok && caseId) {
+      await inspectCase(caseId, activeDetailTaskId);
+    }
+  }
+
   async function inspectCase(caseId, taskId = "") {
     const seq = ++activeInspectSeq;
     activeDetailTaskId = taskId || "";
@@ -349,11 +413,13 @@
     const metaEl = document.getElementById("caseDetailMeta");
     const attEl = document.getElementById("caseAttachments");
     const txEl = document.getElementById("caseTransactions");
+    const notifEl = document.getElementById("caseNotifications");
     const quickEl = document.getElementById("detailQuickActions");
     card.classList.remove("hidden");
     metaEl.innerHTML = '<span class="muted">載入案件中...</span>';
     attEl.innerHTML = '<span class="muted">載入附件中...</span>';
     if (txEl) txEl.innerHTML = '<span class="muted">載入金流交易紀錄中...</span>';
+    if (notifEl) notifEl.innerHTML = '<span class="muted">載入顧客通知紀錄中...</span>';
     if (activeDetailTaskId) {
       const safeTask = escapeHtml(activeDetailTaskId);
       quickEl.innerHTML = `
@@ -366,10 +432,11 @@
 
     const headers = authHeaders();
     const encodedId = encodeURIComponent(caseId);
-    const [caseRes, attRes, txRes] = await Promise.all([
+    const [caseRes, attRes, txRes, notifRes] = await Promise.all([
       fetch(`/api/v1/cases/${encodedId}`, { headers }),
       fetch(`/api/v1/cases/${encodedId}/attachments`, { headers }),
       fetch(`/api/v1/cases/${encodedId}/transactions`, { headers }),
+      fetch(`/api/v1/cases/${encodedId}/notifications`, { headers }),
     ]);
     if (seq !== activeInspectSeq) return;
     const caseData = await caseRes.json();
@@ -391,6 +458,10 @@
     const txs = await txRes.json().catch(() => null);
     if (seq !== activeInspectSeq) return;
     renderCaseTransactions(txEl, txRes.ok, txs);
+
+    const notifs = await notifRes.json().catch(() => null);
+    if (seq !== activeInspectSeq) return;
+    renderCaseNotifications(notifEl, caseId, notifRes.ok, notifs);
 
     const attachments = await attRes.json();
     if (seq !== activeInspectSeq) return;
@@ -922,6 +993,8 @@
         inspectCase(target.dataset.caseId, target.dataset.taskId);
       } else if (action === "inspect-case" && target.dataset.caseId) {
         inspectCase(target.dataset.caseId, "");
+      } else if (action === "retry-notification" && target.dataset.notificationId) {
+        retryNotification(target.dataset.notificationId, target.dataset.caseId || "");
       } else if (
         action === "manual-resolve" &&
         target.dataset.caseId &&

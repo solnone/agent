@@ -1013,3 +1013,41 @@ fn validate_image_attachment_enforces_magic_bytes_mime_and_size() {
         Err(DomainError::Validation(_))
     ));
 }
+
+#[test]
+fn notification_outbox_enums_and_canonical_dedupe_key() {
+    use domain::{
+        NotificationChannel, NotificationEventKind, NotificationStatus,
+        canonical_case_notification_dedupe_key,
+    };
+    use std::str::FromStr;
+
+    assert!(!NotificationStatus::Pending.is_terminal());
+    assert!(!NotificationStatus::Processing.is_terminal());
+    assert!(NotificationStatus::Sent.is_terminal());
+    assert!(NotificationStatus::DeadLetter.is_terminal());
+
+    assert!(NotificationStatus::Pending.can_manual_retry());
+    assert!(!NotificationStatus::Processing.can_manual_retry());
+    assert!(!NotificationStatus::Sent.can_manual_retry());
+    assert!(NotificationStatus::DeadLetter.can_manual_retry());
+
+    assert_eq!(
+        NotificationStatus::from_str("dead_letter").unwrap(),
+        NotificationStatus::DeadLetter
+    );
+    assert_eq!(
+        NotificationChannel::from_str("LINE").unwrap(),
+        NotificationChannel::Line
+    );
+    assert_eq!(
+        NotificationEventKind::from_str("refund_succeeded").unwrap(),
+        NotificationEventKind::RefundSucceeded
+    );
+
+    let case_id = Uuid::nil();
+    assert_eq!(
+        canonical_case_notification_dedupe_key(case_id, NotificationEventKind::RefundSucceeded),
+        format!("case:{case_id}:REFUND_SUCCEEDED")
+    );
+}

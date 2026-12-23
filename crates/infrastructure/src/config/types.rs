@@ -293,3 +293,49 @@ impl OperationalEndpointsConfig {
         }
     }
 }
+
+/// Default poll interval (seconds) for the notification outbox relay loop.
+pub const DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS: u64 = 5;
+/// Default number of due notifications claimed per relay batch.
+pub const DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE: u64 = 20;
+/// Default lease duration (seconds) protecting in-flight notification delivery attempts.
+pub const DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS: i64 = 60;
+/// Default initial exponential retry backoff (seconds) after a failed delivery attempt.
+pub const DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS: u64 = 30;
+/// Default maximum exponential retry backoff (seconds).
+pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS: u64 = 1_800;
+/// Default maximum delivery attempts before dead-lettering a notification.
+pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS: i32 = 10;
+
+/// Configuration for the transactional notification outbox and asynchronous relay workers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotificationOutboxConfig {
+    /// Enables the background relay loop inside API/Worker processes.
+    pub enabled: bool,
+    /// Seconds between relay poll ticks.
+    pub poll_interval_secs: u64,
+    /// Maximum outbox entries claimed per batch.
+    pub batch_size: u64,
+    /// Worker claim lease duration in seconds.
+    pub lease_secs: i64,
+    /// Initial exponential retry backoff in seconds.
+    pub base_backoff_secs: u64,
+    /// Maximum exponential retry backoff in seconds.
+    pub max_backoff_secs: u64,
+    /// Maximum failed delivery attempts before transitioning to `DEAD_LETTER`.
+    pub max_attempts: i32,
+}
+
+impl Default for NotificationOutboxConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            poll_interval_secs: DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
+            batch_size: DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+            lease_secs: DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+            base_backoff_secs: DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+            max_backoff_secs: DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+            max_attempts: DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+        }
+    }
+}

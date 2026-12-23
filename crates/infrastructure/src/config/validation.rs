@@ -15,7 +15,7 @@ use super::{
         LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
         MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
         MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MIN_SESSION_LOCK_TIMEOUT_MS,
-        PaymentGatewayKind,
+        NotificationOutboxConfig, PaymentGatewayKind,
     },
 };
 
@@ -25,6 +25,7 @@ impl AppConfig {
         validate_refund_policy(&self.refund_policy)?;
         validate_db_pool(&self.db_pool)?;
         validate_log_file(&self.log_file)?;
+        validate_notification_outbox(&self.notification_outbox)?;
         self.validate_llm_config()?;
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
@@ -392,6 +393,46 @@ fn validate_refund_policy(policy: &RefundPolicyConfig) -> Result<(), ConfigError
         return Err(ConfigError::InvalidValue {
             key: "REFUND_FREQUENT_THRESHOLD",
             reason: "must be greater than 0".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), ConfigError> {
+    if !(1..=3_600).contains(&cfg.poll_interval_secs) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
+            reason: "must be between 1 and 3600".to_owned(),
+        });
+    }
+    if !(1..=500).contains(&cfg.batch_size) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_BATCH_SIZE",
+            reason: "must be between 1 and 500".to_owned(),
+        });
+    }
+    if !(5..=3_600).contains(&cfg.lease_secs) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_LEASE_SECS",
+            reason: "must be between 5 and 3600".to_owned(),
+        });
+    }
+    if !(1..=3_600).contains(&cfg.base_backoff_secs) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS",
+            reason: "must be between 1 and 3600".to_owned(),
+        });
+    }
+    if !(cfg.base_backoff_secs..=86_400).contains(&cfg.max_backoff_secs) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS",
+            reason: "must be between NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS and 86400".to_owned(),
+        });
+    }
+    if !(1..=100).contains(&cfg.max_attempts) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
+            reason: "must be between 1 and 100".to_owned(),
         });
     }
     Ok(())

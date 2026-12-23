@@ -12,6 +12,7 @@ pub(crate) mod entities;
 pub mod idempotency;
 pub mod in_memory;
 pub mod line;
+pub mod notification_outbox;
 pub mod payment_gateway;
 pub mod rate_limit;
 pub mod refund_execution;
@@ -44,11 +45,14 @@ pub use auth::{
 pub use config::{
     AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
     DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
+    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
     DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
     MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
     MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
-    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, OperationalEndpointsConfig, PaymentGatewayKind,
-    TrustedProxyCidr,
+    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, NotificationOutboxConfig,
+    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 pub use db::{
     DatabaseConnection, build_connect_options, connect_database, connect_database_url,
@@ -57,12 +61,17 @@ pub use db::{
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryCaseAttachmentRepository,
-    InMemoryOrderRepository, InMemoryRefundCaseRepository, InMemoryRefundSettlementRepository,
-    InMemoryRefundTransactionRepository, InMemoryUserRepository,
+    InMemoryNotificationOutboxRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+    InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
+    InMemoryUserRepository,
 };
 pub use line::{
     HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,
     RecordedLineMessage, build_line_content_fetcher, build_line_notifier,
+};
+pub use notification_outbox::{
+    DeliveryAttemptResult, NotificationOutboxService, OutboxBatchSummary,
+    compute_retry_backoff_secs,
 };
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
@@ -73,9 +82,9 @@ pub use refund_execution::{
     RefundExecutionError, RefundExecutionService,
 };
 pub use repositories::{
-    PgApprovalTaskRepository, PgCaseAttachmentRepository, PgOrderRepository,
-    PgRefundCaseRepository, PgRefundSettlementRepository, PgRefundTransactionRepository,
-    PgUserRepository,
+    PgApprovalTaskRepository, PgCaseAttachmentRepository, PgNotificationOutboxRepository,
+    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository,
 };
 pub use runtime::{shutdown_signal, wait_for_shutdown_signal};
 pub use seed::seed_demo_data;

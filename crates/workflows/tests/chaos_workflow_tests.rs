@@ -294,6 +294,49 @@ async fn live_temporal_notification_failure_does_not_fail_completed_refund_workf
             .await?
             .ok_or("ORD-2026-002 missing")?;
         assert_eq!(order.status, OrderStatus::Refunded);
+
+        // Verify the failed refund notification is durably retained in the outbox and can be
+        // delivered asynchronously once LINE recovers.
+        let case_id = output.case_id.ok_or("missing case_id")?;
+        let entries = domain::NotificationOutboxRepository::list_by_case(
+            ctx.harness.notification_outbox.as_ref(),
+            case_id,
+        )
+        .await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, domain::NotificationStatus::Pending);
+        assert_eq!(
+            entries[0].event_kind,
+            domain::NotificationEventKind::RefundSucceeded
+        );
+        assert!(entries[0].attempt_count >= 1);
+
+        let recovered_notifier = Arc::new(infrastructure::MockLineNotifier::new());
+        let relay = infrastructure::NotificationOutboxService::new(
+            ctx.harness.notification_outbox.clone(),
+            recovered_notifier.clone(),
+            ctx.harness.audit_logs.clone(),
+            "chaos-recovery-relay",
+            infrastructure::NotificationOutboxConfig::default(),
+        );
+        let entry_id = entries[0].id;
+        domain::NotificationOutboxRepository::requeue_for_retry(
+            ctx.harness.notification_outbox.as_ref(),
+            entry_id,
+            chrono::Utc::now(),
+            3,
+        )
+        .await?;
+        let batch = relay.process_due_batch().await?;
+        assert_eq!(batch.sent, 1);
+        assert_eq!(recovered_notifier.messages().len(), 1);
+        let final_entry = domain::NotificationOutboxRepository::find_by_id(
+            ctx.harness.notification_outbox.as_ref(),
+            entry_id,
+        )
+        .await?
+        .ok_or("missing outbox entry")?;
+        assert_eq!(final_entry.status, domain::NotificationStatus::Sent);
         Ok(())
     })
     .await

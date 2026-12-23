@@ -5,13 +5,15 @@
 
 use std::{sync::Arc, time::Instant};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use domain::{
-    ActorType, AuditLogRepository, DomainError, GatewayError, GatewayQueryResult,
-    GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog, Order, OrderRepository,
+    ActorType, AuditLogRepository, DEFAULT_NOTIFICATION_MAX_ATTEMPTS, DomainError, GatewayError,
+    GatewayQueryResult, GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog,
+    NewNotificationOutbox, NotificationChannel, NotificationEventKind, Order, OrderRepository,
     PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
     RefundTransaction, RefundTransactionRepository, RefundTxStatus, SettleRefundCommand,
-    TransitionRefundTxCommand, canonical_provider_idempotency_key,
+    TransitionRefundTxCommand, canonical_case_notification_dedupe_key,
+    canonical_provider_idempotency_key,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -58,6 +60,7 @@ pub struct ReconcileRefundCommand {
     pub trace_id: String,
     pub tx_id: Uuid,
     pub expected_case_id: Option<Uuid>,
+    pub order_no: Option<String>,
     pub actor_type: ActorType,
     pub actor_id: String,
 }
@@ -116,6 +119,7 @@ struct TxCaseTransition<'a> {
     next_case_status: RefundCaseStatus,
     audit_action: &'a str,
     audit_payload: serde_json::Value,
+    outbox_notification: Option<NewNotificationOutbox>,
 }
 
 /// Shared service orchestrating two-phase refund execution and timeout reconciliation.
@@ -127,6 +131,7 @@ pub struct RefundExecutionService {
     settlement: Arc<dyn RefundSettlementRepository>,
     audit_logs: Arc<dyn AuditLogRepository>,
     payment_gateway: Arc<dyn PaymentGateway>,
+    notification_max_attempts: i32,
 }
 
 impl RefundExecutionService {
@@ -146,7 +151,15 @@ impl RefundExecutionService {
             settlement,
             audit_logs,
             payment_gateway,
+            notification_max_attempts: DEFAULT_NOTIFICATION_MAX_ATTEMPTS,
         }
+    }
+
+    /// Configures the maximum delivery attempts assigned to outbox notifications created during settlement.
+    #[must_use]
+    pub fn with_notification_max_attempts(mut self, max_attempts: i32) -> Self {
+        self.notification_max_attempts = max_attempts.max(1);
+        self
     }
 
     /// Executes a two-phase refund using the canonical case idempotency key.
@@ -273,6 +286,7 @@ impl RefundExecutionService {
                     reconciled_at: None,
                     allow_failed_manual_review_resolution: true,
                     audit_entry: None,
+                    outbox_notification: None,
                 })
                 .await?;
             return Ok(ReconcileRefundOutcome::AlreadySucceeded {
@@ -343,6 +357,7 @@ impl RefundExecutionService {
                             reconciled_at: None,
                             allow_failed_manual_review_resolution: false,
                             audit_entry: None,
+                            outbox_notification: None,
                         })
                         .await?;
                     let settled_at = settled.tx.updated_at;
@@ -403,6 +418,17 @@ impl RefundExecutionService {
         pending_tx: &RefundTransaction,
         resp: GatewayRefundResponse,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let outbox_notification = Some(build_case_outbox_notification(
+            case,
+            &cmd.trace_id,
+            NotificationEventKind::RefundSucceeded,
+            format!(
+                "您的訂單 {} 已完成退款（交易編號 {}），款項將退回原付款方式。",
+                cmd.order_no, resp.provider_tx_id
+            ),
+            cmd.actor_type,
+            self.notification_max_attempts,
+        ));
         let settled = self
             .settlement
             .settle_succeeded_refund(SettleRefundCommand {
@@ -426,6 +452,7 @@ impl RefundExecutionService {
                         "currency": pending_tx.amount.currency().as_str(),
                     }),
                 }),
+                outbox_notification,
             })
             .await?;
 
@@ -462,6 +489,7 @@ impl RefundExecutionService {
                     action: transition.audit_action.to_owned(),
                     payload_json: transition.audit_payload,
                 }),
+                outbox_notification: transition.outbox_notification,
             })
             .await?;
 
@@ -494,6 +522,7 @@ impl RefundExecutionService {
                     "provider_idempotency_key": pending_tx.provider_idempotency_key,
                     "reason": msg,
                 }),
+                outbox_notification: None,
             })
             .await?;
 
@@ -510,6 +539,17 @@ impl RefundExecutionService {
         pending_tx: &RefundTransaction,
         reason: String,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let outbox_notification = Some(build_case_outbox_notification(
+            case,
+            &cmd.trace_id,
+            NotificationEventKind::RefundFailedManualReview,
+            format!(
+                "您的訂單 {} 退款撥款暫時未能完成（原因：{reason}），已轉由財務專員人工處理。",
+                cmd.order_no
+            ),
+            cmd.actor_type,
+            self.notification_max_attempts,
+        ));
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
@@ -528,6 +568,7 @@ impl RefundExecutionService {
                     "tx_id": pending_tx.id,
                     "reason": reason,
                 }),
+                outbox_notification,
             })
             .await?;
 
@@ -545,6 +586,17 @@ impl RefundExecutionService {
         tx: &RefundTransaction,
         provider_tx_id: String,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let label = cmd.order_no.as_deref().unwrap_or(&case.case_no);
+        let outbox_notification = Some(build_case_outbox_notification(
+            case,
+            &cmd.trace_id,
+            NotificationEventKind::RefundSucceeded,
+            format!(
+                "您的訂單 {label} 已透過系統對帳確認退款成功（交易編號 {provider_tx_id}），未發生重複退款。"
+            ),
+            cmd.actor_type,
+            self.notification_max_attempts,
+        ));
         let settled = self
             .settlement
             .settle_succeeded_refund(SettleRefundCommand {
@@ -566,6 +618,7 @@ impl RefundExecutionService {
                         "provider_tx_id": provider_tx_id,
                     }),
                 }),
+                outbox_notification,
             })
             .await?;
 
@@ -605,6 +658,7 @@ impl RefundExecutionService {
                         "provider_idempotency_key": tx.provider_idempotency_key,
                         "reason": reason,
                     }),
+                    outbox_notification: None,
                 })
                 .await?;
             return Ok(ReconcileRefundOutcome::ConfirmedFailed {
@@ -640,6 +694,7 @@ impl RefundExecutionService {
                     "tx_id": tx.id,
                     "provider_idempotency_key": tx.provider_idempotency_key,
                 }),
+                outbox_notification: None,
             })
             .await?;
 
@@ -656,6 +711,15 @@ impl RefundExecutionService {
         tx: &RefundTransaction,
         reason: String,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        let label = cmd.order_no.as_deref().unwrap_or(&case.case_no);
+        let outbox_notification = Some(build_case_outbox_notification(
+            case,
+            &cmd.trace_id,
+            NotificationEventKind::RefundFailedManualReview,
+            format!("您的訂單 {label} 退款經對帳確認失敗（{reason}），已轉交人工專員協助。"),
+            cmd.actor_type,
+            self.notification_max_attempts,
+        ));
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,
@@ -674,6 +738,7 @@ impl RefundExecutionService {
                     "tx_id": tx.id,
                     "reason": reason,
                 }),
+                outbox_notification,
             })
             .await?;
 
@@ -778,4 +843,33 @@ async fn ensure_case_transition(
         .update_status_optimistic(case.id, case.version, next, None)
         .await?;
     Ok(())
+}
+
+fn build_case_outbox_notification(
+    case: &RefundCase,
+    trace_id: &str,
+    event_kind: NotificationEventKind,
+    message: String,
+    actor_type: ActorType,
+    max_attempts: i32,
+) -> NewNotificationOutbox {
+    let now = Utc::now();
+    // Give workflow fast-path delivery (which may hold a fresh reply_token) a brief head start.
+    let next_attempt_at = if actor_type == ActorType::Workflow {
+        now + Duration::seconds(5)
+    } else {
+        now
+    };
+    NewNotificationOutbox {
+        dedupe_key: canonical_case_notification_dedupe_key(case.id, event_kind),
+        case_id: Some(case.id),
+        workflow_id: Some(case.workflow_id.clone()),
+        trace_id: trace_id.to_owned(),
+        channel: NotificationChannel::Line,
+        event_kind,
+        recipient_id: case.customer_line_id.clone(),
+        message,
+        max_attempts: max_attempts.max(1),
+        next_attempt_at,
+    }
 }

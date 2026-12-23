@@ -7,14 +7,17 @@ mod payment;
 use std::{sync::Arc, time::Duration};
 
 use agent::{AgentAnalysisProgress, AgentProgressCallback, RefundAgent};
+use chrono::Utc;
 use domain::{
     ActorType, ApprovalTaskRepository, AttachmentStorage, AuditLogRepository,
     CaseAttachmentRepository, DomainError, LineContentFetcher, LineNotifier, NewAuditLog,
-    OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository, RefundPolicyConfig,
+    NewNotificationOutbox, NotificationChannel, NotificationOutboxRepository, OrderRepository,
+    PaymentGateway, RefundCase, RefundCaseRepository, RefundPolicyConfig,
     RefundSettlementRepository, RefundTransactionRepository,
 };
 use infrastructure::{
-    AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
+    AttachmentIngestionService, DeliveryAttemptResult, IngestImageCommand,
+    NotificationOutboxConfig, NotificationOutboxService, format_image_evidence_summary,
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
@@ -47,6 +50,8 @@ pub struct RefundActivities {
     pub line_content_fetcher: Arc<dyn LineContentFetcher>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub line_notifier: Arc<dyn LineNotifier>,
+    pub notification_outbox: Arc<dyn NotificationOutboxRepository>,
+    pub notification_config: NotificationOutboxConfig,
     pub policy: RefundPolicyConfig,
 }
 
@@ -207,24 +212,60 @@ impl RefundActivities {
     }
 
     /// Sends a `LINE` reply (or falls back to push notification) to the customer.
+    ///
+    /// When `input.outbox` is present, routes through the persistent `notification_outbox`
+    /// so failures are retained for asynchronous relay retry and delivery status tracking.
     #[activity]
     pub async fn notify_line_customer(
         self: Arc<Self>,
         _ctx: ActivityContext,
         input: NotifyCustomerInput,
     ) -> Result<(), ActivityError> {
-        if let Some(token) = input.reply_token.as_deref() {
-            match self.line_notifier.reply_text(token, &input.message).await {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    warn!(error = %err, "LINE reply_token expired or failed; falling back to push_text");
-                }
-            }
-        }
-        self.line_notifier
-            .push_text(&input.customer_line_id, &input.message)
+        let Some(meta) = input.outbox else {
+            return send_line_ephemeral(
+                self.line_notifier.as_ref(),
+                input.reply_token.as_deref(),
+                &input.customer_line_id,
+                &input.message,
+            )
+            .await;
+        };
+
+        let outbox_service = NotificationOutboxService::new(
+            Arc::clone(&self.notification_outbox),
+            Arc::clone(&self.line_notifier),
+            Arc::clone(&self.audit_logs),
+            format!("temporal-notify-activity-{}", Uuid::now_v7()),
+            self.notification_config,
+        );
+        let new_entry = NewNotificationOutbox {
+            dedupe_key: meta.dedupe_key,
+            case_id: meta.case_id,
+            workflow_id: Some(meta.workflow_id),
+            trace_id: meta.trace_id,
+            channel: NotificationChannel::Line,
+            event_kind: meta.event_kind,
+            recipient_id: input.customer_line_id,
+            message: input.message,
+            max_attempts: self.notification_config.max_attempts,
+            next_attempt_at: Utc::now(),
+        };
+
+        match outbox_service
+            .enqueue_and_deliver_now(new_entry, input.reply_token.as_deref(), true)
             .await
-            .map_err(map_domain_error)
+            .map_err(map_domain_error)?
+        {
+            DeliveryAttemptResult::Sent(_)
+            | DeliveryAttemptResult::AlreadySent(_)
+            | DeliveryAttemptResult::Deferred(_) => Ok(()),
+            DeliveryAttemptResult::FailedRetryable { error, .. } => Err(ActivityError::from(
+                anyhow::anyhow!("durable LINE notification failed transiently: {error}"),
+            )),
+            DeliveryAttemptResult::DeadLettered { error, .. } => Err(non_retryable(format!(
+                "durable LINE notification dead-lettered: {error}"
+            ))),
+        }
     }
 
     /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
@@ -266,6 +307,26 @@ impl RefundActivities {
         .await;
         Ok(())
     }
+}
+
+async fn send_line_ephemeral(
+    line_notifier: &dyn LineNotifier,
+    reply_token: Option<&str>,
+    customer_line_id: &str,
+    message: &str,
+) -> Result<(), ActivityError> {
+    if let Some(token) = reply_token {
+        match line_notifier.reply_text(token, message).await {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                warn!(error = %err, "LINE reply_token expired or failed; falling back to push_text");
+            }
+        }
+    }
+    line_notifier
+        .push_text(customer_line_id, message)
+        .await
+        .map_err(map_domain_error)
 }
 
 pub(super) async fn send_llm_heartbeat(

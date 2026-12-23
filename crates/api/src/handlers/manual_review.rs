@@ -6,7 +6,12 @@ use axum::{
     http::HeaderMap,
     response::Response,
 };
-use domain::{ActorType, ManualResolutionKind, ManualResolveCaseCommand, NewAuditLog, RefundCase};
+use chrono::{Duration, Utc};
+use domain::{
+    ActorType, ManualResolutionKind, ManualResolveCaseCommand, NewAuditLog, NewNotificationOutbox,
+    NotificationChannel, NotificationEventKind, RefundCase, canonical_case_notification_dedupe_key,
+};
+use infrastructure::DeliveryAttemptResult;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tracing::warn;
@@ -45,6 +50,8 @@ pub struct ManualResolveCaseResponse {
     pub order_status: Option<String>,
     pub order_refunded_minor: Option<i64>,
     pub customer_notified: bool,
+    pub notification_id: Option<Uuid>,
+    pub notification_status: Option<String>,
 }
 
 struct ValidatedManualRequest {
@@ -209,43 +216,102 @@ async fn process_manual_resolution(
         }),
     };
 
+    let outbox_notification = if validated.notify_customer {
+        let event_kind = match req.resolution {
+            ManualResolutionKind::MarkRefunded => NotificationEventKind::ManualResolutionRefunded,
+            ManualResolutionKind::CloseRejected => NotificationEventKind::ManualResolutionRejected,
+        };
+        let message = format_resolution_message(&case, req.resolution, &validated);
+        Some(NewNotificationOutbox {
+            dedupe_key: canonical_case_notification_dedupe_key(case.id, event_kind),
+            case_id: Some(case.id),
+            workflow_id: Some(case.workflow_id.clone()),
+            trace_id: trace_id.to_owned(),
+            channel: NotificationChannel::Line,
+            event_kind,
+            recipient_id: case.customer_line_id.clone(),
+            message,
+            max_attempts: state.notification_outbox_config.max_attempts.max(1),
+            next_attempt_at: Utc::now() + Duration::seconds(5),
+        })
+    } else {
+        None
+    };
+
     let outcome = state
         .settlement
         .resolve_manual_review(ManualResolveCaseCommand {
             case_id,
             resolution: req.resolution,
             audit_entry: Some(audit_entry),
+            outbox_notification,
         })
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-    // Best-effort notification: settlement is already committed and must never fail on LINE outage.
-    let customer_notified = if validated.notify_customer {
-        let message = format_resolution_message(&outcome.case, req.resolution, &validated);
-        match state
-            .line_notifier
-            .push_text(&outcome.case.customer_line_id, &message)
-            .await
-        {
-            Ok(()) => true,
-            Err(err) => {
-                warn!(
-                    trace_id,
-                    case_id = %outcome.case.id,
-                    error = %err,
-                    "failed to send LINE push notification after manual resolution"
-                );
-                false
-            }
-        }
-    } else {
-        false
-    };
+    // Settlement and outbox row are already committed atomically; attempt fast-path delivery
+    // without failing the HTTP response if LINE is temporarily unavailable.
+    let (customer_notified, notification_id, notification_status) =
+        deliver_manual_resolution_notification(
+            state,
+            trace_id,
+            outcome.case.id,
+            outcome.outbox_notification,
+        )
+        .await;
 
     Ok(ManualResolveCaseResponse {
         case: RefundCaseDto::from(outcome.case),
         order_status: outcome.order.as_ref().map(|o| o.status.as_str().to_owned()),
         order_refunded_minor: outcome.order.as_ref().map(|o| o.refunded.minor()),
         customer_notified,
+        notification_id,
+        notification_status,
     })
+}
+
+async fn deliver_manual_resolution_notification(
+    state: &AppState,
+    trace_id: &str,
+    case_id: Uuid,
+    outbox_entry: Option<domain::NotificationOutboxEntry>,
+) -> (bool, Option<Uuid>, Option<String>) {
+    let Some(entry) = outbox_entry else {
+        return (false, None, None);
+    };
+    let entry_id = entry.id;
+    let fallback_status = entry.status.as_str().to_owned();
+    match state
+        .notification_outbox_service("api-manual-resolution")
+        .deliver_now(entry_id, None)
+        .await
+    {
+        Ok(DeliveryAttemptResult::Sent(e) | DeliveryAttemptResult::AlreadySent(e)) => {
+            (true, Some(e.id), Some(e.status.as_str().to_owned()))
+        }
+        Ok(
+            DeliveryAttemptResult::Deferred(e)
+            | DeliveryAttemptResult::FailedRetryable { entry: e, .. }
+            | DeliveryAttemptResult::DeadLettered { entry: e, .. },
+        ) => {
+            warn!(
+                trace_id,
+                %case_id,
+                notification_id = %e.id,
+                notification_status = %e.status,
+                "manual resolution notification deferred to outbox relay"
+            );
+            (false, Some(e.id), Some(e.status.as_str().to_owned()))
+        }
+        Err(err) => {
+            warn!(
+                trace_id,
+                %case_id,
+                notification_id = %entry_id,
+                error = %err,
+                "failed immediate outbox delivery after manual resolution; queued for relay"
+            );
+            (false, Some(entry_id), Some(fallback_status))
+        }
+    }
 }

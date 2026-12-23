@@ -26,6 +26,7 @@ fn build_executor(act: &RefundActivities) -> RefundExecutionService {
         Arc::clone(&act.audit_logs),
         Arc::clone(&act.payment_gateway),
     )
+    .with_notification_max_attempts(act.notification_config.max_attempts)
 }
 
 pub(super) async fn run_execute_refund_payment(
@@ -78,6 +79,7 @@ pub(super) async fn run_reconcile_refund_payment(
             trace_id: input.trace_id.clone(),
             tx_id: input.tx_id,
             expected_case_id: Some(input.case_id),
+            order_no: Some(input.order_no.clone()),
             actor_type: ActorType::Workflow,
             actor_id: "temporal-refund-worker".to_owned(),
         })

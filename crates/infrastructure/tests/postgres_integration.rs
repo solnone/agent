@@ -55,6 +55,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_reconciled_success_settles_failed_manual_review(&db)
         .await
         .unwrap();
+    verify_notification_outbox(&db).await.unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -582,6 +583,7 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
                 action: "REFUND_EXECUTED_SUCCEEDED".to_owned(),
                 payload_json: serde_json::json!({ "amount_minor": 350 }),
             }),
+            outbox_notification: None,
         })
         .await?;
     assert!(!s1.already_settled);
@@ -599,6 +601,7 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
             reconciled_at: None,
             allow_failed_manual_review_resolution: false,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await?;
     assert!(s2.already_settled);
@@ -715,6 +718,7 @@ async fn verify_phase2_settlement_guard(db: &DatabaseConnection) -> TestResult {
             reconciled_at: None,
             allow_failed_manual_review_resolution: false,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await;
     assert!(matches!(
@@ -781,6 +785,7 @@ async fn verify_reconciled_success_settles_failed_manual_review(
             reconciled_at: Some(Utc::now()),
             allow_failed_manual_review_resolution: true,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await?;
     assert_eq!(settled.case.status, RefundCaseStatus::Refunded);
@@ -837,6 +842,7 @@ async fn verify_phase2_atomic_transition(db: &DatabaseConnection) -> TestResult 
                 action: "IT_ATOMIC_TIMEOUT".to_owned(),
                 payload_json: json!({ "tx_id": exec_tx.id }),
             }),
+            outbox_notification: None,
         })
         .await?;
     assert_eq!(transitioned.tx.status, RefundTxStatus::UnknownTimeout);
@@ -1076,6 +1082,7 @@ async fn verify_manual_review_resolution(db: &DatabaseConnection) -> TestResult 
             case_id: case.id,
             resolution: domain::ManualResolutionKind::MarkRefunded,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await?;
     assert_eq!(resolved.case.status, RefundCaseStatus::Refunded);
@@ -1089,6 +1096,7 @@ async fn verify_manual_review_resolution(db: &DatabaseConnection) -> TestResult 
             case_id: case.id,
             resolution: domain::ManualResolutionKind::MarkRefunded,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await;
     assert!(matches!(
@@ -1102,6 +1110,7 @@ async fn verify_manual_review_resolution(db: &DatabaseConnection) -> TestResult 
             case_id: reject_case.id,
             resolution: domain::ManualResolutionKind::CloseRejected,
             audit_entry: None,
+            outbox_notification: None,
         })
         .await?;
     assert_eq!(rejected.case.status, RefundCaseStatus::HumanRejected);
@@ -1178,9 +1187,206 @@ async fn verify_manual_review_unresolved_tx_guard(db: &DatabaseConnection) -> Te
                 case_id: guarded_case.id,
                 resolution,
                 audit_entry: None,
+                outbox_notification: None,
             })
             .await;
         assert!(matches!(blocked, Err(DomainError::Conflict(_))));
     }
+    Ok(())
+}
+
+async fn verify_notification_outbox(db: &DatabaseConnection) -> TestResult {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind, NotificationStatus,
+        canonical_case_notification_dedupe_key,
+    };
+    use infrastructure::PgNotificationOutboxRepository;
+
+    let outbox = PgNotificationOutboxRepository::new(db.clone());
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+
+    let cust = format!("U-PG-OUTBOX-{}", Uuid::new_v4());
+    let order = order_repo
+        .create(
+            &format!("ORD-PG-OUTBOX-{}", Uuid::new_v4()),
+            &cust,
+            Money::new(1_500, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let case = case_repo
+        .create(CreateRefundCase {
+            case_no: format!("CASE-PG-OUTBOX-{}", Uuid::new_v4()),
+            order_id: Some(order.id),
+            workflow_id: format!("wf-pg-outbox-{}", Uuid::new_v4()),
+            customer_line_id: cust.clone(),
+            requested_amount: Some(Money::new(500, Currency::Twd)?),
+            reason: Some("pg outbox atomicity".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await?;
+    let tx = tx_repo
+        .create_pending(
+            case.id,
+            &format!("idem-pg-outbox-{}", Uuid::new_v4()),
+            Money::new(500, Currency::Twd)?,
+        )
+        .await?;
+    let dedupe_key =
+        canonical_case_notification_dedupe_key(case.id, NotificationEventKind::RefundSucceeded);
+    let past = Utc::now() - Duration::seconds(5);
+    let settled = settlement_repo
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-pg-outbox-1".to_owned(),
+            reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
+            audit_entry: None,
+            outbox_notification: Some(NewNotificationOutbox {
+                dedupe_key: dedupe_key.clone(),
+                case_id: Some(case.id),
+                workflow_id: Some(case.workflow_id.clone()),
+                trace_id: "trace-pg-outbox".to_owned(),
+                channel: NotificationChannel::Line,
+                event_kind: NotificationEventKind::RefundSucceeded,
+                recipient_id: cust,
+                message: "退款完成".to_owned(),
+                max_attempts: 2,
+                next_attempt_at: past,
+            }),
+        })
+        .await?;
+    let entry = settled
+        .outbox_notification
+        .ok_or("expected outbox entry from settlement")?;
+    assert_eq!(entry.status, NotificationStatus::Pending);
+
+    verify_notification_outbox_lifecycle(&outbox, &settlement_repo, &tx, &case, &entry, past).await
+}
+
+async fn verify_notification_outbox_lifecycle(
+    outbox: &infrastructure::PgNotificationOutboxRepository,
+    settlement_repo: &PgRefundSettlementRepository,
+    tx: &domain::RefundTransaction,
+    case: &domain::RefundCase,
+    entry: &domain::NotificationOutboxEntry,
+    past: chrono::DateTime<Utc>,
+) -> TestResult {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository, NotificationStatus, canonical_case_notification_dedupe_key,
+    };
+
+    // Concurrent claim_due_batch uses SKIP LOCKED so only one worker claims the row.
+    let now = Utc::now();
+    let (c1, c2) = tokio::join!(
+        outbox.claim_due_batch("pg-w1", now, 60, 10),
+        outbox.claim_due_batch("pg-w2", now, 60, 10)
+    );
+    let claimed_for_entry: Vec<_> = c1?
+        .into_iter()
+        .chain(c2?)
+        .filter(|e| e.id == entry.id)
+        .collect();
+    assert_eq!(claimed_for_entry.len(), 1);
+    let owner = claimed_for_entry[0]
+        .locked_by
+        .clone()
+        .ok_or("missing locked_by")?;
+    let other = if owner == "pg-w1" { "pg-w2" } else { "pg-w1" };
+
+    // Fenced update rejects non-owner.
+    assert!(matches!(
+        outbox
+            .mark_sent(entry.id, other, "LINE_PUSH", Utc::now())
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+
+    // Failure increments attempts and moves back to PENDING; second failure dead-letters.
+    let f1 = outbox
+        .mark_attempt_failed(
+            entry.id,
+            &owner,
+            "LINE 503",
+            Utc::now() - Duration::seconds(1),
+            false,
+            Utc::now(),
+        )
+        .await?;
+    assert_eq!(f1.status, NotificationStatus::Pending);
+    assert_eq!(f1.attempt_count, 1);
+
+    let claimed2 = outbox
+        .claim_by_id_for_immediate_delivery(entry.id, "pg-w3", Utc::now(), 60, None)
+        .await?
+        .ok_or("expected immediate reclaim")?;
+    assert_eq!(claimed2.id, entry.id);
+    let f2 = outbox
+        .mark_attempt_failed(
+            entry.id,
+            "pg-w3",
+            "LINE timeout",
+            Utc::now(),
+            false,
+            Utc::now(),
+        )
+        .await?;
+    assert_eq!(f2.status, NotificationStatus::DeadLetter);
+    assert_eq!(f2.attempt_count, 2);
+
+    // Requeue & mark SENT.
+    let rq = outbox.requeue_for_retry(entry.id, Utc::now(), 3).await?;
+    assert_eq!(rq.status, NotificationStatus::Pending);
+    let claimed3 = outbox
+        .claim_by_id_for_immediate_delivery(entry.id, "pg-w4", Utc::now(), 60, None)
+        .await?
+        .ok_or("expected reclaim after requeue")?;
+    let sent = outbox
+        .mark_sent(claimed3.id, "pg-w4", "LINE_PUSH", Utc::now())
+        .await?;
+    assert_eq!(sent.status, NotificationStatus::Sent);
+    assert_eq!(sent.attempt_count, 3);
+
+    // Re-running settlement with same dedupe key returns existing SENT entry cleanly.
+    let dedupe_key =
+        canonical_case_notification_dedupe_key(case.id, NotificationEventKind::RefundSucceeded);
+    let replay = settlement_repo
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-pg-outbox-1".to_owned(),
+            reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
+            audit_entry: None,
+            outbox_notification: Some(NewNotificationOutbox {
+                dedupe_key,
+                case_id: Some(case.id),
+                workflow_id: Some(case.workflow_id.clone()),
+                trace_id: "trace-pg-outbox".to_owned(),
+                channel: NotificationChannel::Line,
+                event_kind: NotificationEventKind::RefundSucceeded,
+                recipient_id: case.customer_line_id.clone(),
+                message: "退款完成".to_owned(),
+                max_attempts: 2,
+                next_attempt_at: past,
+            }),
+        })
+        .await?;
+    assert!(replay.already_settled);
+    assert_eq!(
+        replay.outbox_notification.map(|e| e.status),
+        Some(NotificationStatus::Sent)
+    );
+
+    let counts = outbox.count_by_status().await?;
+    assert!(counts.sent >= 1);
     Ok(())
 }

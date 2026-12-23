@@ -953,6 +953,7 @@ async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
             reconciled_at: None,
             allow_failed_manual_review_resolution: false,
             audit_entry: Some(make_audit()),
+            outbox_notification: None,
         })
         .await
         .unwrap();
@@ -968,6 +969,7 @@ async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
             reconciled_at: None,
             allow_failed_manual_review_resolution: false,
             audit_entry: Some(make_audit()),
+            outbox_notification: None,
         })
         .await
         .unwrap();
@@ -1484,6 +1486,7 @@ async fn settlement_rejects_disallowed_case_status_without_deducting_order() {
                 action: "SHOULD_NOT_WRITE".to_owned(),
                 payload_json: json!({}),
             }),
+            outbox_notification: None,
         })
         .await
         .unwrap_err();
@@ -1552,6 +1555,7 @@ async fn transition_tx_and_case_is_atomic_and_enforces_state_machines() {
                 action: "ATOMIC_TIMEOUT".to_owned(),
                 payload_json: json!({ "tx_id": tx.id }),
             }),
+            outbox_notification: None,
         })
         .await
         .unwrap();
@@ -1579,6 +1583,7 @@ async fn transition_tx_and_case_is_atomic_and_enforces_state_machines() {
                 action: "SHOULD_NOT_WRITE".to_owned(),
                 payload_json: json!({}),
             }),
+            outbox_notification: None,
         })
         .await;
     assert!(matches!(
@@ -2089,4 +2094,264 @@ async fn attachment_storage_delete_is_idempotent_for_local_memory_and_signs_s3_d
     })
     .unwrap();
     assert!(signed_delete.authorization.starts_with("AWS4-HMAC-SHA256 "));
+}
+
+struct CountingFlakyNotifier {
+    fail_first: usize,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl LineNotifier for CountingFlakyNotifier {
+    async fn reply_text(&self, _reply_token: &str, _text: &str) -> Result<(), DomainError> {
+        Err(DomainError::Infrastructure(
+            "reply token expired".to_owned(),
+        ))
+    }
+
+    async fn push_text(&self, _customer_line_id: &str, _text: &str) -> Result<(), DomainError> {
+        let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if idx < self.fail_first {
+            Err(DomainError::Infrastructure("LINE outage".to_owned()))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+#[tokio::test]
+async fn notification_outbox_delivery_retry_backoff_and_dead_letter() {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository, NotificationStatus,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    assert_eq!(compute_retry_backoff_secs(1, 30, 1_800), 30);
+    assert_eq!(compute_retry_backoff_secs(2, 30, 1_800), 60);
+    assert_eq!(compute_retry_backoff_secs(3, 30, 1_800), 120);
+    assert_eq!(compute_retry_backoff_secs(10, 30, 1_800), 1_800);
+
+    let repo = InMemoryNotificationOutboxRepository::new();
+    let audit_logs = InMemoryAuditLogRepository::new();
+    let notifier = std::sync::Arc::new(CountingFlakyNotifier {
+        fail_first: 2,
+        calls: AtomicUsize::new(0),
+    });
+    let cfg = NotificationOutboxConfig {
+        base_backoff_secs: 1,
+        max_backoff_secs: 60,
+        max_attempts: 2,
+        ..NotificationOutboxConfig::default()
+    };
+    let service = NotificationOutboxService::new(
+        std::sync::Arc::new(repo.clone()),
+        notifier,
+        std::sync::Arc::new(audit_logs.clone()),
+        "relay-test-1",
+        cfg,
+    );
+
+    let now = Utc::now();
+    let new_msg = |msg: &str| NewNotificationOutbox {
+        dedupe_key: "dedupe-1".to_owned(),
+        case_id: Some(Uuid::now_v7()),
+        workflow_id: Some("wf-n-1".to_owned()),
+        trace_id: "trace-n-1".to_owned(),
+        channel: NotificationChannel::Line,
+        event_kind: NotificationEventKind::RefundSucceeded,
+        recipient_id: "U-N-1".to_owned(),
+        message: msg.to_owned(),
+        max_attempts: 2,
+        next_attempt_at: now,
+    };
+    let (created, inserted) = repo.enqueue_idempotent(new_msg("退款完成")).await.unwrap();
+    assert!(inserted);
+    let (dup, dup_inserted) = repo
+        .enqueue_idempotent(new_msg("should not overwrite"))
+        .await
+        .unwrap();
+    assert!(!dup_inserted);
+    assert_eq!(dup.id, created.id);
+    assert_eq!(dup.message, "退款完成");
+
+    // Attempt 1 fails -> PENDING with backoff
+    let DeliveryAttemptResult::FailedRetryable { entry: e1, .. } =
+        service.deliver_now(created.id, Some("tok")).await.unwrap()
+    else {
+        panic!("expected FailedRetryable");
+    };
+    assert_eq!(
+        (e1.status, e1.attempt_count),
+        (NotificationStatus::Pending, 1)
+    );
+
+    // Requeue immediately; attempt 2 exhausts max_attempts -> DEAD_LETTER
+    repo.requeue_for_retry(created.id, Utc::now(), 1)
+        .await
+        .unwrap();
+    let DeliveryAttemptResult::DeadLettered { entry: e2, .. } =
+        service.deliver_now(created.id, None).await.unwrap()
+    else {
+        panic!("expected DeadLettered");
+    };
+    assert_eq!(
+        (e2.status, e2.attempt_count),
+        (NotificationStatus::DeadLetter, 2)
+    );
+
+    // Manual requeue grants extra attempts; attempt 3 succeeds -> SENT
+    let requeued = repo
+        .requeue_for_retry(created.id, Utc::now(), 3)
+        .await
+        .unwrap();
+    assert_eq!(requeued.status, NotificationStatus::Pending);
+    assert!(requeued.max_attempts >= 5);
+    let DeliveryAttemptResult::Sent(e3) = service.deliver_now(created.id, None).await.unwrap()
+    else {
+        panic!("expected Sent");
+    };
+    assert_eq!(e3.status, NotificationStatus::Sent);
+    assert_eq!(e3.attempt_count, 3);
+    assert_eq!(e3.delivered_via.as_deref(), Some("LINE_PUSH"));
+
+    assert!(matches!(
+        repo.requeue_for_retry(created.id, Utc::now(), 1).await,
+        Err(DomainError::Conflict(_))
+    ));
+    assert!(
+        audit_logs
+            .list_all_ordered(20)
+            .await
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "CUSTOMER_NOTIFICATION_DEAD_LETTERED")
+    );
+}
+
+#[tokio::test]
+async fn notification_outbox_reclaims_stale_lease_and_enforces_worker_fencing() {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository, NotificationStatus,
+    };
+
+    let repo = InMemoryNotificationOutboxRepository::new();
+    let (fenced_entry, _) = repo
+        .enqueue_idempotent(NewNotificationOutbox {
+            dedupe_key: "dedupe-fence".to_owned(),
+            case_id: None,
+            workflow_id: None,
+            trace_id: "trace-fence".to_owned(),
+            channel: NotificationChannel::Line,
+            event_kind: NotificationEventKind::WorkflowUpdate,
+            recipient_id: "U-N-2".to_owned(),
+            message: "fence test".to_owned(),
+            max_attempts: 3,
+            next_attempt_at: Utc::now() - chrono::Duration::seconds(180),
+        })
+        .await
+        .unwrap();
+    let t0 = Utc::now() - chrono::Duration::seconds(120);
+    let claimed_old = repo.claim_due_batch("worker-a", t0, 10, 10).await.unwrap();
+    assert_eq!(claimed_old.len(), 1);
+    assert_eq!(claimed_old[0].id, fenced_entry.id);
+    // Lease expired: worker-b reclaims it.
+    let claimed_new = repo
+        .claim_due_batch("worker-b", Utc::now(), 60, 10)
+        .await
+        .unwrap();
+    assert_eq!(claimed_new.len(), 1);
+    // worker-a cannot finalize after losing its lease.
+    assert!(matches!(
+        repo.mark_sent(fenced_entry.id, "worker-a", "LINE_PUSH", Utc::now())
+            .await,
+        Err(DomainError::Conflict(_))
+    ));
+    let finalized = repo
+        .mark_sent(fenced_entry.id, "worker-b", "LINE_PUSH", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(finalized.status, NotificationStatus::Sent);
+
+    let counts = repo.count_by_status().await.unwrap();
+    assert_eq!(counts.sent, 1);
+    assert_eq!(counts.pending, 0);
+    assert_eq!(counts.dead_letter, 0);
+}
+
+#[tokio::test]
+async fn atomic_settlement_and_outbox_rollback_on_invalid_case_transition() {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository,
+    };
+
+    let orders = InMemoryOrderRepository::new();
+    let order = orders
+        .create(
+            "ORD-OUTBOX-RB",
+            "U-RB",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    let cases = InMemoryRefundCaseRepository::new();
+    let case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-OUTBOX-RB".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-outbox-rb".to_owned(),
+            customer_line_id: "U-RB".to_owned(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("rollback".to_owned()),
+            status: RefundCaseStatus::AutoRejected,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let txs = InMemoryRefundTransactionRepository::new();
+    let tx = txs
+        .create_pending(
+            case.id,
+            "idem-outbox-rb",
+            Money::new(500, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let outbox = InMemoryNotificationOutboxRepository::new();
+    let settlement =
+        InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs.clone())
+            .with_notification_outbox(outbox.clone());
+
+    let res = settlement
+        .settle_succeeded_refund(SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: "pgw-rb".to_owned(),
+            reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
+            audit_entry: None,
+            outbox_notification: Some(NewNotificationOutbox {
+                dedupe_key: "case-rb:REFUND_SUCCEEDED".to_owned(),
+                case_id: Some(case.id),
+                workflow_id: Some(case.workflow_id.clone()),
+                trace_id: "trace-rb".to_owned(),
+                channel: NotificationChannel::Line,
+                event_kind: NotificationEventKind::RefundSucceeded,
+                recipient_id: "U-RB".to_owned(),
+                message: "should not persist".to_owned(),
+                max_attempts: 5,
+                next_attempt_at: Utc::now(),
+            }),
+        })
+        .await;
+    assert!(matches!(
+        res,
+        Err(DomainError::InvalidStateTransition { .. })
+    ));
+    assert_eq!(outbox.list_by_case(case.id).await.unwrap().len(), 0);
 }

@@ -11,10 +11,10 @@ use chrono::Utc;
 use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
 use infrastructure::{
     AppConfig, AppEnvironment, JwtService, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore, PgOrderRepository,
-    PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgTokenRevocationStore, PgUserRepository,
-    build_attachment_storage, build_line_content_fetcher, build_line_notifier,
+    PgCaseAttachmentRepository, PgCustomerSessionLock, PgIdempotencyStore,
+    PgNotificationOutboxRepository, PgOrderRepository, PgRateLimitStore, PgRefundCaseRepository,
+    PgRefundSettlementRepository, PgRefundTransactionRepository, PgTokenRevocationStore,
+    PgUserRepository, build_attachment_storage, build_line_content_fetcher, build_line_notifier,
     build_payment_gateway, connect_database, connect_session_lock_database, init_tracing_with_file,
     seed_demo_data, shutdown_signal,
 };
@@ -74,8 +74,21 @@ async fn main() -> anyhow::Result<()> {
         idempotency,
         rate_limit_store,
         token_revocations,
-        gc_shutdown_rx,
+        gc_shutdown_rx.clone(),
     );
+    let outbox_relay_task = if state.notification_outbox_config.enabled {
+        let relay_service = Arc::new(state.notification_outbox_service("api-outbox-relay"));
+        info!(
+            poll_interval_secs = state.notification_outbox_config.poll_interval_secs,
+            batch_size = state.notification_outbox_config.batch_size,
+            max_attempts = state.notification_outbox_config.max_attempts,
+            "starting API notification outbox relay loop"
+        );
+        Some(relay_service.spawn_relay_loop(gc_shutdown_rx))
+    } else {
+        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping API notification outbox relay");
+        None
+    };
 
     let app = build_router(state);
     let listener = TcpListener::bind(&config.api_bind_addr)
@@ -99,6 +112,9 @@ async fn main() -> anyhow::Result<()> {
 
     let _ = gc_shutdown_tx.send(true);
     let _ = gc_task.await;
+    if let Some(handle) = outbox_relay_task {
+        let _ = handle.await;
+    }
 
     info!("refund-api server shut down cleanly");
     Ok(())
@@ -141,6 +157,7 @@ async fn build_app_state(
         build_line_content_fetcher(&config).context("failed to initialize LINE content fetcher")?;
     let line_notifier =
         build_line_notifier(&config).context("failed to initialize LINE notifier")?;
+    let notification_outbox = Arc::new(PgNotificationOutboxRepository::new(db.clone()));
     let attachment_storage =
         build_attachment_storage(&config).context("failed to initialize attachment storage")?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
@@ -163,6 +180,8 @@ async fn build_app_state(
         attachment_storage,
         line_content_fetcher,
         line_notifier,
+        notification_outbox,
+        notification_outbox_config: config.notification_outbox,
         approvals: Arc::new(PgApprovalTaskRepository::new(db.clone())),
         refund_txs: Arc::new(PgRefundTransactionRepository::new(db.clone())),
         settlement: Arc::new(
@@ -208,10 +227,10 @@ async fn build_workflow_dispatcher(
             task_queue = %config.temporal_task_queue,
             "connected API WorkflowDispatcher to Temporal"
         );
-        Ok(Arc::new(TemporalWorkflowDispatcher::new(
+        return Ok(Arc::new(TemporalWorkflowDispatcher::new(
             client,
             config.temporal_task_queue.clone(),
-        )))
+        )));
     }
 
     if config.app_env == infrastructure::AppEnvironment::Production {

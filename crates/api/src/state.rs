@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use domain::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,
-    CustomerSessionLock, IdempotencyStore, LineContentFetcher, LineNotifier, OrderRepository,
-    PaymentGateway, RefundCaseRepository, RefundPolicyConfig, RefundSettlementRepository,
-    RefundTransactionRepository, TokenRevocationStore, UserRepository,
+    CustomerSessionLock, IdempotencyStore, LineContentFetcher, LineNotifier,
+    NotificationOutboxRepository, OrderRepository, PaymentGateway, RefundCaseRepository,
+    RefundPolicyConfig, RefundSettlementRepository, RefundTransactionRepository,
+    TokenRevocationStore, UserRepository,
 };
 use infrastructure::{
-    JwtService, OperationalEndpointsConfig, RefundExecutionService, TrustedProxyCidr,
+    JwtService, NotificationOutboxConfig, NotificationOutboxService, OperationalEndpointsConfig,
+    RefundExecutionService, TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -26,6 +28,8 @@ pub struct AppState {
     pub attachment_storage: Arc<dyn AttachmentStorage>,
     pub line_content_fetcher: Arc<dyn LineContentFetcher>,
     pub line_notifier: Arc<dyn LineNotifier>,
+    pub notification_outbox: Arc<dyn NotificationOutboxRepository>,
+    pub notification_outbox_config: NotificationOutboxConfig,
     pub approvals: Arc<dyn ApprovalTaskRepository>,
     pub refund_txs: Arc<dyn RefundTransactionRepository>,
     pub settlement: Arc<dyn RefundSettlementRepository>,
@@ -59,6 +63,7 @@ pub struct InMemoryTestContext {
     pub attachment_storage: infrastructure::InMemoryAttachmentStorage,
     pub line_content_fetcher: infrastructure::MockLineContentFetcher,
     pub line_notifier: infrastructure::MockLineNotifier,
+    pub notification_outbox: infrastructure::InMemoryNotificationOutboxRepository,
     pub approvals: infrastructure::InMemoryApprovalTaskRepository,
     pub refund_txs: infrastructure::InMemoryRefundTransactionRepository,
     pub settlement: infrastructure::InMemoryRefundSettlementRepository,
@@ -81,7 +86,8 @@ impl AppState {
         use infrastructure::{
             InMemoryApprovalTaskRepository, InMemoryAttachmentStorage, InMemoryAuditLogRepository,
             InMemoryCaseAttachmentRepository, InMemoryCustomerSessionLock,
-            InMemoryIdempotencyStore, InMemoryOrderRepository, InMemoryRefundCaseRepository,
+            InMemoryIdempotencyStore, InMemoryNotificationOutboxRepository,
+            InMemoryOrderRepository, InMemoryRefundCaseRepository,
             InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
             InMemoryTokenRevocationStore, InMemoryUserRepository, MockLineContentFetcher,
             MockLineNotifier, MockPaymentGateway,
@@ -94,6 +100,7 @@ impl AppState {
         let attachment_storage = InMemoryAttachmentStorage::new();
         let line_content_fetcher = MockLineContentFetcher::new();
         let line_notifier = MockLineNotifier::new();
+        let notification_outbox = InMemoryNotificationOutboxRepository::new();
         let approvals = InMemoryApprovalTaskRepository::new();
         let refund_txs = InMemoryRefundTransactionRepository::new();
         let idempotency = InMemoryIdempotencyStore::new();
@@ -104,7 +111,8 @@ impl AppState {
             cases.clone(),
             refund_txs.clone(),
         )
-        .with_audit_logs(audit_logs.clone());
+        .with_audit_logs(audit_logs.clone())
+        .with_notification_outbox(notification_outbox.clone());
         let payment_gateway = MockPaymentGateway::new();
         let workflow_dispatcher = crate::workflow_port::RecordingWorkflowDispatcher::new();
         let token_revocations = InMemoryTokenRevocationStore::new();
@@ -118,6 +126,8 @@ impl AppState {
             attachment_storage: Arc::new(attachment_storage.clone()),
             line_content_fetcher: Arc::new(line_content_fetcher.clone()),
             line_notifier: Arc::new(line_notifier.clone()),
+            notification_outbox: Arc::new(notification_outbox.clone()),
+            notification_outbox_config: NotificationOutboxConfig::default(),
             approvals: Arc::new(approvals.clone()),
             refund_txs: Arc::new(refund_txs.clone()),
             settlement: Arc::new(settlement.clone()),
@@ -149,6 +159,7 @@ impl AppState {
             attachment_storage,
             line_content_fetcher,
             line_notifier,
+            notification_outbox,
             approvals,
             refund_txs,
             settlement,
@@ -170,6 +181,19 @@ impl AppState {
             Arc::clone(&self.settlement),
             Arc::clone(&self.audit_logs),
             Arc::clone(&self.payment_gateway),
+        )
+        .with_notification_max_attempts(self.notification_outbox_config.max_attempts)
+    }
+
+    /// Builds a [`NotificationOutboxService`] with a unique per-invocation lease owner ID
+    /// prefixed by `worker_prefix`.
+    pub fn notification_outbox_service(&self, worker_prefix: &str) -> NotificationOutboxService {
+        NotificationOutboxService::new(
+            Arc::clone(&self.notification_outbox),
+            Arc::clone(&self.line_notifier),
+            Arc::clone(&self.audit_logs),
+            format!("{worker_prefix}-{}", uuid::Uuid::now_v7()),
+            self.notification_outbox_config,
         )
     }
 }

@@ -13,10 +13,13 @@ pub mod state_machine;
 pub use error::DomainError;
 pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, CaseAttachment,
-    CreateCaseAttachment, DownloadedLineContent, IdempotencyRecord, IdempotencyStatus,
-    MAX_ATTACHMENT_BYTES, ManualResolutionKind, NewAuditLog, Order, OrderStatus, RateLimitDecision,
-    RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel, User, UserRole,
-    canonical_provider_idempotency_key, extract_order_no, validate_image_attachment,
+    CreateCaseAttachment, DEFAULT_NOTIFICATION_MAX_ATTEMPTS, DownloadedLineContent,
+    IdempotencyRecord, IdempotencyStatus, MAX_ATTACHMENT_BYTES, ManualResolutionKind, NewAuditLog,
+    NewNotificationOutbox, NotificationChannel, NotificationEventKind, NotificationListFilter,
+    NotificationOutboxEntry, NotificationStatus, NotificationStatusCounts, Order, OrderStatus,
+    RateLimitDecision, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel,
+    User, UserRole, canonical_case_notification_dedupe_key, canonical_provider_idempotency_key,
+    extract_order_no, validate_image_attachment,
 };
 pub use money::{Currency, Money};
 pub use policy::{
@@ -28,8 +31,8 @@ pub use ports::{
     CaseListFilter, CreateRefundCase, CustomerSessionLock, GatewayError, GatewayQueryResult,
     GatewayRefundRequest, GatewayRefundResponse, IdempotencyBeginResult, IdempotencyStore,
     LineContentFetcher, LineNotifier, ManualResolveCaseCommand, ManualResolveCaseOutcome,
-    OrderRepository, PaymentGateway, RateLimitStore, RefundCaseRepository,
-    RefundSettlementRepository, RefundTransactionRepository, SessionLockGuard, SettleRefundCommand,
-    SettleRefundOutcome, TokenRevocationStore, TransitionRefundTxCommand,
-    TransitionRefundTxOutcome, UpdateUserCommand, UserRepository,
+    NotificationOutboxRepository, OrderRepository, PaymentGateway, RateLimitStore,
+    RefundCaseRepository, RefundSettlementRepository, RefundTransactionRepository,
+    SessionLockGuard, SettleRefundCommand, SettleRefundOutcome, TokenRevocationStore,
+    TransitionRefundTxCommand, TransitionRefundTxOutcome, UpdateUserCommand, UserRepository,
 };

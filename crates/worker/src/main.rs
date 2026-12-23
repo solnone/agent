@@ -10,12 +10,12 @@ use std::sync::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AppConfig, AppEnvironment, PgApprovalTaskRepository, PgAuditLogRepository,
-    PgCaseAttachmentRepository, PgOrderRepository, PgRefundCaseRepository,
-    PgRefundSettlementRepository, PgRefundTransactionRepository, PgUserRepository,
-    build_attachment_storage, build_line_content_fetcher, build_line_notifier,
-    build_payment_gateway, connect_database, init_tracing_with_file, seed_demo_data,
-    wait_for_shutdown_signal,
+    AppConfig, AppEnvironment, NotificationOutboxService, PgApprovalTaskRepository,
+    PgAuditLogRepository, PgCaseAttachmentRepository, PgNotificationOutboxRepository,
+    PgOrderRepository, PgRefundCaseRepository, PgRefundSettlementRepository,
+    PgRefundTransactionRepository, PgUserRepository, build_attachment_storage,
+    build_line_content_fetcher, build_line_notifier, build_payment_gateway, connect_database,
+    init_tracing_with_file, seed_demo_data, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
@@ -39,8 +39,28 @@ async fn main() -> anyhow::Result<()> {
 
     let (db, activities) = init_activities(&config).await?;
 
+    let relay_service = Arc::new(NotificationOutboxService::new(
+        Arc::clone(&activities.notification_outbox),
+        Arc::clone(&activities.line_notifier),
+        Arc::clone(&activities.audit_logs),
+        format!("worker-outbox-relay-{}", uuid::Uuid::now_v7()),
+        config.notification_outbox,
+    ));
+
     let ready = Arc::new(AtomicBool::new(false));
     let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
+    let relay_task = if config.notification_outbox.enabled {
+        info!(
+            poll_interval_secs = config.notification_outbox.poll_interval_secs,
+            batch_size = config.notification_outbox.batch_size,
+            max_attempts = config.notification_outbox.max_attempts,
+            "starting worker notification outbox relay loop"
+        );
+        Some(relay_service.spawn_relay_loop(probe_shutdown_rx.clone()))
+    } else {
+        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping worker notification outbox relay");
+        None
+    };
     let probe_task = spawn_probe_server(
         config.worker_metrics_bind_addr.as_deref(),
         Arc::clone(&ready),
@@ -102,6 +122,9 @@ async fn main() -> anyhow::Result<()> {
 
     ready.store(false, Ordering::Release);
     let _ = probe_shutdown_tx.send(true);
+    if let Some(handle) = relay_task {
+        let _ = handle.await;
+    }
     if let Some(handle) = probe_task {
         let _ = handle.await;
     }
@@ -197,6 +220,7 @@ async fn init_activities(
 
     let line_notifier =
         build_line_notifier(config).context("failed to initialize LINE notifier")?;
+    let notification_outbox = Arc::new(PgNotificationOutboxRepository::new(db.clone()));
     let line_content_fetcher =
         build_line_content_fetcher(config).context("failed to initialize LINE content fetcher")?;
 
@@ -216,6 +240,8 @@ async fn init_activities(
         line_content_fetcher,
         payment_gateway,
         line_notifier,
+        notification_outbox,
+        notification_config: config.notification_outbox,
         policy,
     };
     Ok((db, activities))
