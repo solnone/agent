@@ -6,6 +6,10 @@
 .env.*
 !.env.example
 !.env.prod.example
+/opencode.json
+/opencode.jsonc
+/.opencode/opencode.json
+/.opencode/opencode.jsonc
 *.bak
 *.log
 *.tmp

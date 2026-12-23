@@ -5,6 +5,7 @@
 - 完整課程對應文件：[docs/COURSE_WALKTHROUGH.md](docs/COURSE_WALKTHROUGH.md)
 - LINE Messaging API 設定指南：[docs/LINE_MESSAGING_API_SETUP.md](docs/LINE_MESSAGING_API_SETUP.md)
 - LLM Provider 連線測試指南：[docs/LLM_PROVIDER_TESTING.md](docs/LLM_PROVIDER_TESTING.md)
+- OpenCode 連線 Sidrune AI 設定指南：[docs/OPENCODE_SIDRUNE_SETUP.md](docs/OPENCODE_SIDRUNE_SETUP.md)（設定範本：[docs/opencode.jsonc](docs/opencode.jsonc)）
 - LLM Token 與費用記錄評估文件：[docs/LLM_TOKEN_COST_EVALUATION.md](docs/LLM_TOKEN_COST_EVALUATION.md)
 - 待審核案件與退款流程測試文件：[docs/WORKFLOW_TESTING.md](docs/WORKFLOW_TESTING.md)
 - Payment Gateway 架構與整合指南：[docs/PAYMENT_GATEWAY.md](docs/PAYMENT_GATEWAY.md)
