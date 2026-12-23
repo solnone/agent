@@ -70,8 +70,11 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         let (domain_tx, domain_case) = lock_tx_and_case(&db_tx, tx_id, case_id).await?;
 
         if domain_tx.status == RefundTxStatus::Succeeded {
+            let next_case_status = domain_case
+                .status
+                .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
             let final_case =
-                update_case_status_in_tx(&db_tx, domain_case, RefundCaseStatus::Refunded).await?;
+                persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
             let order = load_optional_order(&db_tx, final_case.order_id, false).await?;
             db_tx.commit().await.map_err(|err| {
                 DomainError::Infrastructure(format!("settlement tx commit failed: {err}"))
@@ -86,11 +89,9 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let next_tx_status = domain_tx.status.transition_to(RefundTxStatus::Succeeded)?;
         // Enforce case state transition strictly BEFORE deducting order balance or mutating tx.
-        if domain_case.status != RefundCaseStatus::Refunded {
-            domain_case
-                .status
-                .transition_to(RefundCaseStatus::Refunded)?;
-        }
+        let next_case_status = domain_case
+            .status
+            .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
 
         let updated_order = apply_order_refund_in_tx(&db_tx, &domain_case, &domain_tx).await?;
         let updated_tx = mark_tx_succeeded_in_tx(
@@ -102,7 +103,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         )
         .await?;
         let final_case =
-            update_case_status_in_tx(&db_tx, domain_case, RefundCaseStatus::Refunded).await?;
+            persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
 
         // Acquire the audit advisory lock strictly AFTER row locks on tx, case, and order
         // to preserve a consistent global lock order and prevent deadlocks.
@@ -201,11 +202,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         for tx_model in tx_models {
             let parsed = refund_tx_repo::model_to_domain(tx_model)?;
-            if parsed.status == RefundTxStatus::Succeeded {
-                return Err(DomainError::Conflict(
-                    "case already has a succeeded gateway refund transaction".to_owned(),
-                ));
-            }
+            parsed.status.ensure_manual_resolution_allowed()?;
         }
 
         let updated_order = match cmd.resolution {
@@ -405,6 +402,18 @@ async fn update_case_status_in_tx(
     }
     let validated_status = case.status.transition_to(next_status)?;
     persist_case_status_in_tx(db_tx, case, validated_status).await
+}
+
+async fn persist_settlement_case_status_in_tx(
+    db_tx: &DatabaseTransaction,
+    case: RefundCase,
+    next_status: RefundCaseStatus,
+) -> Result<RefundCase, DomainError> {
+    if case.status == next_status {
+        Ok(case)
+    } else {
+        persist_case_status_in_tx(db_tx, case, next_status).await
+    }
 }
 
 async fn persist_case_status_in_tx(

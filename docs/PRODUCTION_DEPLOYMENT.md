@@ -160,7 +160,7 @@ printf '%s\n' '<STRONG_PASSWORD_12_PLUS_CHARS>' | \
   - 預設會在交易提交後以 best-effort 方式推播 LINE 通知顧客（可設 `notify_customer: false` 關閉）；通知失敗不會回滾已提交結算。
 
 > [!NOTE]
-> 為防止重複退款，`FAILED_MANUAL_REVIEW` 仍維持在自動化狀態機的終止狀態（不接受自動化 `settle_succeeded_refund`／`execute_refund` 路徑，亦不會讓後續 LINE 新訊息誤導回已結束的 Workflow）；若該案件已存在 `SUCCEEDED` 的金流交易，人工結案端點會回傳 `409 Conflict`。
+> 為防止重複退款或漏記已撥款，`FAILED_MANUAL_REVIEW` 仍維持在自動化狀態機的終止狀態（不接受自動化 `settle_succeeded_refund`／`execute_refund` 路徑，亦不會讓後續 LINE 新訊息誤導回已結束的 Workflow）；人工結案前，案件內不得存在任何非 `FAILED` 的金流交易（`PENDING`、`UNKNOWN_TIMEOUT`、`SUCCEEDED`），否則端點會回傳 `409 Conflict`。可先由 `SERVICE_ACCOUNT`／`ADMIN` 呼叫 `POST /api/v1/internal/refunds/{tx_id}/reconcile`：若金流端確認已成功，系統會以單一交易原子結算為 `REFUNDED`；若確認失敗或查無紀錄，交易會轉為 `FAILED`，之後即可執行人工結案。
 
 ### 資料庫備份與還原
 

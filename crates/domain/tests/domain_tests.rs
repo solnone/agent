@@ -682,6 +682,19 @@ fn state_machine_exhaustive_terminal_and_tx_invariants() {
             .transition_to(RefundCaseStatus::FailedManualReview)
             .is_ok()
     );
+    assert!(
+        RefundCaseStatus::FailedManualReview
+            .resolve_gateway_settlement(false)
+            .is_err()
+    );
+    assert_eq!(
+        RefundCaseStatus::FailedManualReview.resolve_gateway_settlement(true),
+        Ok(RefundCaseStatus::Refunded)
+    );
+    assert_eq!(
+        RefundCaseStatus::Reconciling.resolve_gateway_settlement(false),
+        Ok(RefundCaseStatus::Refunded)
+    );
 
     // RefundTxStatus transitions
     let all_tx_statuses = [
@@ -702,6 +715,25 @@ fn state_machine_exhaustive_terminal_and_tx_invariants() {
         RefundTxStatus::Failed,
     ] {
         assert!(RefundTxStatus::UnknownTimeout.transition_to(to).is_ok());
+    }
+}
+
+#[test]
+fn manual_resolution_requires_all_gateway_transactions_failed() {
+    assert!(
+        RefundTxStatus::Failed
+            .ensure_manual_resolution_allowed()
+            .is_ok()
+    );
+    for status in [
+        RefundTxStatus::Pending,
+        RefundTxStatus::UnknownTimeout,
+        RefundTxStatus::Succeeded,
+    ] {
+        assert!(matches!(
+            status.ensure_manual_resolution_allowed(),
+            Err(DomainError::Conflict(_))
+        ));
     }
 }
 

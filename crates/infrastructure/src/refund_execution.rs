@@ -271,6 +271,7 @@ impl RefundExecutionService {
                     case_id: case.id,
                     provider_tx_id: tx.provider_tx_id.clone().unwrap_or_default(),
                     reconciled_at: None,
+                    allow_failed_manual_review_resolution: true,
                     audit_entry: None,
                 })
                 .await?;
@@ -281,7 +282,10 @@ impl RefundExecutionService {
             });
         }
 
-        if tx.status != RefundTxStatus::UnknownTimeout {
+        if !matches!(
+            tx.status,
+            RefundTxStatus::UnknownTimeout | RefundTxStatus::Pending
+        ) {
             return Err(DomainError::InvalidStateTransition {
                 from: tx.status.as_str().to_owned(),
                 to: RefundTxStatus::UnknownTimeout.as_str().to_owned(),
@@ -337,6 +341,7 @@ impl RefundExecutionService {
                             case_id: case.id,
                             provider_tx_id: existing.provider_tx_id.clone().unwrap_or_default(),
                             reconciled_at: None,
+                            allow_failed_manual_review_resolution: false,
                             audit_entry: None,
                         })
                         .await?;
@@ -405,6 +410,7 @@ impl RefundExecutionService {
                 case_id: case.id,
                 provider_tx_id: resp.provider_tx_id.clone(),
                 reconciled_at: None,
+                allow_failed_manual_review_resolution: false,
                 audit_entry: Some(NewAuditLog {
                     trace_id: cmd.trace_id.clone(),
                     workflow_id: Some(case.workflow_id.clone()),
@@ -546,6 +552,7 @@ impl RefundExecutionService {
                 case_id: case.id,
                 provider_tx_id: provider_tx_id.clone(),
                 reconciled_at: Some(Utc::now()),
+                allow_failed_manual_review_resolution: true,
                 audit_entry: Some(NewAuditLog {
                     trace_id: cmd.trace_id.clone(),
                     workflow_id: Some(case.workflow_id.clone()),
@@ -576,6 +583,45 @@ impl RefundExecutionService {
         case: &RefundCase,
         tx: &RefundTransaction,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
+        if case.status == RefundCaseStatus::FailedManualReview {
+            let reason =
+                "gateway reports no record for idempotency key; no refund was disbursed".to_owned();
+            let updated_tx = self
+                .transition_tx_and_case(TxCaseTransition {
+                    trace_id: &cmd.trace_id,
+                    workflow_id: &case.workflow_id,
+                    actor_type: cmd.actor_type,
+                    actor_id: &cmd.actor_id,
+                    case_id: case.id,
+                    tx_id: tx.id,
+                    next_tx_status: RefundTxStatus::Failed,
+                    failure_reason: Some(reason.clone()),
+                    increment_attempt: false,
+                    reconciled_at: Some(Utc::now()),
+                    next_case_status: RefundCaseStatus::FailedManualReview,
+                    audit_action: "REFUND_RECONCILED_NOT_FOUND_MANUAL_REVIEW",
+                    audit_payload: json!({
+                        "tx_id": tx.id,
+                        "provider_idempotency_key": tx.provider_idempotency_key,
+                        "reason": reason,
+                    }),
+                })
+                .await?;
+            return Ok(ReconcileRefundOutcome::ConfirmedFailed {
+                tx: updated_tx,
+                case_id: case.id,
+                reason,
+            });
+        }
+
+        // A pending transaction with no gateway record is already safe to retry with the same key.
+        if tx.status == RefundTxStatus::Pending {
+            return Ok(ReconcileRefundOutcome::NotFoundSafeToRetry {
+                tx: tx.clone(),
+                case_id: case.id,
+            });
+        }
+
         let updated_tx = self
             .transition_tx_and_case(TxCaseTransition {
                 trace_id: &cmd.trace_id,

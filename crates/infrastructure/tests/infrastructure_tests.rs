@@ -951,6 +951,7 @@ async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
             case_id: case.id,
             provider_tx_id: "pgw-1".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: Some(make_audit()),
         })
         .await
@@ -965,6 +966,7 @@ async fn in_memory_settlement_is_idempotent_for_partial_refunds() {
             case_id: case.id,
             provider_tx_id: "pgw-1".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: Some(make_audit()),
         })
         .await
@@ -1471,6 +1473,7 @@ async fn settlement_rejects_disallowed_case_status_without_deducting_order() {
             case_id: case.id,
             provider_tx_id: "pgw-guard-1".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: Some(NewAuditLog {
                 trace_id: "t-guard".to_owned(),
                 workflow_id: Some(case.workflow_id.clone()),

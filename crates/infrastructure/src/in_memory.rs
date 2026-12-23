@@ -836,7 +836,19 @@ fn apply_case_status(
     if case.status == next_status {
         return Ok(());
     }
-    case.status = case.status.transition_to(next_status)?;
+    let validated = case.status.transition_to(next_status)?;
+    set_case_status(case, validated, now)
+}
+
+fn set_case_status(
+    case: &mut RefundCase,
+    next_status: RefundCaseStatus,
+    now: DateTime<Utc>,
+) -> Result<(), DomainError> {
+    if case.status == next_status {
+        return Ok(());
+    }
+    case.status = next_status;
     case.version = case
         .version
         .checked_add(1)
@@ -873,7 +885,10 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
 
         if tx.status == RefundTxStatus::Succeeded {
-            apply_case_status(case, RefundCaseStatus::Refunded, Utc::now())?;
+            let next_case_status = case
+                .status
+                .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
+            set_case_status(case, next_case_status, Utc::now())?;
             let order = case
                 .order_id
                 .and_then(|oid| orders_guard.get(&oid).cloned());
@@ -887,9 +902,9 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
 
         let next_tx_status = tx.status.transition_to(RefundTxStatus::Succeeded)?;
         // Enforce case state transition strictly BEFORE mutating order balance or tx.
-        if case.status != RefundCaseStatus::Refunded {
-            case.status.transition_to(RefundCaseStatus::Refunded)?;
-        }
+        let next_case_status = case
+            .status
+            .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
 
         let updated_order = match case.order_id {
             Some(oid) => {
@@ -914,7 +929,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         }
         tx.updated_at = now;
 
-        apply_case_status(case, RefundCaseStatus::Refunded, now)?;
+        set_case_status(case, next_case_status, now)?;
 
         if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
             audit_repo.append_sync(audit_entry)?;
@@ -999,13 +1014,8 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         })?;
         let next_status = case.status.resolve_manually(cmd.resolution)?;
 
-        if txs_guard
-            .values()
-            .any(|t| t.case_id == cmd.case_id && t.status == RefundTxStatus::Succeeded)
-        {
-            return Err(DomainError::Conflict(
-                "case already has a succeeded gateway refund transaction".to_owned(),
-            ));
+        for tx in txs_guard.values().filter(|t| t.case_id == cmd.case_id) {
+            tx.status.ensure_manual_resolution_allowed()?;
         }
 
         let now = Utc::now();

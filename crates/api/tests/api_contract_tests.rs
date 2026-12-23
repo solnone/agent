@@ -1196,6 +1196,189 @@ async fn refund_reconcile_confirms_failed_from_unknown_timeout() {
 }
 
 #[tokio::test]
+async fn reconcile_pending_tx_not_found_is_safe_noop_for_active_case() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+    let case = create_test_refund_case(&ctx, "CASE-RECON-PEND-ACT", "wf-rpa", None, 800)
+        .await
+        .unwrap();
+    let tx = ctx
+        .refund_txs
+        .create_pending(
+            case.id,
+            &format!("refund-case-{}", case.id),
+            Money::new(800, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let (st, body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{}/reconcile", tx.id),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["status"], "PENDING");
+    assert_eq!(body["reconciliation_outcome"], "NOT_FOUND_SAFE_TO_RETRY");
+    let fresh_tx = ctx.refund_txs.find_by_id(tx.id).await.unwrap().unwrap();
+    assert_eq!(fresh_tx.status, RefundTxStatus::Pending);
+}
+
+#[tokio::test]
+async fn reconcile_from_failed_manual_review_unknown_timeout_confirms_succeeded() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+    let (case, order) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-RECON-OK",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::UnknownTimeout),
+        None,
+    )
+    .await
+    .unwrap();
+    let tx = ctx
+        .refund_txs
+        .find_by_idempotency_key(&format!("refund-case-{}", case.id))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Register the already-committed gateway refund under the same idempotency key.
+    ctx.payment_gateway
+        .execute_refund(GatewayRefundRequest {
+            provider_idempotency_key: tx.provider_idempotency_key.clone(),
+            order_no: order.order_no.clone(),
+            amount: Money::new(1_500, Currency::Twd).unwrap(),
+            reason: "already committed".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (st, body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{}/reconcile", tx.id),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["status"], "SUCCEEDED");
+    assert_eq!(
+        body["reconciliation_outcome"],
+        "CONFIRMED_SUCCEEDED_NO_RETRY"
+    );
+    assert_eq!(
+        ctx.cases.find_by_id(case.id).await.unwrap().unwrap().status,
+        RefundCaseStatus::Refunded
+    );
+    assert_eq!(
+        ctx.orders
+            .find_by_order_no(&order.order_no)
+            .await
+            .unwrap()
+            .unwrap()
+            .refunded
+            .minor(),
+        1_500
+    );
+}
+
+#[tokio::test]
+async fn reconcile_from_failed_manual_review_pending_not_found_unblocks_manual_resolution() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let service_tok = login_as(&router, "service@internal.local", "Service123!")
+        .await
+        .unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let (case, order) = seed_manual_review_case(
+        &ctx,
+        "CASE-MR-RECON-PEND",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::Pending),
+        None,
+    )
+    .await
+    .unwrap();
+    let tx = ctx
+        .refund_txs
+        .find_by_idempotency_key(&format!("refund-case-{}", case.id))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (recon_st, recon_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{}/reconcile", tx.id),
+        Some(&service_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recon_st, StatusCode::OK);
+    assert_eq!(recon_body["status"], "FAILED");
+    assert_eq!(recon_body["reconciliation_outcome"], "CONFIRMED_FAILED");
+    assert_eq!(
+        ctx.refund_txs
+            .find_by_id(tx.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundTxStatus::Failed
+    );
+    assert_eq!(
+        ctx.cases.find_by_id(case.id).await.unwrap().unwrap().status,
+        RefundCaseStatus::FailedManualReview
+    );
+
+    let (mr_st, mr_body, _) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/cases/{}/manual-resolution", case.id),
+        Some(&finance_tok),
+        &[("idempotency-key", "k-after-reconcile")],
+        Some(json!({
+            "resolution": "CLOSE_REJECTED",
+            "note": "gateway had no record of the refund"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mr_st, StatusCode::OK);
+    assert_eq!(mr_body["case"]["status"], "HUMAN_REJECTED");
+    assert_eq!(
+        ctx.orders
+            .find_by_order_no(&order.order_no)
+            .await
+            .unwrap()
+            .unwrap()
+            .refunded
+            .minor(),
+        0
+    );
+}
+
+#[tokio::test]
 async fn line_webhook_skips_non_text_events_and_rejects_malformed_json() {
     let (_ctx, router) = setup_app(true).unwrap();
 
@@ -3711,6 +3894,61 @@ async fn manual_resolution_close_rejected_leaves_order_untouched() {
             .minor(),
         0
     );
+}
+
+#[tokio::test]
+async fn manual_resolution_blocks_unresolved_gateway_transactions() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+
+    for (tx_label, tx_status) in [
+        ("PENDING", RefundTxStatus::Pending),
+        ("UNKNOWN", RefundTxStatus::UnknownTimeout),
+    ] {
+        for (res_label, body) in [
+            (
+                "MARK",
+                json!({ "resolution": "MARK_REFUNDED", "manual_reference": "REF-UNRESOLVED" }),
+            ),
+            (
+                "REJECT",
+                json!({ "resolution": "CLOSE_REJECTED", "note": "must reconcile first" }),
+            ),
+        ] {
+            let case_no = format!("CASE-MR-UNRES-{tx_label}-{res_label}");
+            let (blocked_case, order) = seed_manual_review_case(
+                &ctx,
+                &case_no,
+                RefundCaseStatus::FailedManualReview,
+                Some(tx_status),
+                None,
+            )
+            .await
+            .unwrap();
+            let idem_key = format!("k-unres-{tx_label}-{res_label}-{}", blocked_case.id);
+            let (st, _, _) = send_json(
+                &router,
+                Method::POST,
+                &format!("/api/v1/cases/{}/manual-resolution", blocked_case.id),
+                Some(&finance_tok),
+                &[("idempotency-key", &idem_key)],
+                Some(body),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, StatusCode::CONFLICT, "{case_no}");
+            let fresh_order = ctx
+                .orders
+                .find_by_order_no(&order.order_no)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(fresh_order.refunded.minor(), 0, "{case_no}");
+        }
+    }
 }
 
 #[tokio::test]

@@ -52,6 +52,9 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_pg_session_lock(&db).await.unwrap();
     verify_user_management(&db).await.unwrap();
     verify_manual_review_resolution(&db).await.unwrap();
+    verify_reconciled_success_settles_failed_manual_review(&db)
+        .await
+        .unwrap();
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {
@@ -568,6 +571,7 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
             case_id: case.id,
             provider_tx_id: "pgw-set-1".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: Some(NewAuditLog {
                 trace_id: "trace-set-1".to_owned(),
                 workflow_id: Some(case.workflow_id.clone()),
@@ -593,6 +597,7 @@ async fn verify_atomic_partial_settlement(db: &DatabaseConnection) -> TestResult
             case_id: case.id,
             provider_tx_id: "pgw-set-1".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: None,
         })
         .await?;
@@ -708,6 +713,7 @@ async fn verify_phase2_settlement_guard(db: &DatabaseConnection) -> TestResult {
             case_id: blocked_case.id,
             provider_tx_id: "pgw-blocked".to_owned(),
             reconciled_at: None,
+            allow_failed_manual_review_resolution: false,
             audit_entry: None,
         })
         .await;
@@ -727,6 +733,61 @@ async fn verify_phase2_settlement_guard(db: &DatabaseConnection) -> TestResult {
             .ok_or("missing tx")?
             .status,
         RefundTxStatus::Pending
+    );
+    Ok(())
+}
+
+async fn verify_reconciled_success_settles_failed_manual_review(
+    db: &DatabaseConnection,
+) -> TestResult {
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+    let cust = format!("U-MR-RECON-{}", Uuid::new_v4());
+    let order = order_repo
+        .create(
+            &format!("ORD-MR-RECON-{}", Uuid::new_v4()),
+            &cust,
+            Money::new(2_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let case = create_manual_review_case(&case_repo, order.id, &cust, 700, "reconciled").await?;
+    let tx = tx_repo
+        .create_pending(
+            case.id,
+            &format!("idem-mr-recon-{}", Uuid::new_v4()),
+            Money::new(700, Currency::Twd)?,
+        )
+        .await?;
+    tx_repo
+        .update_status(
+            tx.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await?;
+
+    let settled = settlement_repo
+        .settle_succeeded_refund(domain::SettleRefundCommand {
+            tx_id: tx.id,
+            case_id: case.id,
+            provider_tx_id: format!("pgw-recon-{}", tx.id),
+            reconciled_at: Some(Utc::now()),
+            allow_failed_manual_review_resolution: true,
+            audit_entry: None,
+        })
+        .await?;
+    assert_eq!(settled.case.status, RefundCaseStatus::Refunded);
+    assert_eq!(settled.tx.status, RefundTxStatus::Succeeded);
+    assert_eq!(
+        settled.order.as_ref().map(|o| o.refunded.minor()),
+        Some(700)
     );
     Ok(())
 }
@@ -1048,5 +1109,78 @@ async fn verify_manual_review_resolution(db: &DatabaseConnection) -> TestResult 
         rejected.order.as_ref().map(|o| o.refunded.minor()),
         Some(1_200)
     );
+    verify_manual_review_unresolved_tx_guard(db).await
+}
+
+async fn verify_manual_review_unresolved_tx_guard(db: &DatabaseConnection) -> TestResult {
+    let order_repo = PgOrderRepository::new(db.clone());
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let tx_repo = PgRefundTransactionRepository::new(db.clone());
+    let settlement_repo = PgRefundSettlementRepository::new(db.clone());
+    let cust = format!("U-MR-GUARD-{}", Uuid::new_v4());
+    let order = order_repo
+        .create(
+            &format!("ORD-MR-GUARD-{}", Uuid::new_v4()),
+            &cust,
+            Money::new(3_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+
+    // Unresolved or already-succeeded gateway transactions must block both manual resolutions.
+    for (status, resolution) in [
+        (
+            RefundTxStatus::Pending,
+            domain::ManualResolutionKind::MarkRefunded,
+        ),
+        (
+            RefundTxStatus::Pending,
+            domain::ManualResolutionKind::CloseRejected,
+        ),
+        (
+            RefundTxStatus::UnknownTimeout,
+            domain::ManualResolutionKind::MarkRefunded,
+        ),
+        (
+            RefundTxStatus::UnknownTimeout,
+            domain::ManualResolutionKind::CloseRejected,
+        ),
+        (
+            RefundTxStatus::Succeeded,
+            domain::ManualResolutionKind::CloseRejected,
+        ),
+    ] {
+        let guarded_case =
+            create_manual_review_case(&case_repo, order.id, &cust, 400, "guarded").await?;
+        let guarded_tx = tx_repo
+            .create_pending(
+                guarded_case.id,
+                &format!("idem-mr-guard-{}", Uuid::new_v4()),
+                Money::new(400, Currency::Twd)?,
+            )
+            .await?;
+        if status != RefundTxStatus::Pending {
+            tx_repo
+                .update_status(
+                    guarded_tx.id,
+                    status,
+                    (status == RefundTxStatus::Succeeded)
+                        .then(|| format!("pgw-guard-{}", guarded_tx.id)),
+                    None,
+                    false,
+                    None,
+                )
+                .await?;
+        }
+        let blocked = settlement_repo
+            .resolve_manual_review(domain::ManualResolveCaseCommand {
+                case_id: guarded_case.id,
+                resolution,
+                audit_entry: None,
+            })
+            .await;
+        assert!(matches!(blocked, Err(DomainError::Conflict(_))));
+    }
     Ok(())
 }

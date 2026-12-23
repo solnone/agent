@@ -143,7 +143,7 @@ fn format_resolution_message(
         (status = 400, description = "Missing Idempotency-Key or invalid request"),
         (status = 403, description = "Forbidden role or Maker-Checker violation"),
         (status = 404, description = "Case not found"),
-        (status = 409, description = "Case not in FAILED_MANUAL_REVIEW or already settled")
+        (status = 409, description = "Case not in FAILED_MANUAL_REVIEW, already settled, or has an unresolved/succeeded gateway transaction")
     )
 )]
 pub async fn resolve_manual_review_case(

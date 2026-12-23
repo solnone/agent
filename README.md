@@ -176,7 +176,7 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build --w
 - **HTTP 與 Auth 防護**：掛載請求逾時（30s）、Gzip 壓縮、Panic 防護、`/api/v1/auth/login` 限流，以及即時查詢使用者啟用狀態與角色的 JWT 驗證。
 - **Workflow 與 AI 護欄**：`EscalatedApproval` 設有二次逾時保護、`REQUEST_INFO` 補件同步更新案件欄位、Cursor 分批驗證稽核鏈、`idempotency_keys` 定期過期清理，以及 LLM 呼叫逾時、歷史視窗裁剪與不安全歷史輪次隔離。
 - **帳號啟動與生命週期管理**：內建 `refund-api bootstrap-admin` CLI（支援 `--password-stdin` / `BOOTSTRAP_ADMIN_PASSWORD`、`--update-existing`，禁用明文 `--password` 參數）與 `ADMIN` 專屬 `/api/v1/users`（建立／列表／變更角色／停用／重設密碼），並在交易層級防範停用或降級最後一位活躍 `ADMIN`。
-- **異常案件人工結案閉環**：提供 `GET /api/v1/cases`（依狀態／顧客篩選）、`GET /api/v1/cases/{case_id}/transactions` 與 `POST /api/v1/cases/{case_id}/manual-resolution`（`MARK_REFUNDED` / `CLOSE_REJECTED`，需 `Idempotency-Key`、`FINANCE_APPROVER` / `ADMIN` 角色與 Maker-Checker 檢核），於單一 DB 交易內原子結算並阻擋已有 `SUCCEEDED` 金流交易的案件重複扣款，提交後 best-effort 推播 LINE 通知顧客。
+- **異常案件人工結案閉環**：提供 `GET /api/v1/cases`（依狀態／顧客篩選）、`GET /api/v1/cases/{case_id}/transactions` 與 `POST /api/v1/cases/{case_id}/manual-resolution`（`MARK_REFUNDED` / `CLOSE_REJECTED`，需 `Idempotency-Key`、`FINANCE_APPROVER` / `ADMIN` 角色與 Maker-Checker 檢核），於單一 DB 交易內原子結算，並阻擋案件內存在任何非 `FAILED` 金流交易（`PENDING`／`UNKNOWN_TIMEOUT`／`SUCCEEDED`）時的人工結案，避免重複退款或漏記已撥款，提交後 best-effort 推播 LINE 通知顧客。
 
 ## 分階段實作進度
 

@@ -234,4 +234,4 @@ Temporal 在 SQLite 中多數核心欄位（如 Event History、Activity Payload
 3. **維運安全守則**：
    - 線上排查問題請以 **唯讀查詢（`SELECT`）** 為主，必要時可在 session 開頭執行 `SET default_transaction_read_only = on;`。
    - **切勿手動 `UPDATE` 或 `DELETE` `audit_logs`**，否則會破壞 Hash-Chain 完整性並導致稽核驗證失敗。
-   - 異常案件結案請透過 `/ops` 或 `/api/v1/cases/{case_id}/manual-resolution` API 執行，以確保交易原子性、冪等鎖與稽核紀錄一致。
+   - 異常案件結案請透過 `/ops` 或 `/api/v1/cases/{case_id}/manual-resolution` API 執行，以確保交易原子性、冪等鎖與稽核紀錄一致；若案件內仍有 `PENDING`、`UNKNOWN_TIMEOUT` 或 `SUCCEEDED` 交易，須先呼叫 `POST /api/v1/internal/refunds/{tx_id}/reconcile` 完成對帳，系統才會允許人工結案（未對帳時回傳 `409 Conflict`）。

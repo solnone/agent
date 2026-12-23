@@ -251,6 +251,9 @@ pub struct SettleRefundCommand {
     pub case_id: Uuid,
     pub provider_tx_id: String,
     pub reconciled_at: Option<DateTime<Utc>>,
+    /// Allows settling a terminal `FailedManualReview` case when reconciliation explicitly
+    /// confirms the gateway already completed this refund.
+    pub allow_failed_manual_review_resolution: bool,
     pub audit_entry: Option<NewAuditLog>,
 }
 
@@ -302,7 +305,8 @@ pub struct ManualResolveCaseOutcome {
 #[async_trait]
 pub trait RefundSettlementRepository: Send + Sync {
     /// Atomically marks `tx_id` as `SUCCEEDED`, deducts order refundable balance once,
-    /// transitions `case_id` to `REFUNDED`, and appends `audit_entry` (when provided and not a replay)
+    /// transitions `case_id` to `REFUNDED` (with explicit reconciliation override allowed for a
+    /// `FailedManualReview` case), and appends `audit_entry` (when provided and not a replay)
     /// within a single transaction boundary.
     async fn settle_succeeded_refund(
         &self,
@@ -317,7 +321,8 @@ pub trait RefundSettlementRepository: Send + Sync {
     ) -> Result<TransitionRefundTxOutcome, DomainError>;
 
     /// Atomically resolves a `FailedManualReview` case (deducting order balance on `MarkRefunded`),
-    /// rejecting cases that already have a `Succeeded` gateway transaction, and appends `audit_entry`.
+    /// rejecting cases that have any gateway transaction that is not `Failed` (`Pending`,
+    /// `UnknownTimeout`, or `Succeeded` must be reconciled or settled first), and appends `audit_entry`.
     async fn resolve_manual_review(
         &self,
         cmd: ManualResolveCaseCommand,
