@@ -131,7 +131,7 @@ docker run --rm \
 
 ```bash
 # 方式一：ngrok（首次使用需先執行 ngrok config add-authtoken <token>）
-ngrok http 3000
+ngrok http 3000 --url https://<你的靜態網域>.ngrok-free.app
 
 # 方式二：Cloudflare Tunnel（免帳號 Quick Tunnel）
 cloudflared tunnel --url http://localhost:3000
