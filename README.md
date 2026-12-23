@@ -9,6 +9,7 @@
 - 待審核案件與退款流程測試文件：[docs/WORKFLOW_TESTING.md](docs/WORKFLOW_TESTING.md)
 - Payment Gateway 架構與整合指南：[docs/PAYMENT_GATEWAY.md](docs/PAYMENT_GATEWAY.md)
 - Production Docker Compose 部署指南：[docs/PRODUCTION_DEPLOYMENT.md](docs/PRODUCTION_DEPLOYMENT.md)
+- 資料庫連線與查詢指南：[docs/DATABASE_QUERY_GUIDE.md](docs/DATABASE_QUERY_GUIDE.md)
 - 端對端演示腳本（跨平台 Windows / macOS / Linux）：[scripts/demo_e2e.py](scripts/demo_e2e.py)
 - LLM Provider 模型列表查詢腳本（跨平台 Windows / macOS / Linux）：[scripts/list_llm_models.py](scripts/list_llm_models.py)
 
