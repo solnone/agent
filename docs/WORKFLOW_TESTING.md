@@ -252,6 +252,29 @@ docker compose up -d --wait
 # 重新啟動 api（啟動時會自動執行 migration 與 seed）與 worker
 ```
 
+### 6.1 重置被整合測試汙染的 Audit Hash-Chain（`AUDIT_TAMPER_DETECTED`）
+
+若曾在同一個本地開發資料庫執行過 `cargo test -p infrastructure --test postgres_integration -- --ignored`，整合測試會寫入使用測試用 HMAC 金鑰簽章的 `HMAC_AUDIT_TEST`（或分片測試 `SHARDED_AUDIT_TEST`）紀錄；當 `refund-api` 以 `.env` 中不同的 `AUDIT_HMAC_KEY`（預設為空，使用無金鑰 SHA-256）呼叫 `GET /api/v1/audit-logs/verify` 時，會回報 `HTTP 500` 與 `AUDIT_TAMPER_DETECTED`。
+
+由於 `audit_logs` 為雜湊鏈（後續紀錄的 `prev_hash` 會依賴前筆 `entry_hash`），無法只刪除單筆紀錄，請於**開發環境**擇一重置：
+
+- **方法 A：只清空 `audit_logs` 資料表（保留其他開發資料，最快）**
+  ```bash
+  docker exec refund-postgres psql -U refund_agent -d refund_agent -c "TRUNCATE TABLE audit_logs RESTART IDENTITY;"
+  ```
+  執行後即可直接重跑 `python3 scripts/demo_e2e.py --approve-pending-task`。
+
+- **方法 B：完整重置本地開發資料庫與 Temporal（最乾淨）**
+  ```bash
+  docker compose down -v
+  docker compose up -d --wait
+  # 重新啟動 cargo run -p api（會自動執行 migration 與 seed）與 worker，再重跑：
+  python3 scripts/demo_e2e.py --approve-pending-task
+  ```
+
+> [!TIP]
+> **預防方式**：執行 `postgres_integration` 整合測試時，建議指向獨立的測試資料庫，避免測試紀錄混入開發資料庫的 Audit Hash-Chain。
+
 ---
 
 ## 7. 常見問題排查
@@ -263,4 +286,5 @@ docker compose up -d --wait
 | 送出訊息後 `refund_cases` 仍是空的（無錯誤） | 使用 `mock` LLM 但訊息缺少訂單編號或原因關鍵字，停在 `WAITING_CUSTOMER_INFO` | 再送一則含原因關鍵字（如 `瑕疵`、`取消`、`損壞`、`買錯`）的訊息，或用 Temporal CLI 查詢目前 phase |
 | 點擊「核准／拒絕」回傳 `403 Forbidden` | 登入帳號角色不足（例如用 `REFUND_REVIEWER` 審 `FINANCE_APPROVER` 案件，或用 `AUDITOR`） | 改用對應角色帳號登入（如 `finance@example.com` 或 `admin@example.com`） |
 | 點擊「驗證 Audit Hash-Chain」回傳 `403` | `REFUND_REVIEWER` 無權讀取稽核紀錄 | 改用 `auditor@example.com`、`finance@example.com` 或 `admin@example.com` |
+| 呼叫 `GET /api/v1/audit-logs/verify` 回傳 `500`（`AUDIT_TAMPER_DETECTED`） | 整合測試（如 `HMAC_AUDIT_TEST`）曾寫入同一個開發資料庫，導致 `AUDIT_HMAC_KEY` 不一致 | 依 [6.1 節](#61-重置被整合測試汙染的-audit-hash-chainaudit_tamper_detected) 執行方法 A（清空 `audit_logs`）或方法 B（重置容器 volume） |
 | 訂單已被核准成 `REFUNDED`，再送退款訊息無待審核 | 同一筆訂單可退餘額已為 0，會被資格規則自動拒絕（`AUTO_REJECTED`） | 用 `ADMIN` 在 `/ops` 建立新測試訂單後重測 |
