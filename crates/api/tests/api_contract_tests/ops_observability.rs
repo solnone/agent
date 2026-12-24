@@ -396,6 +396,47 @@ async fn readyz_returns_503_when_workflow_engine_unhealthy() {
 }
 
 #[tokio::test]
+async fn readyz_returns_503_and_hides_internal_error_when_db_readiness_fails() {
+    let (ctx, router) = setup_app(false).unwrap();
+
+    ctx.db_readiness.set_error(Some(
+        "pool 'session_lock' secret-pg-host refused".to_owned(),
+    ));
+    let unhealthy = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unhealthy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = String::from_utf8(
+        axum::body::to_bytes(unhealthy.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("backing dependencies unavailable"));
+    assert!(!body.contains("secret-pg-host"));
+
+    ctx.db_readiness.set_error(None);
+    let recovered = router
+        .oneshot(
+            Request::builder()
+                .uri("/readyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn verify_audit_logs_endpoint_enforces_hmac_key() {
     use domain::{ActorType, AuditLogRepository, NewAuditLog};
     use infrastructure::InMemoryAuditLogRepository;

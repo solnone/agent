@@ -1183,3 +1183,74 @@ fn workflow_timings_defaults_parses_and_validates_bounds() {
         );
     }
 }
+
+#[test]
+fn audit_monitor_config_defaults_overrides_and_validation() {
+    let defaults = default_test_config().audit_monitor;
+    assert!(defaults.enabled);
+    assert_eq!(defaults.interval_secs, DEFAULT_AUDIT_MONITOR_INTERVAL_SECS);
+    assert_eq!(
+        defaults.max_entries_per_tick,
+        DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK
+    );
+
+    let custom = AppConfig::from_lookup(|key| match key {
+        "AUDIT_MONITOR_ENABLED" => Some("false".to_owned()),
+        "AUDIT_MONITOR_INTERVAL_SECS" => Some("60".to_owned()),
+        "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK" => Some("500".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!custom.audit_monitor.enabled);
+    assert_eq!(custom.audit_monitor.interval_secs, 60);
+    assert_eq!(custom.audit_monitor.max_entries_per_tick, 500);
+
+    for (key, bad) in [
+        ("AUDIT_MONITOR_INTERVAL_SECS", "5"),
+        ("AUDIT_MONITOR_INTERVAL_SECS", "86401"),
+        ("AUDIT_MONITOR_MAX_ENTRIES_PER_TICK", "50"),
+        ("AUDIT_MONITOR_MAX_ENTRIES_PER_TICK", "100001"),
+    ] {
+        let err = AppConfig::from_lookup(|k| (k == key).then(|| bad.to_owned()));
+        assert!(
+            matches!(err, Err(ConfigError::InvalidValue { key: k, .. }) if k == key),
+            "expected InvalidValue for {key}={bad}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn otel_config_defaults_overrides_and_validation() {
+    let defaults = default_test_config().otel;
+    assert_eq!(defaults.otlp_endpoint, None);
+    assert_eq!(defaults.service_name, None);
+    assert!((defaults.sample_ratio - 1.0).abs() < f64::EPSILON);
+
+    let custom = AppConfig::from_lookup(|key| match key {
+        "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("https://otel.example.com/v1/traces".to_owned()),
+        "OTEL_SERVICE_NAME" => Some("refund-custom".to_owned()),
+        "OTEL_TRACE_SAMPLE_RATIO" => Some("0.25".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        custom.otel.otlp_endpoint.as_deref(),
+        Some("https://otel.example.com/v1/traces")
+    );
+    assert_eq!(custom.otel.service_name.as_deref(), Some("refund-custom"));
+    assert!((custom.otel.sample_ratio - 0.25).abs() < f64::EPSILON);
+
+    for (key, bad) in [
+        ("OTEL_EXPORTER_OTLP_ENDPOINT", "grpc://localhost:4317"),
+        ("OTEL_TRACE_SAMPLE_RATIO", "-0.1"),
+        ("OTEL_TRACE_SAMPLE_RATIO", "1.5"),
+        ("OTEL_TRACE_SAMPLE_RATIO", "NaN"),
+        ("OTEL_TRACE_SAMPLE_RATIO", "not-a-float"),
+    ] {
+        let err = AppConfig::from_lookup(|k| (k == key).then(|| bad.to_owned()));
+        assert!(
+            matches!(err, Err(ConfigError::InvalidValue { key: k, .. }) if k == key),
+            "expected InvalidValue for {key}={bad}, got {err:?}"
+        );
+    }
+}

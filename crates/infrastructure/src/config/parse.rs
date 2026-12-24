@@ -4,14 +4,15 @@ use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 use secrecy::SecretString;
 
 use super::types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LOG_MAX_FILES,
-    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
-    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
-    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
-    DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS, DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
-    DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
-    LogFormat, LogRotation, NotificationOutboxConfig, OperationalEndpointsConfig,
-    PaymentGatewayKind, TrustedProxyCidr,
+    AppEnvironment, AttachmentStorageKind, AuditMonitorConfig, ConfigError,
+    DEFAULT_AUDIT_MONITOR_INTERVAL_SECS, DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+    DEFAULT_LOG_MAX_FILES, DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE, DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS, DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS, DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+    DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig,
+    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, NotificationOutboxConfig,
+    OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) fn parse_trusted_proxy_cidrs<F>(get: &F) -> Result<Vec<TrustedProxyCidr>, ConfigError>
@@ -577,5 +578,42 @@ where
             "ORPHAN_ATTACHMENT_RETENTION_DAYS",
             DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
         )?,
+    })
+}
+
+pub(super) fn parse_audit_monitor_config<F>(get: &F) -> Result<AuditMonitorConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    Ok(AuditMonitorConfig {
+        enabled: parse_bool_env(get, "AUDIT_MONITOR_ENABLED", true)?,
+        interval_secs: parse_u64_env(
+            get,
+            "AUDIT_MONITOR_INTERVAL_SECS",
+            DEFAULT_AUDIT_MONITOR_INTERVAL_SECS,
+        )?,
+        max_entries_per_tick: parse_u64_env(
+            get,
+            "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK",
+            DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+        )?,
+    })
+}
+
+pub(super) fn parse_otel_config<F>(get: &F) -> Result<OtelConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let sample_ratio = match env_non_empty(get, "OTEL_TRACE_SAMPLE_RATIO") {
+        None => 1.0,
+        Some(raw) => raw.parse::<f64>().map_err(|_| ConfigError::InvalidValue {
+            key: "OTEL_TRACE_SAMPLE_RATIO",
+            reason: format!("invalid floating-point number '{raw}'"),
+        })?,
+    };
+    Ok(OtelConfig {
+        otlp_endpoint: env_non_empty(get, "OTEL_EXPORTER_OTLP_ENDPOINT"),
+        service_name: env_non_empty(get, "OTEL_SERVICE_NAME"),
+        sample_ratio,
     })
 }

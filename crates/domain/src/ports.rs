@@ -185,6 +185,8 @@ pub trait RefundCaseRepository: Send + Sync {
         customer_line_id: &str,
         since: DateTime<Utc>,
     ) -> Result<u32, DomainError>;
+    /// Counts refund cases currently in the specified lifecycle `status`.
+    async fn count_by_status(&self, status: RefundCaseStatus) -> Result<u64, DomainError>;
 }
 
 /// Persistence port for human-in-the-loop approval tasks.

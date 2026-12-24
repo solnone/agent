@@ -5,7 +5,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::State,
@@ -14,37 +13,10 @@ use axum::{
     routing::get,
 };
 use infrastructure::verify_bearer_secret;
+pub use infrastructure::{PgReadinessProbe, ReadinessProbe};
 use metrics_exporter_prometheus::PrometheusHandle;
-use sea_orm::DatabaseConnection;
 use secrecy::SecretString;
 use serde::Serialize;
-
-/// Backing dependency check used by the worker `/readyz` endpoint.
-#[async_trait]
-pub trait ReadinessProbe: Send + Sync {
-    /// Returns `Ok(())` when backing dependencies are reachable and healthy.
-    async fn check(&self) -> Result<(), String>;
-}
-
-/// PostgreSQL connectivity probe issuing a lightweight `ping`.
-#[derive(Clone)]
-pub struct DbReadinessProbe {
-    db: DatabaseConnection,
-}
-
-impl DbReadinessProbe {
-    /// Wraps a `SeaORM` database pool as a readiness probe.
-    pub const fn new(db: DatabaseConnection) -> Self {
-        Self { db }
-    }
-}
-
-#[async_trait]
-impl ReadinessProbe for DbReadinessProbe {
-    async fn check(&self) -> Result<(), String> {
-        self.db.ping().await.map_err(|err| err.to_string())
-    }
-}
 
 /// Shared state served by the worker probe router.
 #[derive(Clone)]
@@ -145,6 +117,7 @@ async fn metrics(State(state): State<WorkerProbeState>, headers: HeaderMap) -> R
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
     use axum::{
         body::{Body, to_bytes},
         http::Request,

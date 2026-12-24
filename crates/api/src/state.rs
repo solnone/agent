@@ -11,7 +11,7 @@ use domain::{
 };
 use infrastructure::{
     JwtService, NotificationOutboxConfig, NotificationOutboxService, OperationalEndpointsConfig,
-    RefundExecutionService, TrustedProxyCidr,
+    ReadinessProbe, RefundExecutionService, TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -42,6 +42,7 @@ pub struct AppState {
     pub audit_hmac_key: Option<SecretString>,
     pub payment_gateway: Arc<dyn PaymentGateway>,
     pub workflow_dispatcher: Arc<dyn WorkflowDispatcher>,
+    pub db_readiness: Arc<dyn ReadinessProbe>,
     pub jwt_service: JwtService,
     pub token_revocations: Arc<dyn TokenRevocationStore>,
     pub policy: RefundPolicyConfig,
@@ -76,6 +77,7 @@ pub struct InMemoryTestContext {
     pub audit_logs: infrastructure::InMemoryAuditLogRepository,
     pub payment_gateway: infrastructure::MockPaymentGateway,
     pub workflow_dispatcher: crate::workflow_port::RecordingWorkflowDispatcher,
+    pub db_readiness: infrastructure::StubReadinessProbe,
     pub token_revocations: infrastructure::InMemoryTokenRevocationStore,
 }
 
@@ -119,6 +121,7 @@ impl AppState {
         .with_notification_outbox(notification_outbox.clone());
         let payment_gateway = MockPaymentGateway::new();
         let workflow_dispatcher = crate::workflow_port::RecordingWorkflowDispatcher::new();
+        let db_readiness = infrastructure::StubReadinessProbe::ok();
         let token_revocations = InMemoryTokenRevocationStore::new();
         let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
 
@@ -141,6 +144,7 @@ impl AppState {
             audit_hmac_key: None,
             payment_gateway: Arc::new(payment_gateway.clone()),
             workflow_dispatcher: Arc::new(workflow_dispatcher.clone()),
+            db_readiness: Arc::new(db_readiness.clone()),
             jwt_service,
             token_revocations: Arc::new(token_revocations.clone()),
             policy: RefundPolicyConfig::default(),
@@ -173,6 +177,7 @@ impl AppState {
             audit_logs,
             payment_gateway,
             workflow_dispatcher,
+            db_readiness,
             token_revocations,
         })
     }

@@ -280,6 +280,16 @@ impl RefundCaseRepository for PgRefundCaseRepository {
 
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
+
+    async fn count_by_status(&self, status: RefundCaseStatus) -> Result<u64, DomainError> {
+        refund_cases::Entity::find()
+            .filter(refund_cases::Column::Status.eq(status.as_str()))
+            .count(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund case status count failed: {err}"))
+            })
+    }
 }
 
 pub(crate) fn model_to_domain(m: refund_cases::Model) -> Result<RefundCase, DomainError> {

@@ -350,3 +350,42 @@ async fn approvals_queue_supports_limit_and_offset_pagination() {
     assert_eq!(rows[0]["case_no"], expected_case_nos[1]);
     assert_eq!(rows[1]["case_no"], expected_case_nos[2]);
 }
+
+#[tokio::test]
+async fn approval_decision_propagates_request_trace_id_to_workflow_dispatcher() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let case = create_test_refund_case(&ctx, "CASE-TRACE-PROP", "wf-trace-prop", None, 4_500)
+        .await
+        .unwrap();
+    let task = ctx
+        .approvals
+        .create(
+            case.id,
+            UserRole::RefundReviewer,
+            Utc::now() + Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+    let (status, _, headers) = send_json(
+        &router,
+        Method::POST,
+        &format!("/api/v1/approvals/{}/decision", task.id),
+        Some(&reviewer_tok),
+        &[("x-request-id", "trace-human-approve-999")],
+        Some(json!({ "decision": "APPROVE", "note": "verified" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-request-id"], "trace-human-approve-999");
+
+    let dispatched = ctx.workflow_dispatcher.human_decisions();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].trace_id, "trace-human-approve-999");
+}

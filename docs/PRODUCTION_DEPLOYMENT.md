@@ -128,7 +128,16 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --scale wor
 
 `refund-worker` 於 `/metrics`（預設容器內 `0.0.0.0:9091`，須搭配 `METRICS_BEARER_TOKEN`）暴露 `llm_calls_total`、`llm_provider_calls_total`、`llm_call_duration_seconds`、`llm_slow_calls_total`、`llm_provider_failover_total`、`llm_provider_circuit_opened_total`、`llm_provider_circuit_bypass_total` 與 `llm_workflow_fallback_total`。
 
-可直接匯入 [llm-alerts.yml.example](../deploy/prometheus/llm-alerts.yml.example) 至 Prometheus `rule_files`；逾時排查流程與環境變數詳見 [LLM_PROVIDER_TESTING.md](LLM_PROVIDER_TESTING.md)。
+可直接匯入以下監控與儀表板資產：
+
+- [llm-alerts.yml.example](../deploy/prometheus/llm-alerts.yml.example)：LLM 逾時、錯誤率、Token 消耗、Failover 與 Fallback 告警。
+- [ops-alerts.yml.example](../deploy/prometheus/ops-alerts.yml.example)：金流逾時／錯誤率、Notification Outbox `DEAD_LETTER`、HTTP 5xx／延遲、HITL SLA 升級、`FAILED_MANUAL_REVIEW` 積壓、Webhook 濫用與定期稽核鏈巡檢告警。
+- [llm-cost-rules.yml.example](../deploy/prometheus/llm-cost-rules.yml.example)：LLM Token 費用估算 Recording Rules 與異常花費告警（請依各 Provider 最新官方牌價更新單價）。
+- [refund-agent-overview.json](../deploy/grafana/refund-agent-overview.json)：可直接匯入 Grafana 的整合維運與費用儀表板。
+
+`refund-worker` 預設會啟用背景 `AuditChainMonitor`（可由 `AUDIT_MONITOR_ENABLED` / `AUDIT_MONITOR_INTERVAL_SECS` / `AUDIT_MONITOR_MAX_ENTRIES_PER_TICK` 調整），定期增量驗證稽核鏈並更新 `audit_chain_verify_status`、`audit_chain_last_verified_id` 與 `refund_cases_manual_review_backlog`。
+
+如需跨服務分散式追蹤，可設定 `OTEL_EXPORTER_OTLP_ENDPOINT`（OTLP/HTTP，如 `http://otel-collector:4318/v1/traces`）、`OTEL_SERVICE_NAME` 與 `OTEL_TRACE_SAMPLE_RATIO` 啟用 OpenTelemetry 匯出；未設定時維持零額外開銷。逾時排查流程與環境變數詳見 [LLM_PROVIDER_TESTING.md](LLM_PROVIDER_TESTING.md)。
 
 ### 初始管理員 / 審核員帳號建立
 

@@ -4,6 +4,7 @@
 
 pub mod attachment_ingestion;
 pub mod audit;
+pub mod audit_monitor;
 pub mod audit_pii;
 pub mod auth;
 pub mod bootstrap;
@@ -16,6 +17,7 @@ pub mod line;
 pub mod notification_outbox;
 pub mod payment_gateway;
 pub mod rate_limit;
+pub mod readiness;
 pub mod refund_execution;
 pub mod repositories;
 pub mod runtime;
@@ -36,6 +38,7 @@ pub use audit::{
     verify_audit_chain_with_key, verify_audit_log_stream, verify_audit_log_stream_with_key,
     verify_audit_log_window_with_key,
 };
+pub use audit_monitor::{AuditChainMonitor, AuditMonitorCycleOutcome};
 pub use audit_pii::redact_pii_string;
 pub use auth::{
     AuthClaims, DEFAULT_JWT_KEY_ID, JWT_AUDIENCE, JWT_ISSUER, JwtService, MAX_USER_EMAIL_LEN,
@@ -45,17 +48,19 @@ pub use auth::{
 };
 pub use bootstrap::{BootstrapError, CoreInfrastructure};
 pub use config::{
-    AppConfig, AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
-    DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
-    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
-    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
-    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
-    DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS, DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
-    DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
-    MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
-    MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
-    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, NotificationOutboxConfig,
-    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppConfig, AppEnvironment, AttachmentStorageKind, AuditMonitorConfig, ConfigError,
+    DEFAULT_AUDIT_MONITOR_INTERVAL_SECS, DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+    DEFAULT_LLM_CALL_TIMEOUT_SECS, DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS,
+    DEFAULT_LOG_MAX_FILES, DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE, DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS, DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS, DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+    DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
+    LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
+    MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
+    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
+    NotificationOutboxConfig, OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind,
+    TrustedProxyCidr,
 };
 pub use db::{
     DatabaseConnection, build_connect_options, connect_database, connect_database_url,
@@ -80,6 +85,7 @@ pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
 };
 pub use rate_limit::{InMemoryRateLimitStore, PgRateLimitStore};
+pub use readiness::{PgReadinessProbe, ReadinessProbe, StubReadinessProbe};
 pub use refund_execution::{
     ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
     RefundExecutionError, RefundExecutionService,
@@ -99,5 +105,7 @@ pub use storage::{
     S3SignInput, S3SignedHeaders, S3StorageConfig, build_attachment_storage, sign_s3_request,
     validate_storage_key,
 };
-pub use telemetry::{TelemetryError, init_tracing, init_tracing_with_file};
+pub use telemetry::{
+    TelemetryError, TelemetryGuard, init_telemetry, init_tracing, init_tracing_with_file,
+};
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};

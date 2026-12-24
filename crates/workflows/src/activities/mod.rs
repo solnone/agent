@@ -21,7 +21,7 @@ use infrastructure::{
 };
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use tracing::warn;
+use tracing::{Instrument as _, info_span, warn};
 use uuid::Uuid;
 
 use crate::types::{
@@ -64,42 +64,54 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: IngestLineImageInput,
     ) -> Result<IngestLineImageOutput, ActivityError> {
-        let downloaded = match self
-            .line_content_fetcher
-            .fetch_message_content(&input.message_id)
-            .await
-        {
-            Ok(content) => content,
-            Err(DomainError::Validation(reason)) => {
-                return Ok(IngestLineImageOutput::Rejected { reason });
-            }
-            Err(err) => return Err(map_domain_error(err)),
-        };
-
-        let ingestion = AttachmentIngestionService::new(
-            Arc::clone(&self.attachments),
-            Arc::clone(&self.attachment_storage),
-            Arc::clone(&self.audit_logs),
+        let span = info_span!(
+            "activity.ingest_line_image_attachment",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = ?input.case_id,
         );
-        match ingestion
-            .store_or_reuse_image(IngestImageCommand {
-                trace_id: &input.trace_id,
-                event_id: &input.event_id,
-                workflow_id: &input.workflow_id,
-                case_id: input.case_id,
-                customer_line_id: &input.customer_line_id,
-                message_id: &input.message_id,
-                downloaded,
-            })
-            .await
-        {
-            Ok(attachment) => Ok(IngestLineImageOutput::Stored {
-                attachment_id: attachment.id,
-                summary_text: format_image_evidence_summary(&attachment),
-            }),
-            Err(DomainError::Validation(reason)) => Ok(IngestLineImageOutput::Rejected { reason }),
-            Err(err) => Err(map_domain_error(err)),
+        async move {
+            let downloaded = match self
+                .line_content_fetcher
+                .fetch_message_content(&input.message_id)
+                .await
+            {
+                Ok(content) => content,
+                Err(DomainError::Validation(reason)) => {
+                    return Ok(IngestLineImageOutput::Rejected { reason });
+                }
+                Err(err) => return Err(map_domain_error(err)),
+            };
+
+            let ingestion = AttachmentIngestionService::new(
+                Arc::clone(&self.attachments),
+                Arc::clone(&self.attachment_storage),
+                Arc::clone(&self.audit_logs),
+            );
+            match ingestion
+                .store_or_reuse_image(IngestImageCommand {
+                    trace_id: &input.trace_id,
+                    event_id: &input.event_id,
+                    workflow_id: &input.workflow_id,
+                    case_id: input.case_id,
+                    customer_line_id: &input.customer_line_id,
+                    message_id: &input.message_id,
+                    downloaded,
+                })
+                .await
+            {
+                Ok(attachment) => Ok(IngestLineImageOutput::Stored {
+                    attachment_id: attachment.id,
+                    summary_text: format_image_evidence_summary(&attachment),
+                }),
+                Err(DomainError::Validation(reason)) => {
+                    Ok(IngestLineImageOutput::Rejected { reason })
+                }
+                Err(err) => Err(map_domain_error(err)),
+            }
         }
+        .instrument(span)
+        .await
     }
 
     /// Invokes Role 1 (`RefundAgent`) to interpret customer intent with read-only tools.
@@ -109,56 +121,66 @@ impl RefundActivities {
         ctx: ActivityContext,
         input: AnalyzeMessageInput,
     ) -> Result<AnalyzeMessageOutput, ActivityError> {
-        if ctx.is_cancelled() {
-            return Err(ActivityError::cancelled());
-        }
+        let span = info_span!(
+            "activity.analyze_customer_message",
+            workflow_id = ?input.analysis_input.workflow_id,
+            trace_id = %input.analysis_input.trace_id,
+        );
+        async move {
+            if ctx.is_cancelled() {
+                return Err(ActivityError::cancelled());
+            }
 
-        let (progress_tx, mut progress_rx) = tokio::sync::watch::channel(AgentAnalysisProgress {
-            stage: "starting".to_owned(),
-            turn: 0,
-        });
-        let on_progress: AgentProgressCallback = Arc::new(move |progress| {
-            let _ = progress_tx.send(progress);
-        });
+            let (progress_tx, mut progress_rx) =
+                tokio::sync::watch::channel(AgentAnalysisProgress {
+                    stage: "starting".to_owned(),
+                    turn: 0,
+                });
+            let on_progress: AgentProgressCallback = Arc::new(move |progress| {
+                let _ = progress_tx.send(progress);
+            });
 
-        let initial_snapshot = progress_rx.borrow().clone();
-        send_llm_heartbeat(&ctx, initial_snapshot, "initial").await;
+            let initial_snapshot = progress_rx.borrow().clone();
+            send_llm_heartbeat(&ctx, initial_snapshot, "initial").await;
 
-        let analysis_fut = self
-            .agent
-            .analyze_with_progress(input.analysis_input, Some(on_progress));
-        tokio::pin!(analysis_fut);
+            let analysis_fut = self
+                .agent
+                .analyze_with_progress(input.analysis_input, Some(on_progress));
+            tokio::pin!(analysis_fut);
 
-        let mut ticker = tokio::time::interval(LLM_HEARTBEAT_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
+            let mut ticker = tokio::time::interval(LLM_HEARTBEAT_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
 
-        let mut progress_open = true;
-        loop {
-            tokio::select! {
-                biased;
-                () = ctx.cancelled() => {
-                    warn!("analyze_customer_message activity cancelled by Temporal");
-                    return Err(ActivityError::cancelled());
-                }
-                res = &mut analysis_fut => {
-                    let output = res.map_err(map_agent_error)?;
-                    return Ok(AnalyzeMessageOutput { output });
-                }
-                changed = progress_rx.changed(), if progress_open => {
-                    if changed.is_ok() {
-                        let snapshot = progress_rx.borrow_and_update().clone();
-                        send_llm_heartbeat(&ctx, snapshot, "progress").await;
-                    } else {
-                        progress_open = false;
+            let mut progress_open = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = ctx.cancelled() => {
+                        warn!("analyze_customer_message activity cancelled by Temporal");
+                        return Err(ActivityError::cancelled());
                     }
-                }
-                _ = ticker.tick() => {
-                    let snapshot = progress_rx.borrow().clone();
-                    send_llm_heartbeat(&ctx, snapshot, "periodic").await;
+                    res = &mut analysis_fut => {
+                        let output = res.map_err(map_agent_error)?;
+                        return Ok(AnalyzeMessageOutput { output });
+                    }
+                    changed = progress_rx.changed(), if progress_open => {
+                        if changed.is_ok() {
+                            let snapshot = progress_rx.borrow_and_update().clone();
+                            send_llm_heartbeat(&ctx, snapshot, "progress").await;
+                        } else {
+                            progress_open = false;
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let snapshot = progress_rx.borrow().clone();
+                        send_llm_heartbeat(&ctx, snapshot, "periodic").await;
+                    }
                 }
             }
         }
+        .instrument(span)
+        .await
     }
 
     /// Runs deterministic eligibility & risk policy evaluation and persists case/approval records.
@@ -168,7 +190,15 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: EvaluateCaseInput,
     ) -> Result<EvaluateCaseOutput, ActivityError> {
-        evaluation::run_evaluate_and_prepare(&self, &input).await
+        let span = info_span!(
+            "activity.evaluate_eligibility_and_prepare_case",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            order_no = %input.order_no,
+        );
+        evaluation::run_evaluate_and_prepare(&self, &input)
+            .instrument(span)
+            .await
     }
 
     /// Escalates a pending human approval task and case when the SLA deadline elapses.
@@ -178,7 +208,15 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: EscalateApprovalInput,
     ) -> Result<(), ActivityError> {
-        evaluation::run_escalate_approval(&self, &input).await
+        let span = info_span!(
+            "activity.escalate_approval_task",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+        );
+        evaluation::run_escalate_approval(&self, &input)
+            .instrument(span)
+            .await
     }
 
     /// Persists a validated human decision on the task/case idempotently.
@@ -188,7 +226,16 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: ApplyHumanDecisionInput,
     ) -> Result<(), ActivityError> {
-        evaluation::run_apply_human_decision(&self, &input).await
+        let span = info_span!(
+            "activity.apply_human_decision",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+            decision = input.decision.as_str(),
+        );
+        evaluation::run_apply_human_decision(&self, &input)
+            .instrument(span)
+            .await
     }
 
     /// Executes a two-phase payment refund; returns `TimeoutUnknown` instead of throwing so workflow reconciles first.
@@ -198,7 +245,16 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: ExecuteRefundActivityInput,
     ) -> Result<ExecuteRefundActivityOutput, ActivityError> {
-        payment::run_execute_refund_payment(&self, &input).await
+        let span = info_span!(
+            "activity.execute_refund_payment",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+            order_no = %input.order_no,
+        );
+        payment::run_execute_refund_payment(&self, &input)
+            .instrument(span)
+            .await
     }
 
     /// Queries the payment gateway by `provider_idempotency_key` after an uncertain timeout.
@@ -208,7 +264,16 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: ReconcileRefundActivityInput,
     ) -> Result<ReconcileRefundActivityOutput, ActivityError> {
-        payment::run_reconcile_refund_payment(&self, &input).await
+        let span = info_span!(
+            "activity.reconcile_refund_payment",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+            order_no = %input.order_no,
+        );
+        payment::run_reconcile_refund_payment(&self, &input)
+            .instrument(span)
+            .await
     }
 
     /// Sends a `LINE` reply (or falls back to push notification) to the customer.
@@ -221,51 +286,61 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: NotifyCustomerInput,
     ) -> Result<(), ActivityError> {
-        let Some(meta) = input.outbox else {
-            return send_line_ephemeral(
-                self.line_notifier.as_ref(),
-                input.reply_token.as_deref(),
-                &input.customer_line_id,
-                &input.message,
-            )
-            .await;
-        };
-
-        let outbox_service = NotificationOutboxService::new(
-            Arc::clone(&self.notification_outbox),
-            Arc::clone(&self.line_notifier),
-            Arc::clone(&self.audit_logs),
-            format!("temporal-notify-activity-{}", Uuid::now_v7()),
-            self.notification_config,
+        let span = info_span!(
+            "activity.notify_line_customer",
+            workflow_id = ?input.outbox.as_ref().map(|m| m.workflow_id.as_str()),
+            trace_id = ?input.outbox.as_ref().map(|m| m.trace_id.as_str()),
+            case_id = ?input.outbox.as_ref().and_then(|m| m.case_id),
         );
-        let new_entry = NewNotificationOutbox {
-            dedupe_key: meta.dedupe_key,
-            case_id: meta.case_id,
-            workflow_id: Some(meta.workflow_id),
-            trace_id: meta.trace_id,
-            channel: NotificationChannel::Line,
-            event_kind: meta.event_kind,
-            recipient_id: input.customer_line_id,
-            message: input.message,
-            max_attempts: self.notification_config.max_attempts,
-            next_attempt_at: Utc::now(),
-        };
+        async move {
+            let Some(meta) = input.outbox else {
+                return send_line_ephemeral(
+                    self.line_notifier.as_ref(),
+                    input.reply_token.as_deref(),
+                    &input.customer_line_id,
+                    &input.message,
+                )
+                .await;
+            };
 
-        match outbox_service
-            .enqueue_and_deliver_now(new_entry, input.reply_token.as_deref(), true)
-            .await
-            .map_err(map_domain_error)?
-        {
-            DeliveryAttemptResult::Sent(_)
-            | DeliveryAttemptResult::AlreadySent(_)
-            | DeliveryAttemptResult::Deferred(_) => Ok(()),
-            DeliveryAttemptResult::FailedRetryable { error, .. } => Err(ActivityError::from(
-                anyhow::anyhow!("durable LINE notification failed transiently: {error}"),
-            )),
-            DeliveryAttemptResult::DeadLettered { error, .. } => Err(non_retryable(format!(
-                "durable LINE notification dead-lettered: {error}"
-            ))),
+            let outbox_service = NotificationOutboxService::new(
+                Arc::clone(&self.notification_outbox),
+                Arc::clone(&self.line_notifier),
+                Arc::clone(&self.audit_logs),
+                format!("temporal-notify-activity-{}", Uuid::now_v7()),
+                self.notification_config,
+            );
+            let new_entry = NewNotificationOutbox {
+                dedupe_key: meta.dedupe_key,
+                case_id: meta.case_id,
+                workflow_id: Some(meta.workflow_id),
+                trace_id: meta.trace_id,
+                channel: NotificationChannel::Line,
+                event_kind: meta.event_kind,
+                recipient_id: input.customer_line_id,
+                message: input.message,
+                max_attempts: self.notification_config.max_attempts,
+                next_attempt_at: Utc::now(),
+            };
+
+            match outbox_service
+                .enqueue_and_deliver_now(new_entry, input.reply_token.as_deref(), true)
+                .await
+                .map_err(map_domain_error)?
+            {
+                DeliveryAttemptResult::Sent(_)
+                | DeliveryAttemptResult::AlreadySent(_)
+                | DeliveryAttemptResult::Deferred(_) => Ok(()),
+                DeliveryAttemptResult::FailedRetryable { error, .. } => Err(ActivityError::from(
+                    anyhow::anyhow!("durable LINE notification failed transiently: {error}"),
+                )),
+                DeliveryAttemptResult::DeadLettered { error, .. } => Err(non_retryable(format!(
+                    "durable LINE notification dead-lettered: {error}"
+                ))),
+            }
         }
+        .instrument(span)
+        .await
     }
 
     /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
@@ -275,37 +350,47 @@ impl RefundActivities {
         _ctx: ActivityContext,
         input: MarkCaseTerminalInput,
     ) -> Result<(), ActivityError> {
-        let case = load_case(&self.cases, input.case_id).await?;
-        if case.status == input.target_status {
-            return Ok(());
-        }
-        if !case.status.can_transition_to(input.target_status) {
-            warn!(
-                case_id = %case.id,
-                from = %case.status,
-                to = %input.target_status,
-                "skipping disallowed terminal case transition"
-            );
-            return Ok(());
-        }
-        let updated = self
-            .cases
-            .update_status_optimistic(case.id, case.version, input.target_status, None)
-            .await
-            .map_err(map_domain_error)?;
+        let span = info_span!(
+            "activity.mark_case_terminal",
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+            target_status = input.target_status.as_str(),
+        );
+        async move {
+            let case = load_case(&self.cases, input.case_id).await?;
+            if case.status == input.target_status {
+                return Ok(());
+            }
+            if !case.status.can_transition_to(input.target_status) {
+                warn!(
+                    case_id = %case.id,
+                    from = %case.status,
+                    to = %input.target_status,
+                    "skipping disallowed terminal case transition"
+                );
+                return Ok(());
+            }
+            let updated = self
+                .cases
+                .update_status_optimistic(case.id, case.version, input.target_status, None)
+                .await
+                .map_err(map_domain_error)?;
 
-        append_case_audit(
-            &self.audit_logs,
-            &input.trace_id,
-            &updated,
-            "CASE_MARKED_TERMINAL",
-            serde_json::json!({
-                "target_status": input.target_status.as_str(),
-                "reason": input.reason,
-            }),
-        )
-        .await;
-        Ok(())
+            append_case_audit(
+                &self.audit_logs,
+                &input.trace_id,
+                &updated,
+                "CASE_MARKED_TERMINAL",
+                serde_json::json!({
+                    "target_status": input.target_status.as_str(),
+                    "reason": input.reason,
+                }),
+            )
+            .await;
+            Ok(())
+        }
+        .instrument(span)
+        .await
     }
 }
 

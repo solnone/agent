@@ -297,6 +297,7 @@ async fn process_approval_decision(
         .workflow_dispatcher
         .dispatch_human_decision(
             &case.workflow_id,
+            trace_id,
             task.id,
             user.sub,
             req.decision,

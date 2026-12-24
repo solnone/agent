@@ -705,9 +705,15 @@ async fn wait_and_apply_human_decision(
     let (decision, apply_input) = ctx
         .state_mut(|s| {
             let d = s.pending_decision.take()?;
+            let trace_id = d
+                .trace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| s.trace_id.clone(), str::to_owned);
             let inp = ApplyHumanDecisionInput {
                 workflow_id: s.workflow_id.clone(),
-                trace_id: s.trace_id.clone(),
+                trace_id,
                 case_id: eval.case_id,
                 approval_task_id: d.task_id,
                 actor_id: d.actor_id,

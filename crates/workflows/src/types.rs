@@ -36,6 +36,9 @@ pub struct HumanDecisionUpdate {
     pub actor_id: Uuid,
     pub decision: ApprovalDecisionKind,
     pub note: Option<String>,
+    /// Correlation trace ID propagated from the approving HTTP request.
+    #[serde(default)]
+    pub trace_id: Option<String>,
 }
 
 /// Synchronous acknowledgment returned to the caller of `submit_human_decision`.
@@ -254,5 +257,33 @@ mod tests {
         assert_eq!(parsed.escalated_approval_timeout_secs, 86_400);
         assert_eq!(parsed.max_request_info_rounds, 5);
         assert_eq!(parsed.approval_sla_secs, 200);
+    }
+
+    #[test]
+    fn human_decision_update_defaults_trace_id_for_legacy_json() {
+        let task_id = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let legacy = serde_json::json!({
+            "task_id": task_id,
+            "actor_id": actor_id,
+            "decision": "APPROVE",
+            "note": "legacy"
+        });
+        let decoded: HumanDecisionUpdate = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.trace_id, None);
+        assert_eq!(decoded.task_id, task_id);
+
+        let with_trace = serde_json::json!({
+            "task_id": task_id,
+            "actor_id": actor_id,
+            "decision": "APPROVE",
+            "note": "traced",
+            "trace_id": "req-approval-trace-42"
+        });
+        let decoded_traced: HumanDecisionUpdate = serde_json::from_value(with_trace).unwrap();
+        assert_eq!(
+            decoded_traced.trace_id.as_deref(),
+            Some("req-approval-trace-42")
+        );
     }
 }

@@ -64,6 +64,7 @@ pub trait WorkflowDispatcher: Send + Sync {
     async fn dispatch_human_decision(
         &self,
         workflow_id: &str,
+        trace_id: &str,
         task_id: Uuid,
         actor_id: Uuid,
         decision: ApprovalDecisionKind,
@@ -196,6 +197,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
     async fn dispatch_human_decision(
         &self,
         workflow_id: &str,
+        trace_id: &str,
         task_id: Uuid,
         actor_id: Uuid,
         decision: ApprovalDecisionKind,
@@ -216,6 +218,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             actor_id,
             decision,
             note: note.map(str::to_owned),
+            trace_id: Some(trace_id.to_owned()),
         };
 
         handle
@@ -293,6 +296,7 @@ pub struct DispatchedLineMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchedHumanDecision {
     pub workflow_id: String,
+    pub trace_id: String,
     pub task_id: Uuid,
     pub actor_id: Uuid,
     pub decision: ApprovalDecisionKind,
@@ -413,6 +417,7 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
     async fn dispatch_human_decision(
         &self,
         workflow_id: &str,
+        trace_id: &str,
         task_id: Uuid,
         actor_id: Uuid,
         decision: ApprovalDecisionKind,
@@ -423,6 +428,7 @@ impl WorkflowDispatcher for RecordingWorkflowDispatcher {
         })?;
         guard.push(DispatchedHumanDecision {
             workflow_id: workflow_id.to_owned(),
+            trace_id: trace_id.to_owned(),
             task_id,
             actor_id,
             decision,

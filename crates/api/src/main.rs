@@ -15,8 +15,8 @@ use domain::{
 };
 use infrastructure::{
     AppConfig, AttachmentIngestionService, CoreInfrastructure, JwtService, PgCustomerSessionLock,
-    PgIdempotencyStore, PgRateLimitStore, PgTokenRevocationStore, connect_database,
-    connect_session_lock_database, init_tracing_with_file, shutdown_signal,
+    PgIdempotencyStore, PgRateLimitStore, PgReadinessProbe, PgTokenRevocationStore,
+    connect_database, connect_session_lock_database, init_telemetry, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -73,9 +73,13 @@ async fn run_migrate_cli(args: Vec<String>) -> anyhow::Result<()> {
         MigrateCliAction::Run => {
             let config =
                 AppConfig::from_env().context("failed to load application configuration")?;
-            let _log_guard =
-                init_tracing_with_file(config.log_format, "refund-migrate", &config.log_file)
-                    .context("failed to initialize migration logging")?;
+            let _log_guard = init_telemetry(
+                config.log_format,
+                "refund-migrate",
+                &config.log_file,
+                &config.otel,
+            )
+            .context("failed to initialize migration telemetry")?;
             let db = connect_database(&config)
                 .await
                 .context("failed to connect to PostgreSQL")?;
@@ -104,8 +108,13 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let config = AppConfig::from_env().context("failed to load application configuration")?;
-    let _log_guard = init_tracing_with_file(config.log_format, "refund-api", &config.log_file)
-        .context("failed to initialize application logging")?;
+    let _telemetry_guard = init_telemetry(
+        config.log_format,
+        "refund-api",
+        &config.log_file,
+        &config.otel,
+    )
+    .context("failed to initialize application telemetry")?;
 
     let metrics_handle = PrometheusBuilder::new()
         .install_recorder()
@@ -222,10 +231,15 @@ async fn build_app_state(
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
     let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
-        PgCustomerSessionLock::new(session_lock_db)
+        PgCustomerSessionLock::new(session_lock_db.clone())
             .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
     );
-    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db));
+    let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
+    let db_readiness: Arc<dyn infrastructure::ReadinessProbe> =
+        Arc::new(PgReadinessProbe::with_pools([
+            ("main", db),
+            ("session_lock", session_lock_db),
+        ]));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let webhook_rate_limiter =
         CustomerWebhookRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
@@ -249,6 +263,7 @@ async fn build_app_state(
         audit_hmac_key: config.audit_hmac_key,
         payment_gateway: infra.payment_gateway,
         workflow_dispatcher,
+        db_readiness,
         jwt_service,
         token_revocations: Arc::clone(&token_revocations),
         policy: config.refund_policy,

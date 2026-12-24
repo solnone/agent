@@ -10,8 +10,8 @@ use std::sync::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AppConfig, CoreInfrastructure, NotificationOutboxService, connect_database,
-    init_tracing_with_file, wait_for_shutdown_signal,
+    AppConfig, AuditChainMonitor, CoreInfrastructure, NotificationOutboxService, connect_database,
+    init_telemetry, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use migration::run_locked_migrations;
@@ -21,13 +21,18 @@ use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
-use probes::{DbReadinessProbe, WorkerProbeState, build_worker_probe_router};
+use probes::{PgReadinessProbe, WorkerProbeState, build_worker_probe_router};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = AppConfig::from_env().context("failed to load worker configuration")?;
-    let _log_guard = init_tracing_with_file(config.log_format, "refund-worker", &config.log_file)
-        .context("failed to initialize worker logging")?;
+    let _telemetry_guard = init_telemetry(
+        config.log_format,
+        "refund-worker",
+        &config.log_file,
+        &config.otel,
+    )
+    .context("failed to initialize worker telemetry")?;
 
     let metrics_handle = PrometheusBuilder::new()
         .install_recorder()
@@ -35,28 +40,10 @@ async fn main() -> anyhow::Result<()> {
 
     let (db, activities) = init_activities(&config).await?;
 
-    let relay_service = Arc::new(NotificationOutboxService::new(
-        Arc::clone(&activities.notification_outbox),
-        Arc::clone(&activities.line_notifier),
-        Arc::clone(&activities.audit_logs),
-        format!("worker-outbox-relay-{}", uuid::Uuid::now_v7()),
-        config.notification_outbox,
-    ));
-
     let ready = Arc::new(AtomicBool::new(false));
     let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
-    let relay_task = if config.notification_outbox.enabled {
-        info!(
-            poll_interval_secs = config.notification_outbox.poll_interval_secs,
-            batch_size = config.notification_outbox.batch_size,
-            max_attempts = config.notification_outbox.max_attempts,
-            "starting worker notification outbox relay loop"
-        );
-        Some(relay_service.spawn_relay_loop(probe_shutdown_rx.clone()))
-    } else {
-        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping worker notification outbox relay");
-        None
-    };
+    let (relay_task, audit_monitor_task) =
+        spawn_background_tasks(&config, &activities, &probe_shutdown_rx);
     let probe_task = spawn_probe_server(
         config.worker_metrics_bind_addr.as_deref(),
         Arc::clone(&ready),
@@ -121,6 +108,9 @@ async fn main() -> anyhow::Result<()> {
     if let Some(handle) = relay_task {
         let _ = handle.await;
     }
+    if let Some(handle) = audit_monitor_task {
+        let _ = handle.await;
+    }
     if let Some(handle) = probe_task {
         let _ = handle.await;
     }
@@ -128,6 +118,59 @@ async fn main() -> anyhow::Result<()> {
     run_res?;
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+type BackgroundTasks = (
+    Option<tokio::task::JoinHandle<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+);
+
+fn spawn_background_tasks(
+    config: &AppConfig,
+    activities: &RefundActivities,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> BackgroundTasks {
+    let relay_task = if config.notification_outbox.enabled {
+        let relay_service = Arc::new(NotificationOutboxService::new(
+            Arc::clone(&activities.notification_outbox),
+            Arc::clone(&activities.line_notifier),
+            Arc::clone(&activities.audit_logs),
+            format!("worker-outbox-relay-{}", uuid::Uuid::now_v7()),
+            config.notification_outbox,
+        ));
+        info!(
+            poll_interval_secs = config.notification_outbox.poll_interval_secs,
+            batch_size = config.notification_outbox.batch_size,
+            max_attempts = config.notification_outbox.max_attempts,
+            "starting worker notification outbox relay loop"
+        );
+        Some(relay_service.spawn_relay_loop(shutdown_rx.clone()))
+    } else {
+        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping worker notification outbox relay");
+        None
+    };
+
+    let audit_monitor_task = if config.audit_monitor.enabled {
+        info!(
+            interval_secs = config.audit_monitor.interval_secs,
+            max_entries_per_tick = config.audit_monitor.max_entries_per_tick,
+            "starting periodic audit chain integrity monitor"
+        );
+        Some(
+            AuditChainMonitor::new(
+                Arc::clone(&activities.audit_logs),
+                config.audit_hmac_key.clone(),
+                config.audit_monitor,
+            )
+            .with_case_backlog(Arc::clone(&activities.cases))
+            .spawn_loop(shutdown_rx.clone()),
+        )
+    } else {
+        info!("AUDIT_MONITOR_ENABLED=false; skipping periodic audit chain monitor");
+        None
+    };
+
+    (relay_task, audit_monitor_task)
 }
 
 async fn spawn_probe_server(
@@ -148,7 +191,7 @@ async fn spawn_probe_server(
         .with_context(|| format!("failed to bind worker probe listener on {addr}"))?;
     let app = build_worker_probe_router(WorkerProbeState {
         ready,
-        readiness: Arc::new(DbReadinessProbe::new(db)),
+        readiness: Arc::new(PgReadinessProbe::single(db)),
         metrics_handle,
         metrics_bearer_token,
     });

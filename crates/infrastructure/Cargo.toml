@@ -15,10 +15,14 @@ base64.workspace = true
 chrono.workspace = true
 domain.workspace = true
 dotenvy.workspace = true
+futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
 metrics.workspace = true
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
 reqwest.workspace = true
 sea-orm.workspace = true
 secrecy.workspace = true
@@ -30,11 +34,13 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-appender.workspace = true
+tracing-opentelemetry.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
+metrics-exporter-prometheus.workspace = true
 migration.workspace = true
 
 [[bench]]

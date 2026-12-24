@@ -102,6 +102,8 @@ pub(super) async fn run_escalate_approval(
             .await
             .map_err(map_domain_error)?;
 
+        metrics::counter!("approval_sla_escalations_total").increment(1);
+
         append_case_audit(
             &act.audit_logs,
             &input.trace_id,

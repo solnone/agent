@@ -1,0 +1,381 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus datasource scraping refund-api and refund-worker /metrics",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "annotations": {
+    "list": []
+  },
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "id": 100,
+      "panels": [],
+      "title": "HTTP API & Webhook Abuse",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 1 },
+      "id": 1,
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(http_requests_total[5m]))",
+          "legendFormat": "HTTP {{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Request Rate by Status",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 1 },
+      "id": 2,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, path) (rate(http_request_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{path}}",
+          "refId": "A"
+        }
+      ],
+      "title": "HTTP Request Latency (P95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 1 },
+      "id": 3,
+      "targets": [
+        {
+          "expr": "increase(line_webhook_rate_limited_total[5m])",
+          "legendFormat": "Rate Limited (5m)",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(line_webhook_session_capped_total[5m])",
+          "legendFormat": "Session Capped (5m)",
+          "refId": "B"
+        }
+      ],
+      "title": "LINE Webhook Abuse Controls",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 8 },
+      "id": 200,
+      "panels": [],
+      "title": "Payment Gateway, Refund Execution & HITL",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 9 },
+      "id": 4,
+      "targets": [
+        {
+          "expr": "sum by (operation, outcome) (rate(payment_gateway_requests_total[5m]))",
+          "legendFormat": "{{operation}} / {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Payment Gateway Requests by Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 9 },
+      "id": 5,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(payment_gateway_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{operation}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Payment Gateway Latency (P95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 4, "x": 16, "y": 9 },
+      "id": 6,
+      "targets": [
+        {
+          "expr": "max(refund_cases_manual_review_backlog)",
+          "legendFormat": "Backlog",
+          "refId": "A"
+        }
+      ],
+      "title": "Manual Review Backlog",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 4, "x": 20, "y": 9 },
+      "id": 7,
+      "targets": [
+        {
+          "expr": "sum(increase(approval_sla_escalations_total[1h]))",
+          "legendFormat": "Escalations (1h)",
+          "refId": "A"
+        }
+      ],
+      "title": "HITL SLA Escalations (1h)",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 16 },
+      "id": 300,
+      "panels": [],
+      "title": "Notification Outbox & Audit Chain Integrity",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 17 },
+      "id": 8,
+      "targets": [
+        {
+          "expr": "max by (status) (notification_outbox_queue_depth)",
+          "legendFormat": "{{status}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Notification Outbox Queue Depth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 17 },
+      "id": 9,
+      "targets": [
+        {
+          "expr": "sum by (outcome) (increase(notification_outbox_deliveries_total[15m]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Outbox Delivery Outcomes (15m)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "options": { "0": { "color": "red", "text": "TAMPERED" }, "1": { "color": "green", "text": "VALID" } }, "type": "value" }
+          ]
+        },
+        "overrides": []
+      },
+      "gridPos": { "h": 7, "w": 4, "x": 16, "y": 17 },
+      "id": 10,
+      "targets": [
+        {
+          "expr": "min(audit_chain_verify_status)",
+          "legendFormat": "Status",
+          "refId": "A"
+        }
+      ],
+      "title": "Audit Chain Status",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "none" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 4, "x": 20, "y": 17 },
+      "id": 11,
+      "targets": [
+        {
+          "expr": "max(audit_chain_last_verified_id)",
+          "legendFormat": "Last ID",
+          "refId": "A"
+        }
+      ],
+      "title": "Audit Last Verified ID",
+      "type": "stat"
+    },
+    {
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "id": 400,
+      "panels": [],
+      "title": "LLM Reliability, Tokens & Estimated Cost (Phase 2)",
+      "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "reqps" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 6, "x": 0, "y": 25 },
+      "id": 12,
+      "targets": [
+        {
+          "expr": "sum by (stage, outcome) (rate(llm_calls_total[5m]))",
+          "legendFormat": "{{stage}} / {{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Call Rate by Stage & Outcome",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 6, "x": 6, "y": 25 },
+      "id": 13,
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.95, sum by (le, stage) (rate(llm_call_duration_seconds_bucket[5m])))",
+          "legendFormat": "P95 {{stage}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Latency (P95)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 6, "x": 12, "y": 25 },
+      "id": 14,
+      "targets": [
+        {
+          "expr": "sum by (provider, model, token_type) (rate(llm_tokens_total[5m]))",
+          "legendFormat": "{{provider}}/{{model}} {{token_type}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Token Burn Rate",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD" }, "overrides": [] },
+      "gridPos": { "h": 7, "w": 6, "x": 18, "y": 25 },
+      "id": 15,
+      "targets": [
+        {
+          "expr": "refund_agent:llm_estimated_cost_usd:increase24h",
+          "legendFormat": "{{provider}}/{{model}} (24h)",
+          "refId": "A"
+        }
+      ],
+      "title": "Estimated LLM Cost (24h USD)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "currencyUSD", "decimals": 4 }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 0, "y": 32 },
+      "id": 16,
+      "targets": [
+        {
+          "expr": "refund_agent:llm_estimated_cost_per_call_usd:avg1h",
+          "legendFormat": "Avg USD / Call",
+          "refId": "A"
+        }
+      ],
+      "title": "Estimated Cost per Primary LLM Call (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 6, "y": 32 },
+      "id": 17,
+      "targets": [
+        {
+          "expr": "sum by (primary, fallback) (increase(llm_provider_failover_total[1h]))",
+          "legendFormat": "{{primary}} -> {{fallback}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Failover Count (1h)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 12, "y": 32 },
+      "id": 18,
+      "targets": [
+        {
+          "expr": "sum by (primary) (increase(llm_provider_circuit_opened_total[1h]))",
+          "legendFormat": "Opened {{primary}}",
+          "refId": "A"
+        }
+      ],
+      "title": "LLM Circuit Breaker Opens (1h)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "fieldConfig": { "defaults": { "unit": "short" }, "overrides": [] },
+      "gridPos": { "h": 6, "w": 6, "x": 18, "y": 32 },
+      "id": 19,
+      "targets": [
+        {
+          "expr": "sum by (outcome) (increase(refund_execution_total[1h]))",
+          "legendFormat": "Exec {{outcome}}",
+          "refId": "A"
+        },
+        {
+          "expr": "sum by (outcome) (increase(refund_reconcile_total[1h]))",
+          "legendFormat": "Reconcile {{outcome}}",
+          "refId": "B"
+        }
+      ],
+      "title": "Refund Executions & Reconciliations (1h)",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": ["refund-agent", "operations", "llm-cost"],
+  "templating": {
+    "list": [
+      {
+        "current": {},
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": { "from": "now-6h", "to": "now" },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "Refund Agent Operations & LLM Cost Overview",
+  "uid": "refund-agent-overview",
+  "version": 1
+}

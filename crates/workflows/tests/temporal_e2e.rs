@@ -75,6 +75,7 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
                     actor_id: Uuid::new_v4(),
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("logistics intercepted parcel".to_owned()),
+                    trace_id: None,
                 },
                 WorkflowExecuteUpdateOptions::builder()
                     .update_id(format!("approve-{task_id}"))
@@ -160,6 +161,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
                     actor_id: Uuid::new_v4(),
                     decision: ApprovalDecisionKind::Approve,
                     note: None,
+                    trace_id: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -175,6 +177,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
                     actor_id: Uuid::new_v4(),
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("approved after SLA escalation".to_owned()),
+                    trace_id: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -280,6 +283,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
                     actor_id: Uuid::new_v4(),
                     decision: ApprovalDecisionKind::RequestInfo,
                     note: Some("請補充物流追蹤單號或收件狀況".to_owned()),
+                    trace_id: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -324,6 +328,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
                     actor_id: Uuid::new_v4(),
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("confirmed parcel refused".to_owned()),
+                    trace_id: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )

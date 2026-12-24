@@ -1445,5 +1445,11 @@ async fn verify_gc_purges(
     assert!(orphans.iter().any(|a| a.id == orphan.id));
     assert!(att_repo.delete_unlinked_by_id(orphan.id).await?);
     assert!(!att_repo.delete_unlinked_by_id(orphan.id).await?);
+
+    let case_repo = PgRefundCaseRepository::new(db.clone());
+    let _ = case_repo.count_by_status(case.status).await?;
+    let _ = case_repo
+        .count_by_status(RefundCaseStatus::FailedManualReview)
+        .await?;
     Ok(())
 }

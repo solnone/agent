@@ -189,4 +189,10 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
             .count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }
+
+    async fn count_by_status(&self, status: RefundCaseStatus) -> Result<u64, DomainError> {
+        let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
+        let count = guard.values().filter(|c| c.status == status).count();
+        Ok(u64::try_from(count).unwrap_or(u64::MAX))
+    }
 }

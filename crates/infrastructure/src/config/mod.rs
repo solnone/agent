@@ -14,24 +14,27 @@ use secrecy::SecretString;
 
 use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
-    parse_bool_env, parse_cors_origins, parse_db_pool_config, parse_jwt_previous_secrets,
-    parse_llm_provider, parse_llm_tuning, parse_log_file_config, parse_log_format,
-    parse_notification_outbox_config, parse_operational_endpoints, parse_payment_gateway_provider,
-    parse_refund_policy, parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
+    parse_audit_monitor_config, parse_bool_env, parse_cors_origins, parse_db_pool_config,
+    parse_jwt_previous_secrets, parse_llm_provider, parse_llm_tuning, parse_log_file_config,
+    parse_log_format, parse_notification_outbox_config, parse_operational_endpoints,
+    parse_otel_config, parse_payment_gateway_provider, parse_refund_policy,
+    parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
     parse_workflow_timings,
 };
 pub use types::{
-    AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
-    DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS, DEFAULT_LOG_MAX_FILES,
-    DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
-    DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
-    DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
-    DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS, DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
-    DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
-    MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
-    MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
-    MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, NotificationOutboxConfig,
-    OperationalEndpointsConfig, PaymentGatewayKind, TrustedProxyCidr,
+    AppEnvironment, AttachmentStorageKind, AuditMonitorConfig, ConfigError,
+    DEFAULT_AUDIT_MONITOR_INTERVAL_SECS, DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+    DEFAULT_LLM_CALL_TIMEOUT_SECS, DEFAULT_LLM_MAX_HISTORY_TURNS, DEFAULT_LLM_MAX_TURN_CHARS,
+    DEFAULT_LOG_MAX_FILES, DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE, DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS, DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS, DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+    DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
+    LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
+    MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
+    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
+    NotificationOutboxConfig, OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind,
+    TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
@@ -81,6 +84,7 @@ pub struct AppConfig {
     pub attachment_s3_secret_access_key: Option<SecretString>,
     pub audit_chain_shards: u16,
     pub audit_hmac_key: Option<SecretString>,
+    pub audit_monitor: AuditMonitorConfig,
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
@@ -90,6 +94,7 @@ pub struct AppConfig {
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub log_format: LogFormat,
     pub log_file: LogFileConfig,
+    pub otel: OtelConfig,
 }
 
 impl AppConfig {
@@ -184,6 +189,7 @@ impl AppConfig {
                 .map(SecretString::from),
             audit_chain_shards: parse_u16_env(&get, "AUDIT_CHAIN_SHARDS", 1)?,
             audit_hmac_key: env_non_empty(&get, "AUDIT_HMAC_KEY").map(SecretString::from),
+            audit_monitor: parse_audit_monitor_config(&get)?,
             enable_line_simulator: parse_bool_env(
                 &get,
                 "ENABLE_LINE_SIMULATOR",
@@ -197,6 +203,7 @@ impl AppConfig {
             trusted_proxy_cidrs: parse_trusted_proxy_cidrs(&get)?,
             log_format: parse_log_format(&get)?,
             log_file: parse_log_file_config(&get)?,
+            otel: parse_otel_config(&get)?,
         };
         config.validate()?;
         Ok(config)

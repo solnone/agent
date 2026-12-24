@@ -51,7 +51,7 @@ pub async fn readyz(
     State(state): State<AppState>,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<ReadyResponse>, ApiError> {
-    if let Err(err) = state.audit_logs.list_all_ordered(1).await {
+    if let Err(err) = state.db_readiness.check().await {
         tracing::error!(%trace_id, error = %err, "readiness probe database check failed");
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

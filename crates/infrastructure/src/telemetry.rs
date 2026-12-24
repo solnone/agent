@@ -1,7 +1,13 @@
-//! Structured logging and tracing initialization with optional rotating log files.
+//! Structured logging, rotating log files, and optional OpenTelemetry OTLP tracing initialization.
 
 use std::fs;
 
+use opentelemetry::trace::TracerProvider as _;
+use opentelemetry_otlp::WithExportConfig as _;
+use opentelemetry_sdk::{
+    Resource,
+    trace::{Sampler, SdkTracerProvider},
+};
 use thiserror::Error;
 use tracing_appender::{
     non_blocking::{NonBlocking, WorkerGuard},
@@ -9,9 +15,9 @@ use tracing_appender::{
 };
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
-use crate::config::{LogFileConfig, LogFormat, LogRotation};
+use crate::config::{LogFileConfig, LogFormat, LogRotation, OtelConfig};
 
-/// Errors encountered while initializing rotating file logging.
+/// Errors encountered while initializing rotating file logging or OpenTelemetry export.
 #[derive(Debug, Error)]
 pub enum TelemetryError {
     /// Configured log file prefix is empty or contains path separators.
@@ -35,13 +41,38 @@ pub enum TelemetryError {
         #[source]
         source: InitError,
     },
+
+    /// Failed to initialize the OpenTelemetry OTLP exporter or tracer provider.
+    #[error("failed to initialize OpenTelemetry tracing: {0}")]
+    OtelInit(String),
+}
+
+/// Lifetime guard flushing buffered file logs and OpenTelemetry spans on process shutdown.
+pub struct TelemetryGuard {
+    _file_guard: Option<WorkerGuard>,
+    tracer_provider: Option<SdkTracerProvider>,
+}
+
+impl TelemetryGuard {
+    /// Returns `true` when an OpenTelemetry OTLP tracer provider was installed and active.
+    pub const fn otel_enabled(&self) -> bool {
+        self.tracer_provider.is_some()
+    }
+}
+
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = self.tracer_provider.take() {
+            let _ = provider.shutdown();
+        }
+    }
 }
 
 /// Initializes global `tracing` subscriber using `RUST_LOG` and the configured format (stdout only).
 ///
 /// Safe to invoke more than once across tests; subsequent calls become no-ops.
 pub fn init_tracing(format: LogFormat) {
-    let _ = install_subscriber(format, None);
+    let _ = install_subscriber(format, None, None);
 }
 
 /// Initializes global `tracing` subscriber outputting to stdout and optionally to a rotating file.
@@ -54,22 +85,113 @@ pub fn init_tracing_with_file(
     file_prefix: &str,
     file_config: &LogFileConfig,
 ) -> Result<Option<WorkerGuard>, TelemetryError> {
+    let Some((non_blocking, guard)) = prepare_file_writer(file_prefix, file_config)? else {
+        init_tracing(format);
+        return Ok(None);
+    };
+    let installed = install_subscriber(format, Some(non_blocking), None);
+    Ok(installed.then_some(guard))
+}
+
+/// Initializes structured stdout logging, optional rotating log file output, and optional
+/// OpenTelemetry OTLP trace export.
+///
+/// Keep the returned [`TelemetryGuard`] alive for the duration of `main()` so buffered logs and
+/// pending trace spans are flushed cleanly on shutdown.
+pub fn init_telemetry(
+    format: LogFormat,
+    default_service_name: &str,
+    file_config: &LogFileConfig,
+    otel_config: &OtelConfig,
+) -> Result<TelemetryGuard, TelemetryError> {
+    let file_writer_pair = prepare_file_writer(default_service_name, file_config)?;
+    let (file_writer, file_guard) = match file_writer_pair {
+        Some((writer, guard)) => (Some(writer), Some(guard)),
+        None => (None, None),
+    };
+
+    let service_name = otel_config
+        .service_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_service_name);
+
+    let tracer_provider = match otel_config
+        .otlp_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(endpoint) => Some(build_tracer_provider(
+            endpoint,
+            service_name,
+            otel_config.sample_ratio,
+        )?),
+        None => None,
+    };
+
+    let otel_layer = tracer_provider.as_ref().map(|provider| {
+        tracing_opentelemetry::layer().with_tracer(provider.tracer(service_name.to_owned()))
+    });
+
+    let installed = install_subscriber(format, file_writer, otel_layer);
+    if !installed {
+        if let Some(provider) = tracer_provider {
+            let _ = provider.shutdown();
+        }
+        return Ok(TelemetryGuard {
+            _file_guard: None,
+            tracer_provider: None,
+        });
+    }
+
+    Ok(TelemetryGuard {
+        _file_guard: file_guard,
+        tracer_provider,
+    })
+}
+
+fn prepare_file_writer(
+    file_prefix: &str,
+    file_config: &LogFileConfig,
+) -> Result<Option<(NonBlocking, WorkerGuard)>, TelemetryError> {
     let Some(dir) = file_config
         .dir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        init_tracing(format);
         return Ok(None);
     };
 
     let prefix = validate_file_prefix(file_prefix)?;
     let appender = build_rolling_appender(dir, prefix, file_config)?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-    let installed = install_subscriber(format, Some(non_blocking));
+    Ok(Some(tracing_appender::non_blocking(appender)))
+}
 
-    Ok(installed.then_some(guard))
+fn build_tracer_provider(
+    endpoint: &str,
+    service_name: &str,
+    sample_ratio: f64,
+) -> Result<SdkTracerProvider, TelemetryError> {
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_endpoint(endpoint)
+        .build()
+        .map_err(|err| TelemetryError::OtelInit(err.to_string()))?;
+
+    let resource = Resource::builder()
+        .with_service_name(service_name.to_owned())
+        .build();
+
+    let sampler = Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(sample_ratio)));
+
+    Ok(SdkTracerProvider::builder()
+        .with_resource(resource)
+        .with_sampler(sampler)
+        .with_batch_exporter(exporter)
+        .build())
 }
 
 fn validate_file_prefix(file_prefix: &str) -> Result<&str, TelemetryError> {
@@ -82,9 +204,18 @@ fn validate_file_prefix(file_prefix: &str) -> Result<&str, TelemetryError> {
     Ok(prefix)
 }
 
-fn install_subscriber(format: LogFormat, file_writer: Option<NonBlocking>) -> bool {
+fn install_subscriber(
+    format: LogFormat,
+    file_writer: Option<NonBlocking>,
+    otel_layer: Option<
+        tracing_opentelemetry::OpenTelemetryLayer<
+            tracing_subscriber::layer::Layered<EnvFilter, tracing_subscriber::Registry>,
+            opentelemetry_sdk::trace::Tracer,
+        >,
+    >,
+) -> bool {
     let filter = default_env_filter();
-    let registry = tracing_subscriber::registry().with(filter);
+    let registry = tracing_subscriber::registry().with(filter).with(otel_layer);
 
     match format {
         LogFormat::Json => {
@@ -157,6 +288,7 @@ fn build_rolling_appender(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
@@ -249,5 +381,25 @@ mod tests {
         };
         let guard = init_tracing_with_file(LogFormat::Pretty, "test-svc", &file_config).unwrap();
         assert!(guard.is_none());
+    }
+
+    #[test]
+    fn init_telemetry_without_endpoint_disables_otel() {
+        let guard = init_telemetry(
+            LogFormat::Pretty,
+            "test-svc",
+            &LogFileConfig::default(),
+            &OtelConfig::default(),
+        )
+        .unwrap();
+        assert!(!guard.otel_enabled());
+    }
+
+    #[test]
+    fn build_tracer_provider_constructs_and_shuts_down_cleanly() {
+        let provider =
+            build_tracer_provider("http://127.0.0.1:4318/v1/traces", "refund-test", 0.5).unwrap();
+        let _tracer = provider.tracer("refund-test");
+        let _ = provider.shutdown();
     }
 }

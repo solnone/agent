@@ -11,11 +11,11 @@ use crate::auth::MIN_JWT_SECRET_LEN;
 use super::{
     AppConfig, DEV_JWT_DEFAULT, DEV_LINE_SECRET_DEFAULT,
     types::{
-        AppEnvironment, AttachmentStorageKind, ConfigError, DatabasePoolConfig, LlmProviderKind,
-        LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
-        MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
-        MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MIN_SESSION_LOCK_TIMEOUT_MS,
-        NotificationOutboxConfig, PaymentGatewayKind,
+        AppEnvironment, AttachmentStorageKind, AuditMonitorConfig, ConfigError, DatabasePoolConfig,
+        LlmProviderKind, LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
+        MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
+        MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
+        MIN_SESSION_LOCK_TIMEOUT_MS, NotificationOutboxConfig, OtelConfig, PaymentGatewayKind,
     },
 };
 
@@ -27,6 +27,8 @@ impl AppConfig {
         validate_db_pool(&self.db_pool)?;
         validate_log_file(&self.log_file)?;
         validate_notification_outbox(&self.notification_outbox)?;
+        validate_audit_monitor(&self.audit_monitor)?;
+        validate_otel_config(&self.otel)?;
         self.validate_llm_config()?;
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
@@ -513,6 +515,41 @@ fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), Co
         return Err(ConfigError::InvalidValue {
             key: "ORPHAN_ATTACHMENT_RETENTION_DAYS",
             reason: "must be between 1 and 365".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_audit_monitor(cfg: &AuditMonitorConfig) -> Result<(), ConfigError> {
+    if !(10..=86_400).contains(&cfg.interval_secs) {
+        return Err(ConfigError::InvalidValue {
+            key: "AUDIT_MONITOR_INTERVAL_SECS",
+            reason: "must be between 10 and 86400".to_owned(),
+        });
+    }
+    if !(100..=100_000).contains(&cfg.max_entries_per_tick) {
+        return Err(ConfigError::InvalidValue {
+            key: "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK",
+            reason: "must be between 100 and 100000".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_otel_config(cfg: &OtelConfig) -> Result<(), ConfigError> {
+    if let Some(endpoint) = cfg.otlp_endpoint.as_deref()
+        && !endpoint.starts_with("http://")
+        && !endpoint.starts_with("https://")
+    {
+        return Err(ConfigError::InvalidValue {
+            key: "OTEL_EXPORTER_OTLP_ENDPOINT",
+            reason: "must start with http:// or https://".to_owned(),
+        });
+    }
+    if !cfg.sample_ratio.is_finite() || !(0.0..=1.0).contains(&cfg.sample_ratio) {
+        return Err(ConfigError::InvalidValue {
+            key: "OTEL_TRACE_SAMPLE_RATIO",
+            reason: "must be a finite number between 0.0 and 1.0".to_owned(),
         });
     }
     Ok(())

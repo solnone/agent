@@ -1,0 +1,125 @@
+# Example Prometheus alerting rules for non-LLM operational reliability,
+# payment gateway health, notification outbox, HITL SLA, manual review backlog,
+# webhook abuse, and periodic audit hash-chain integrity.
+# Load this file via Prometheus `rule_files` alongside `llm-alerts.yml.example`.
+groups:
+  - name: refund_agent_operations
+    rules:
+      - alert: PaymentGatewayTimeoutOrTransientSpike
+        expr: sum by (operation, outcome) (increase(payment_gateway_requests_total{outcome=~"timeout|transient"}[5m])) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Payment gateway timeout or transient failure detected"
+          description: "{{ $value }} payment gateway {{ $labels.operation }} request(s) ended with outcome={{ $labels.outcome }} in 5m."
+
+      - alert: PaymentGatewayErrorRateHigh
+        expr: |
+          (
+            sum(rate(payment_gateway_requests_total{outcome=~"timeout|transient|declined"}[5m]))
+            /
+            clamp_min(sum(rate(payment_gateway_requests_total[5m])), 1e-6)
+          ) > 0.10
+          and sum(increase(payment_gateway_requests_total[5m])) >= 5
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Payment gateway non-OK rate exceeds 10%"
+          description: "Combined payment gateway error/decline rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: NotificationOutboxDeadLetterNonZero
+        expr: max(notification_outbox_queue_depth{status="dead_letter"}) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Notification outbox contains dead-lettered messages"
+          description: "{{ $value }} customer LINE notification(s) entered DEAD_LETTER and require operator review/retry."
+
+      - alert: NotificationOutboxPendingBacklogHigh
+        expr: max(notification_outbox_queue_depth{status="pending"}) > 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Notification outbox pending backlog is elevated"
+          description: "{{ $value }} customer LINE notification(s) have remained PENDING for over 5 minutes."
+
+      - alert: HttpServer5xxRateHigh
+        expr: |
+          (
+            sum(rate(http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 1e-6)
+          ) > 0.05
+          and sum(increase(http_requests_total[5m])) >= 20
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "API HTTP 5xx error rate exceeds 5%"
+          description: "HTTP 5xx rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: HttpRequestLatencyHighP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, path) (rate(http_request_duration_seconds_bucket[5m]))
+          ) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API HTTP P95 latency exceeds 2s"
+          description: "Endpoint {{ $labels.path }} P95 latency is {{ $value | humanizeDuration }}."
+
+      - alert: ManualReviewBacklogPresent
+        expr: max(refund_cases_manual_review_backlog) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Refund cases waiting in FAILED_MANUAL_REVIEW"
+          description: "{{ $value }} refund case(s) have been awaiting manual finance/admin resolution for over 15 minutes."
+
+      - alert: ApprovalSlaEscalationTriggered
+        expr: increase(approval_sla_escalations_total[15m]) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Human approval SLA escalation triggered"
+          description: "{{ $value }} approval task(s) breached SLA and were escalated in the last 15 minutes."
+
+      - alert: AuditChainTamperDetected
+        expr: min(audit_chain_verify_status) == 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CRITICAL: Audit hash-chain tampering detected"
+          description: "Periodic audit chain monitor reported status=0. Freeze mutations and investigate audit_logs immediately."
+
+      - alert: AuditChainVerifierErrors
+        expr: increase(audit_chain_verify_errors_total{kind="transient"}[15m]) >= 3
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Periodic audit chain verifier encountered transient errors"
+          description: "{{ $value }} transient verification failure(s) occurred over the last 15 minutes."
+
+      - alert: LineWebhookAbuseSpike
+        expr: |
+          (
+            increase(line_webhook_rate_limited_total[5m])
+            + increase(line_webhook_session_capped_total[5m])
+          ) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated LINE webhook rate-limiting or session capping"
+          description: "{{ $value }} LINE webhook message(s) were rate-limited or session-capped in the last 5 minutes."

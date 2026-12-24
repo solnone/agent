@@ -1,0 +1,158 @@
+# Example Prometheus recording and alerting rules for LLM Token Cost Phase 2.
+# Prices are intentionally externalized from Rust code so model repricing never requires rebuilding.
+# IMPORTANT: Replace the placeholder USD per-1M token prices below with current official provider pricing.
+# Load this file via Prometheus `rule_files` alongside `llm-alerts.yml.example` and `ops-alerts.yml.example`.
+groups:
+  - name: refund_agent_llm_cost_pricing
+    interval: 1m
+    rules:
+      # Placeholder reference rates (USD per 1,000,000 tokens). Update from official provider rate cards.
+      - record: llm_model_input_price_per_1m_usd
+        expr: vector(0.25)
+        labels:
+          provider: openai
+          model: gpt-6-luna
+      - record: llm_model_output_price_per_1m_usd
+        expr: vector(2.00)
+        labels:
+          provider: openai
+          model: gpt-6-luna
+      - record: llm_model_cached_input_price_per_1m_usd
+        expr: vector(0.025)
+        labels:
+          provider: openai
+          model: gpt-6-luna
+
+      - record: llm_model_input_price_per_1m_usd
+        expr: vector(0.10)
+        labels:
+          provider: gemini
+          model: gemini-3.5-flash-lite
+      - record: llm_model_output_price_per_1m_usd
+        expr: vector(0.40)
+        labels:
+          provider: gemini
+          model: gemini-3.5-flash-lite
+      - record: llm_model_cached_input_price_per_1m_usd
+        expr: vector(0.025)
+        labels:
+          provider: gemini
+          model: gemini-3.5-flash-lite
+
+      - record: llm_model_input_price_per_1m_usd
+        expr: vector(0.14)
+        labels:
+          provider: sidrune
+          model: deepseek-v4-1-flash
+      - record: llm_model_output_price_per_1m_usd
+        expr: vector(0.28)
+        labels:
+          provider: sidrune
+          model: deepseek-v4-1-flash
+      - record: llm_model_cached_input_price_per_1m_usd
+        expr: vector(0.014)
+        labels:
+          provider: sidrune
+          model: deepseek-v4-1-flash
+
+      - record: llm_model_input_price_per_1m_usd
+        expr: vector(0.40)
+        labels:
+          provider: sidrune
+          model: gpt-5.4-mini
+      - record: llm_model_output_price_per_1m_usd
+        expr: vector(1.60)
+        labels:
+          provider: sidrune
+          model: gpt-5.4-mini
+      - record: llm_model_cached_input_price_per_1m_usd
+        expr: vector(0.10)
+        labels:
+          provider: sidrune
+          model: gpt-5.4-mini
+
+  - name: refund_agent_llm_cost_recording
+    interval: 1m
+    rules:
+      - record: refund_agent:llm_tokens_input:rate5m
+        expr: sum by (provider, model) (rate(llm_tokens_total{token_type="input"}[5m]))
+
+      - record: refund_agent:llm_tokens_output:rate5m
+        expr: sum by (provider, model) (rate(llm_tokens_total{token_type="output"}[5m]))
+
+      - record: refund_agent:llm_tokens_cached_input:rate5m
+        expr: sum by (provider, model) (rate(llm_tokens_total{token_type="cached_input"}[5m]))
+
+      - record: refund_agent:llm_estimated_cost_usd:increase1h
+        expr: |
+          (
+            sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[1h])) / 1e6
+            * on(provider, model) group_left() llm_model_input_price_per_1m_usd
+          )
+          +
+          (
+            sum by (provider, model) (increase(llm_tokens_total{token_type="output"}[1h])) / 1e6
+            * on(provider, model) group_left() llm_model_output_price_per_1m_usd
+          )
+          +
+          (
+            (sum by (provider, model) (increase(llm_tokens_total{token_type="cached_input"}[1h])) or (0 * llm_model_cached_input_price_per_1m_usd)) / 1e6
+            * on(provider, model) group_left() llm_model_cached_input_price_per_1m_usd
+          )
+
+      - record: refund_agent:llm_estimated_cost_usd:increase24h
+        expr: |
+          (
+            sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[24h])) / 1e6
+            * on(provider, model) group_left() llm_model_input_price_per_1m_usd
+          )
+          +
+          (
+            sum by (provider, model) (increase(llm_tokens_total{token_type="output"}[24h])) / 1e6
+            * on(provider, model) group_left() llm_model_output_price_per_1m_usd
+          )
+          +
+          (
+            (sum by (provider, model) (increase(llm_tokens_total{token_type="cached_input"}[24h])) or (0 * llm_model_cached_input_price_per_1m_usd)) / 1e6
+            * on(provider, model) group_left() llm_model_cached_input_price_per_1m_usd
+          )
+
+      - record: refund_agent:llm_estimated_cost_usd_total:increase24h
+        expr: sum(refund_agent:llm_estimated_cost_usd:increase24h)
+
+      - record: refund_agent:llm_estimated_cost_per_call_usd:avg1h
+        expr: |
+          sum(refund_agent:llm_estimated_cost_usd:increase1h)
+          /
+          clamp_min(sum(increase(llm_calls_total{stage="rig model call"}[1h])), 1)
+
+  - name: refund_agent_llm_cost_alerts
+    rules:
+      - alert: LlmDailyEstimatedCostHigh
+        expr: refund_agent:llm_estimated_cost_usd_total:increase24h > 50
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Estimated 24h LLM spend exceeded USD 50"
+          description: "Estimated rolling 24h LLM cost is ${{ $value | printf \"%.2f\" }}. Verify traffic patterns, failover state, and official provider billing."
+
+      - alert: LlmHourlyEstimatedCostSpike
+        expr: sum(refund_agent:llm_estimated_cost_usd:increase1h) > 5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Estimated hourly LLM spend spike"
+          description: "Estimated rolling 1h LLM cost reached ${{ $value | printf \"%.2f\" }}."
+
+      - alert: LlmEstimatedCostPerAnalysisHigh
+        expr: |
+          refund_agent:llm_estimated_cost_per_call_usd:avg1h > 0.05
+          and sum(increase(llm_calls_total{stage="rig model call"}[1h])) >= 20
+        for: 10m
+        labels:
+          severity: info
+        annotations:
+          summary: "Average estimated LLM cost per model turn exceeded USD 0.05"
+          description: "Average estimated cost per primary LLM call is ${{ $value | printf \"%.4f\" }} over the last hour."

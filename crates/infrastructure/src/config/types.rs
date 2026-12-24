@@ -310,6 +310,53 @@ pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS: i32 = 10;
 pub const DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS: u64 = 30;
 /// Default retention period (days) for unlinked orphan evidence attachments (`case_id IS NULL`).
 pub const DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS: u64 = 7;
+/// Default interval (seconds) between periodic incremental audit hash-chain verification cycles.
+pub const DEFAULT_AUDIT_MONITOR_INTERVAL_SECS: u64 = 300;
+/// Default maximum audit log entries verified per periodic monitor cycle.
+pub const DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK: u64 = 10_000;
+
+/// Configuration for the periodic background audit hash-chain integrity monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditMonitorConfig {
+    /// Enables periodic incremental hash-chain verification inside `refund-worker`.
+    pub enabled: bool,
+    /// Seconds between verification cycles (`10..=86_400`).
+    pub interval_secs: u64,
+    /// Maximum audit entries checked per cycle (`100..=100_000`).
+    pub max_entries_per_tick: u64,
+}
+
+impl Default for AuditMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: DEFAULT_AUDIT_MONITOR_INTERVAL_SECS,
+            max_entries_per_tick: DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+        }
+    }
+}
+
+/// Optional OpenTelemetry OTLP distributed tracing configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtelConfig {
+    /// OTLP/HTTP collector endpoint (e.g. `http://otel-collector:4318/v1/traces`).
+    /// `None` disables OpenTelemetry span export.
+    pub otlp_endpoint: Option<String>,
+    /// Optional `service.name` resource attribute override.
+    pub service_name: Option<String>,
+    /// Trace sampling ratio in `0.0..=1.0`.
+    pub sample_ratio: f64,
+}
+
+impl Default for OtelConfig {
+    fn default() -> Self {
+        Self {
+            otlp_endpoint: None,
+            service_name: None,
+            sample_ratio: 1.0,
+        }
+    }
+}
 
 /// Configuration for the transactional notification outbox and asynchronous relay workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

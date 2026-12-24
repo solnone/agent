@@ -265,3 +265,8 @@ LIMIT 50;
 - [x] 更新 [`deploy/prometheus/llm-alerts.yml.example`](../deploy/prometheus/llm-alerts.yml.example) 加入 Token 異常告警範例。
 - [x] 補齊單元測試（含 usage 正常累加、多輪 tool loop 累加、usage 缺失容錯、failover 統計）。
 - [x] 通過工作區完整驗證：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`。
+
+### Phase 2 監控層費用換算與儀表板（已實作範例資產）
+
+- [x] 新增 [`deploy/prometheus/llm-cost-rules.yml.example`](../deploy/prometheus/llm-cost-rules.yml.example)（外部化費率 Recording Rules、1h/24h 估算費用與單次呼叫均價規則，以及 `LlmDailyEstimatedCostHigh` / `LlmHourlyEstimatedCostSpike` / `LlmEstimatedCostPerAnalysisHigh` 告警）。
+- [x] 新增 [`deploy/grafana/refund-agent-overview.json`](../deploy/grafana/refund-agent-overview.json) 匯入用 Grafana 儀表板（涵蓋 HTTP/Webhook、金流與 HITL、Outbox/稽核鏈、LLM Token 與估算費用）。
