@@ -128,6 +128,7 @@ ENABLE_LINE_SIMULATOR=false
 
    - 在 **Messaging API** 分頁的 **Webhook settings** 填入 `https://<你的 ngrok 網址>/webhooks/line`（例如 `https://random-words-here.ngrok-free.app/webhooks/line`），點擊 **Verify**。
    - Verify 會送出帶有 `X-Line-Signature` 的空事件請求，後端驗簽通過後回傳 `200 OK`（回應內容為 `processed: 0`、`deduplicated: 0` 屬正常）。
+   - 啟用 **Webhook redelivery**。若事件仍在處理，或系統無法記錄已完成，Webhook 會回 `503` 讓 LINE 重送；已完成的事件會依 `webhookEventId` 去重。
    - 確認 **Use webhook** 開關已開啟。
    - 可用 ngrok 內建 Inspector（<http://127.0.0.1:4040>）檢視 LINE 送來的請求與回應狀態；`http://127.0.0.1:4040/api/tunnels` 亦可取得目前的公開網址（供腳本查詢）。
 1. **反向代理與用戶端 IP（`TRUSTED_PROXY_CIDRS`）**：

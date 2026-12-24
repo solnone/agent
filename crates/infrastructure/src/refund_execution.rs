@@ -11,9 +11,10 @@ use domain::{
     GatewayQueryResult, GatewayRefundRequest, GatewayRefundResponse, Money, NewAuditLog,
     NewNotificationOutbox, NotificationChannel, NotificationEventKind, Order, OrderRepository,
     PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-    RefundTransaction, RefundTransactionRepository, RefundTxStatus, SettleRefundCommand,
-    TransitionRefundTxCommand, canonical_case_notification_dedupe_key,
-    canonical_provider_idempotency_key, notification_templates,
+    RefundTransaction, RefundTransactionRepository, RefundTxStatus, ReserveRefundCommand,
+    SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
+    canonical_case_notification_dedupe_key, canonical_provider_idempotency_key,
+    notification_templates,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -100,11 +101,6 @@ pub enum RefundExecutionError {
     Gateway(#[from] GatewayError),
 }
 
-enum TxSlot {
-    Ready(RefundTransaction),
-    AlreadyResolved(ExecuteRefundOutcome),
-}
-
 struct TxCaseTransition<'a> {
     trace_id: &'a str,
     workflow_id: &'a str,
@@ -181,28 +177,41 @@ impl RefundExecutionService {
         let case = load_case(&self.cases, cmd.case_id).await?;
         let order = load_order_by_no(&self.orders, &cmd.order_no).await?;
 
-        if let Some(expected_order_id) = case.order_id
-            && expected_order_id != order.id
-        {
-            return Err(DomainError::Validation(format!(
-                "refund case {} is linked to a different order than '{}'",
-                case.id, order.order_no
-            ))
-            .into());
-        }
-
         let provider_key = cmd
             .provider_idempotency_key
             .clone()
             .unwrap_or_else(|| canonical_provider_idempotency_key(cmd.case_id));
 
-        let pending_tx = match self
-            .acquire_or_replay_tx(&cmd, &case, &order, &provider_key)
-            .await?
-        {
-            TxSlot::Ready(tx) => tx,
-            TxSlot::AlreadyResolved(outcome) => return Ok(outcome),
-        };
+        let pending_tx = self
+            .settlement
+            .reserve_refund(ReserveRefundCommand {
+                case_id: case.id,
+                order_id: order.id,
+                provider_idempotency_key: provider_key,
+                amount: cmd.amount,
+            })
+            .await?;
+        match pending_tx.status {
+            RefundTxStatus::Pending => {}
+            RefundTxStatus::Succeeded => return self.replay_success(&case, &pending_tx).await,
+            RefundTxStatus::UnknownTimeout => {
+                return Ok(ExecuteRefundOutcome::TimeoutUnknown {
+                    tx: pending_tx,
+                    message: "previous refund attempt timed out with unknown outcome; call reconcile endpoint first".to_owned(),
+                });
+            }
+            RefundTxStatus::Failed => {
+                let reason = pending_tx
+                    .failure_reason
+                    .clone()
+                    .unwrap_or_else(|| "refund previously declined".to_owned());
+                return Ok(ExecuteRefundOutcome::HardDeclined {
+                    tx: pending_tx,
+                    reason,
+                    already_failed: true,
+                });
+            }
+        }
 
         let gw_req = GatewayRefundRequest {
             provider_idempotency_key: pending_tx.provider_idempotency_key.clone(),
@@ -277,18 +286,7 @@ impl RefundExecutionService {
 
         let case = load_case(&self.cases, tx.case_id).await?;
         if tx.status == RefundTxStatus::Succeeded {
-            let settled = self
-                .settlement
-                .settle_succeeded_refund(SettleRefundCommand {
-                    tx_id: tx.id,
-                    case_id: case.id,
-                    provider_tx_id: tx.provider_tx_id.clone().unwrap_or_default(),
-                    reconciled_at: None,
-                    allow_failed_manual_review_resolution: true,
-                    audit_entry: None,
-                    outbox_notification: None,
-                })
-                .await?;
+            let settled = self.replay_settlement(&tx, true).await?;
             return Ok(ReconcileRefundOutcome::AlreadySucceeded {
                 tx: settled.tx,
                 case_id: case.id,
@@ -296,10 +294,7 @@ impl RefundExecutionService {
             });
         }
 
-        if !matches!(
-            tx.status,
-            RefundTxStatus::UnknownTimeout | RefundTxStatus::Pending
-        ) {
+        if !tx.status.holds_refund_balance() {
             return Err(DomainError::InvalidStateTransition {
                 from: tx.status.as_str().to_owned(),
                 to: RefundTxStatus::UnknownTimeout.as_str().to_owned(),
@@ -317,6 +312,13 @@ impl RefundExecutionService {
                 provider_tx_id,
                 amount_minor,
             } => {
+                if case.order_id.is_none() {
+                    return Err(DomainError::Conflict(
+                        "gateway confirmed a refund for a case with no linked order; investigate before settling"
+                            .to_owned(),
+                    )
+                    .into());
+                }
                 if amount_minor != tx.amount.minor() {
                     return Err(DomainError::Conflict(format!(
                         "gateway settled amount {amount_minor} does not match expected {}",
@@ -334,81 +336,37 @@ impl RefundExecutionService {
         }
     }
 
-    async fn acquire_or_replay_tx(
+    async fn replay_success(
         &self,
-        cmd: &ExecuteRefundCommand,
         case: &RefundCase,
-        order: &Order,
-        provider_key: &str,
-    ) -> Result<TxSlot, RefundExecutionError> {
-        if let Some(existing) = self
-            .refund_txs
-            .find_by_idempotency_key(provider_key)
-            .await?
-        {
-            return match existing.status {
-                RefundTxStatus::Succeeded => {
-                    let settled = self
-                        .settlement
-                        .settle_succeeded_refund(SettleRefundCommand {
-                            tx_id: existing.id,
-                            case_id: case.id,
-                            provider_tx_id: existing.provider_tx_id.clone().unwrap_or_default(),
-                            reconciled_at: None,
-                            allow_failed_manual_review_resolution: false,
-                            audit_entry: None,
-                            outbox_notification: None,
-                        })
-                        .await?;
-                    let settled_at = settled.tx.updated_at;
-                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::Succeeded {
-                        tx: settled.tx,
-                        case_id: case.id,
-                        order_status: order_status_label(settled.order.as_ref()),
-                        already_succeeded: true,
-                        settled_at,
-                    }))
-                }
-                RefundTxStatus::UnknownTimeout => {
-                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::TimeoutUnknown {
-                        tx: existing,
-                        message: "previous refund attempt timed out with unknown outcome; call reconcile endpoint first".to_owned(),
-                    }))
-                }
-                RefundTxStatus::Failed => {
-                    let reason = existing
-                        .failure_reason
-                        .clone()
-                        .unwrap_or_else(|| "refund previously declined".to_owned());
-                    Ok(TxSlot::AlreadyResolved(ExecuteRefundOutcome::HardDeclined {
-                        tx: existing,
-                        reason,
-                        already_failed: true,
-                    }))
-                }
-                RefundTxStatus::Pending => {
-                    if existing.amount != cmd.amount {
-                        return Err(DomainError::Conflict(format!(
-                            "pending refund transaction {} amount ({}) does not match requested ({})",
-                            existing.id, existing.amount, cmd.amount
-                        ))
-                        .into());
-                    }
-                    order.apply_refund(existing.amount)?;
-                    ensure_case_transition(&self.cases, case, RefundCaseStatus::RefundExecuting)
-                        .await?;
-                    Ok(TxSlot::Ready(existing))
-                }
-            };
-        }
+        existing: &RefundTransaction,
+    ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
+        let settled = self.replay_settlement(existing, false).await?;
+        Ok(ExecuteRefundOutcome::Succeeded {
+            settled_at: settled.tx.updated_at,
+            tx: settled.tx,
+            case_id: case.id,
+            order_status: order_status_label(settled.order.as_ref()),
+            already_succeeded: true,
+        })
+    }
 
-        order.apply_refund(cmd.amount)?;
-        ensure_case_transition(&self.cases, case, RefundCaseStatus::RefundExecuting).await?;
-        let tx = self
-            .refund_txs
-            .create_pending(case.id, provider_key, cmd.amount)
-            .await?;
-        Ok(TxSlot::Ready(tx))
+    async fn replay_settlement(
+        &self,
+        tx: &RefundTransaction,
+        allow_failed_manual_review_resolution: bool,
+    ) -> Result<SettleRefundOutcome, DomainError> {
+        self.settlement
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: tx.id,
+                case_id: tx.case_id,
+                provider_tx_id: tx.provider_tx_id.clone().unwrap_or_default(),
+                reconciled_at: None,
+                allow_failed_manual_review_resolution,
+                audit_entry: None,
+                outbox_notification: None,
+            })
+            .await
     }
 
     async fn on_gateway_success(
@@ -820,21 +778,6 @@ async fn load_order_by_no(
         .find_by_order_no(order_no)
         .await?
         .ok_or_else(|| DomainError::NotFound(format!("order '{order_no}' not found")))
-}
-
-async fn ensure_case_transition(
-    cases: &Arc<dyn RefundCaseRepository>,
-    case: &RefundCase,
-    next: RefundCaseStatus,
-) -> Result<(), DomainError> {
-    if case.status == next {
-        return Ok(());
-    }
-    case.status.transition_to(next)?;
-    cases
-        .update_status_optimistic(case.id, case.version, next, None)
-        .await?;
-    Ok(())
 }
 
 fn build_case_outbox_notification(

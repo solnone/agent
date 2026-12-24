@@ -676,12 +676,6 @@ async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
     let text = "我要退款 ORD-2026-001";
     let fingerprint = sha256_hex(format!("{event_id}:{customer}:{text}").as_bytes());
 
-    // Simulate a crashed process that left an InProgress row whose lease has expired.
-    ctx.idempotency
-        .begin("line:webhook", event_id, &fingerprint, 0)
-        .await
-        .unwrap();
-
     let payload = serde_json::to_vec(&json!({
         "events": [{
             "type": "message",
@@ -695,19 +689,35 @@ async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
     let sig =
         compute_line_signature(&SecretString::from(TEST_LINE_SECRET.to_owned()), &payload).unwrap();
 
-    let resp = router
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/webhooks/line")
-                .header("content-type", "application/json")
-                .header("x-line-signature", &sig)
-                .body(Body::from(payload.clone()))
-                .unwrap(),
-        )
+    let request = || {
+        Request::builder()
+            .method(Method::POST)
+            .uri("/webhooks/line")
+            .header("content-type", "application/json")
+            .header("x-line-signature", &sig)
+            .body(Body::from(payload.clone()))
+            .unwrap()
+    };
+
+    ctx.idempotency
+        .begin("line:webhook", event_id, &fingerprint, 60)
         .await
         .unwrap();
+    let pending = router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 0);
+
+    // Model expiry without waiting for the lease timeout.
+    ctx.idempotency
+        .release("line:webhook", event_id)
+        .await
+        .unwrap();
+    ctx.idempotency
+        .begin("line:webhook", event_id, &fingerprint, 0)
+        .await
+        .unwrap();
+
+    let resp = router.clone().oneshot(request()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -720,18 +730,7 @@ async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
     assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 1);
 
     // Subsequent retry hits the promoted full-TTL Completed replay record.
-    let replay_resp = router
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/webhooks/line")
-                .header("content-type", "application/json")
-                .header("x-line-signature", sig)
-                .body(Body::from(payload))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let replay_resp = router.oneshot(request()).await.unwrap();
     assert_eq!(replay_resp.status(), StatusCode::OK);
     let replay_body: Value = serde_json::from_slice(
         &axum::body::to_bytes(replay_resp.into_body(), usize::MAX)

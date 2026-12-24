@@ -167,6 +167,13 @@ async fn refund_execute_rejects_idempotency_payload_mismatch() {
     .await
     .unwrap();
     assert_eq!(ok_st, StatusCode::OK);
+    let order = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.refunded.minor(), 1_200);
 
     let (mismatch_st, mismatch_body, _) = send_json(
         &router,

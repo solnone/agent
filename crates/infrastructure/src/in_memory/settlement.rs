@@ -1,18 +1,23 @@
 //! Atomic in-memory `RefundSettlementRepository`.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome,
-    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus, SettleRefundCommand,
-    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
+    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTxStatus,
+    ReserveRefundCommand, SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
+    TransitionRefundTxOutcome,
 };
+use uuid::Uuid;
 
 use super::{
     InMemoryAuditLogRepository, InMemoryNotificationOutboxRepository, InMemoryOrderRepository,
-    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, lock_err,
+    InMemoryRefundCaseRepository, InMemoryRefundTransactionRepository, lock_err, refund_tx,
 };
 
 /// Atomic in-memory refund settlement repository matching `PgRefundSettlementRepository` semantics.
@@ -81,17 +86,76 @@ fn set_case_status(
     if case.status == next_status {
         return Ok(());
     }
-    case.status = next_status;
     case.version = case
         .version
         .checked_add(1)
         .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+    case.status = next_status;
     case.updated_at = now;
     Ok(())
 }
 
+fn reserved_refund_minor(
+    txs: &HashMap<Uuid, RefundTransaction>,
+    cases: &HashMap<Uuid, RefundCase>,
+    order_id: Uuid,
+    excluding_tx_id: Option<Uuid>,
+) -> i64 {
+    txs.values()
+        .filter(|tx| {
+            Some(tx.id) != excluding_tx_id
+                && tx.status.holds_refund_balance()
+                && cases.get(&tx.case_id).and_then(|case| case.order_id) == Some(order_id)
+        })
+        .fold(0_i64, |total, tx| total.saturating_add(tx.amount.minor()))
+}
+
 #[async_trait]
 impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
+    async fn reserve_refund(
+        &self,
+        cmd: ReserveRefundCommand,
+    ) -> Result<RefundTransaction, DomainError> {
+        let _guard = self.settlement_lock.lock().map_err(|e| lock_err(&e))?;
+        let mut txs = self.refund_txs.txs.lock().map_err(|e| lock_err(&e))?;
+        let mut cases = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
+        let orders = self.orders.orders.lock().map_err(|e| lock_err(&e))?;
+        let existing = txs
+            .values()
+            .find(|tx| tx.provider_idempotency_key == cmd.provider_idempotency_key);
+        let reserved_minor =
+            reserved_refund_minor(&txs, &cases, cmd.order_id, existing.map(|tx| tx.id));
+        let case = cases.get_mut(&cmd.case_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
+        })?;
+        cmd.ensure_order_matches(case)?;
+        let order = orders
+            .get(&cmd.order_id)
+            .ok_or_else(|| DomainError::NotFound(format!("order {} not found", cmd.order_id)))?;
+
+        if let Some(existing) = existing {
+            if cmd.should_resume(case, existing)? {
+                order.ensure_refund_capacity(existing.amount, reserved_minor)?;
+                apply_case_status(case, RefundCaseStatus::RefundExecuting, Utc::now())?;
+            }
+            return Ok(existing.clone());
+        }
+
+        cmd.ensure_order_owner(case, order)?;
+        order.ensure_refund_capacity(cmd.amount, reserved_minor)?;
+        apply_case_status(case, RefundCaseStatus::RefundExecuting, Utc::now())?;
+        if case.order_id.is_none() {
+            case.order_id = Some(order.id);
+            case.updated_at = Utc::now();
+        }
+        Ok(refund_tx::insert_pending(
+            &mut txs,
+            cmd.case_id,
+            &cmd.provider_idempotency_key,
+            cmd.amount,
+        ))
+    }
+
     async fn settle_succeeded_refund(
         &self,
         cmd: SettleRefundCommand,
@@ -261,7 +325,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         let mut cases_guard = self.cases.cases.lock().map_err(|e| lock_err(&e))?;
         let mut orders_guard = self.orders.orders.lock().map_err(|e| lock_err(&e))?;
 
-        let case = cases_guard.get_mut(&cmd.case_id).ok_or_else(|| {
+        let case = cases_guard.get(&cmd.case_id).ok_or_else(|| {
             DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
         })?;
         let next_status = case.status.resolve_manually(cmd.resolution)?;
@@ -284,6 +348,10 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                 let order = orders_guard
                     .get_mut(&oid)
                     .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))?;
+                order.ensure_refund_capacity(
+                    amount,
+                    reserved_refund_minor(&txs_guard, &cases_guard, oid, None),
+                )?;
                 let (new_refunded, next_order_status) = order.apply_refund(amount)?;
                 order.refunded = new_refunded;
                 order.status = next_order_status;
@@ -295,12 +363,9 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                 .and_then(|oid| orders_guard.get(&oid).cloned()),
         };
 
-        case.status = next_status;
-        case.version = case
-            .version
-            .checked_add(1)
-            .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
-        case.updated_at = now;
+        let mut case = case.clone();
+        set_case_status(&mut case, next_status, now)?;
+        cases_guard.insert(case.id, case.clone());
 
         let outbox_notification = match (&self.notification_outbox, cmd.outbox_notification) {
             (Some(outbox_repo), Some(notif)) => Some(outbox_repo.enqueue_sync(notif)?.0),
@@ -312,7 +377,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         }
 
         Ok(ManualResolveCaseOutcome {
-            case: case.clone(),
+            case,
             order: updated_order,
             outbox_notification,
         })

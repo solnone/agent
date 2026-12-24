@@ -143,6 +143,25 @@ impl Order {
         self.amount.currency()
     }
 
+    /// Validates a refund against both settled amounts and other outstanding reservations.
+    pub fn ensure_refund_capacity(
+        &self,
+        refund_amount: Money,
+        reserved_minor: i64,
+    ) -> Result<(), DomainError> {
+        self.apply_refund(refund_amount)?;
+        let available = self
+            .remaining_refundable()?
+            .minor()
+            .saturating_sub(reserved_minor);
+        if refund_amount.minor() > available {
+            return Err(DomainError::Conflict(
+                "insufficient refundable balance after outstanding refund reservations".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validates and computes `(new_refunded, next_status)` when applying `refund_amount`.
     pub fn apply_refund(&self, refund_amount: Money) -> Result<(Money, OrderStatus), DomainError> {
         if refund_amount.is_zero() {

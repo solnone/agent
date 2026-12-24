@@ -2,7 +2,12 @@
 
 use std::sync::Arc;
 
-use axum::{Json, body::Bytes, extract::State, http::HeaderMap};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use domain::{ActorType, DownloadedLineContent, IdempotencyBeginResult, NewAuditLog};
 use infrastructure::{
@@ -108,7 +113,8 @@ pub struct LineSimulatorImageResponse {
     responses(
         (status = 200, description = "Webhook batch processed", body = LineWebhookResponse),
         (status = 400, description = "Malformed payload"),
-        (status = 401, description = "Missing or invalid X-Line-Signature")
+        (status = 401, description = "Missing or invalid X-Line-Signature"),
+        (status = 503, description = "Event processing has not been confirmed; retry the batch")
     )
 )]
 pub async fn line_webhook(
@@ -445,30 +451,38 @@ async fn ingest_line_follow_event(
     customer_line_id: &str,
 ) -> Result<(), ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:follow").as_bytes());
-    let _ = run_webhook_idempotent(state, trace_id, event_id, &fingerprint, None, || async {
-        state
-            .audit_logs
-            .append(NewAuditLog {
-                trace_id: trace_id.to_owned(),
-                workflow_id: None,
-                entity_type: "line_event".to_owned(),
-                entity_id: event_id.to_owned(),
-                actor_type: ActorType::Customer,
-                actor_id: customer_line_id.to_owned(),
-                action: "LINE_USER_FOLLOWED".to_owned(),
-                payload_json: json!({ "event_id": event_id }),
-            })
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let _ = run_webhook_idempotent(
+        state,
+        trace_id,
+        event_id,
+        &fingerprint,
+        None,
+        true,
+        || async {
+            state
+                .audit_logs
+                .append(NewAuditLog {
+                    trace_id: trace_id.to_owned(),
+                    workflow_id: None,
+                    entity_type: "line_event".to_owned(),
+                    entity_id: event_id.to_owned(),
+                    actor_type: ActorType::Customer,
+                    actor_id: customer_line_id.to_owned(),
+                    action: "LINE_USER_FOLLOWED".to_owned(),
+                    payload_json: json!({ "event_id": event_id }),
+                })
+                .await
+                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-        Ok((
-            IngestedEvent::Processed {
-                workflow_id: String::new(),
-                attachment_id: None,
-            },
-            json!({ "followed": true }),
-        ))
-    })
+            Ok((
+                IngestedEvent::Processed {
+                    workflow_id: String::new(),
+                    attachment_id: None,
+                },
+                json!({ "followed": true }),
+            ))
+        },
+    )
     .await?;
     Ok(())
 }
@@ -491,6 +505,7 @@ async fn ingest_line_image_event(
         input.event_id,
         &fingerprint,
         input.apply_rate_limit.then_some(input.customer_line_id),
+        input.apply_rate_limit,
         || process_acquired_image_event(state, trace_id, input),
     )
     .await
@@ -644,6 +659,7 @@ async fn ingest_line_text_event(
         event_id,
         &fingerprint,
         apply_rate_limit.then_some(customer_line_id),
+        apply_rate_limit,
         || async {
             let session_guard = state
                 .session_lock
@@ -700,13 +716,17 @@ async fn run_webhook_idempotent<F, Fut>(
     event_id: &str,
     fingerprint: &str,
     rate_limit_customer: Option<&str>,
+    require_completion: bool,
     op: F,
 ) -> Result<IngestedEvent, ApiError>
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(IngestedEvent, serde_json::Value), ApiError>>,
 {
-    if let Some(dedup) = begin_webhook_idempotency(state, trace_id, event_id, fingerprint).await? {
+    if let Some(dedup) =
+        begin_webhook_idempotency(state, trace_id, event_id, fingerprint, require_completion)
+            .await?
+    {
         return Ok(dedup);
     }
 
@@ -740,7 +760,7 @@ where
 
     match op().await {
         Ok((event, replay_body)) => {
-            complete_webhook_idempotency(state, trace_id, event_id, replay_body).await;
+            complete_webhook_idempotency(state, trace_id, event_id, replay_body).await?;
             Ok(event)
         }
         Err(err) => {
@@ -755,6 +775,7 @@ async fn begin_webhook_idempotency(
     trace_id: &str,
     event_id: &str,
     fingerprint: &str,
+    require_completion: bool,
 ) -> Result<Option<IngestedEvent>, ApiError> {
     match state
         .idempotency
@@ -769,11 +790,15 @@ async fn begin_webhook_idempotency(
         Ok(IdempotencyBeginResult::Replay { response_body, .. }) => {
             Ok(Some(parse_replay_event(&response_body)))
         }
-        Err(domain::DomainError::IdempotencyInProgress { .. }) => {
+        // The simulator retains its existing response for concurrent submissions.
+        Err(domain::DomainError::IdempotencyInProgress { .. }) if !require_completion => {
             Ok(Some(IngestedEvent::Deduplicated {
                 workflow_id: None,
                 attachment_id: None,
             }))
+        }
+        Err(domain::DomainError::IdempotencyInProgress { .. }) => {
+            Err(webhook_retry_error(trace_id))
         }
         Ok(IdempotencyBeginResult::Acquired) => Ok(None),
         Err(err) => Err(ApiError::from(err).with_trace_id(trace_id)),
@@ -785,7 +810,7 @@ async fn complete_webhook_idempotency(
     trace_id: &str,
     event_id: &str,
     body: serde_json::Value,
-) {
+) -> Result<(), ApiError> {
     if let Err(err) = state
         .idempotency
         .complete(
@@ -798,7 +823,19 @@ async fn complete_webhook_idempotency(
         .await
     {
         tracing::warn!(event_id, trace_id, error = %err, "failed to complete webhook idempotency record");
+        return Err(webhook_retry_error(trace_id));
     }
+    Ok(())
+}
+
+fn webhook_retry_error(trace_id: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "LINE_EVENT_NOT_CONFIRMED",
+        "LINE event processing has not been confirmed",
+    )
+    .with_retry_after(1)
+    .with_trace_id(trace_id)
 }
 
 async fn release_webhook_idempotency(state: &AppState, trace_id: &str, event_id: &str) {

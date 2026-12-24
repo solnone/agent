@@ -4,12 +4,13 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome, Order,
-    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTxStatus, SettleRefundCommand,
-    SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
+    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTxStatus,
+    ReserveRefundCommand, SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
+    TransitionRefundTxOutcome,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -60,6 +61,73 @@ impl PgRefundSettlementRepository {
 
 #[async_trait]
 impl RefundSettlementRepository for PgRefundSettlementRepository {
+    async fn reserve_refund(
+        &self,
+        cmd: ReserveRefundCommand,
+    ) -> Result<RefundTransaction, DomainError> {
+        let db_tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund reservation tx begin failed: {err}"))
+        })?;
+
+        let case = lock_case(&db_tx, cmd.case_id).await?;
+        cmd.ensure_order_matches(&case)?;
+        let existing = refund_transactions::Entity::find()
+            .filter(
+                refund_transactions::Column::ProviderIdempotencyKey
+                    .eq(&cmd.provider_idempotency_key),
+            )
+            .one(&db_tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("refund reservation lookup failed: {err}"))
+            })?;
+
+        let tx = if let Some(existing) = existing {
+            let tx = refund_tx_repo::model_to_domain(existing)?;
+            if cmd.should_resume(&case, &tx)? {
+                let order = lock_order(&db_tx, cmd.order_id).await?;
+                let reserved = reserved_refund_minor(&db_tx, order.id, Some(tx.id)).await?;
+                order.ensure_refund_capacity(tx.amount, reserved)?;
+                update_case_status_in_tx(&db_tx, case, RefundCaseStatus::RefundExecuting).await?;
+            }
+            tx
+        } else {
+            let order = lock_order(&db_tx, cmd.order_id).await?;
+            cmd.ensure_order_owner(&case, &order)?;
+            order.ensure_refund_capacity(
+                cmd.amount,
+                reserved_refund_minor(&db_tx, order.id, None).await?,
+            )?;
+            let case =
+                update_case_status_in_tx(&db_tx, case, RefundCaseStatus::RefundExecuting).await?;
+            if case.order_id.is_none() {
+                refund_cases::ActiveModel {
+                    id: Set(case.id),
+                    order_id: Set(Some(order.id)),
+                    updated_at: Set(Utc::now().fixed_offset()),
+                    ..Default::default()
+                }
+                .update(&db_tx)
+                .await
+                .map_err(|err| {
+                    DomainError::Infrastructure(format!("refund order binding failed: {err}"))
+                })?;
+            }
+            refund_tx_repo::insert_pending(
+                &db_tx,
+                cmd.case_id,
+                &cmd.provider_idempotency_key,
+                cmd.amount,
+            )
+            .await?
+        };
+
+        db_tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("refund reservation tx commit failed: {err}"))
+        })?;
+        Ok(tx)
+    }
+
     async fn settle_succeeded_refund(
         &self,
         cmd: SettleRefundCommand,
@@ -200,28 +268,17 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             DomainError::Infrastructure(format!("manual resolve tx begin failed: {err}"))
         })?;
 
-        // Global lock order matching `lock_tx_and_case`:
-        // refund_transactions (id ASC) -> refund_cases -> orders -> audit advisory lock.
+        // The case lock serializes this read with reservations and settlement. This
+        // path never updates transaction rows and must not lock them after the case.
+        let domain_case = lock_case(&db_tx, cmd.case_id).await?;
+        let next_status = domain_case.status.resolve_manually(cmd.resolution)?;
         let tx_models = refund_transactions::Entity::find()
             .filter(refund_transactions::Column::CaseId.eq(cmd.case_id))
-            .order_by_asc(refund_transactions::Column::Id)
-            .lock_exclusive()
             .all(&db_tx)
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("case refund tx lock query failed: {err}"))
             })?;
-
-        let case_model = refund_cases::Entity::find_by_id(cmd.case_id)
-            .lock_exclusive()
-            .one(&db_tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("case lock query failed: {err}")))?
-            .ok_or_else(|| {
-                DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
-            })?;
-        let domain_case = refund_case_repo::model_to_domain(case_model)?;
-        let next_status = domain_case.status.resolve_manually(cmd.resolution)?;
 
         for tx_model in tx_models {
             let parsed = refund_tx_repo::model_to_domain(tx_model)?;
@@ -238,9 +295,11 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 let order_id = domain_case.order_id.ok_or_else(|| {
                     DomainError::Validation("refund case is not linked to an order".to_owned())
                 })?;
-                let order = load_optional_order(&db_tx, Some(order_id), true)
-                    .await?
-                    .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
+                let order = lock_order(&db_tx, order_id).await?;
+                order.ensure_refund_capacity(
+                    amount,
+                    reserved_refund_minor(&db_tx, order.id, None).await?,
+                )?;
                 Some(persist_order_refund_in_tx(&db_tx, &order, amount).await?)
             }
             ManualResolutionKind::CloseRejected => {
@@ -297,14 +356,52 @@ async fn lock_tx_and_case(
         )));
     }
 
+    let domain_case = lock_case(db_tx, case_id).await?;
+    Ok((domain_tx, domain_case))
+}
+
+async fn lock_case(db_tx: &DatabaseTransaction, case_id: Uuid) -> Result<RefundCase, DomainError> {
     let case_model = refund_cases::Entity::find_by_id(case_id)
         .lock_exclusive()
         .one(db_tx)
         .await
         .map_err(|err| DomainError::Infrastructure(format!("case lock query failed: {err}")))?
         .ok_or_else(|| DomainError::NotFound(format!("refund case {case_id} not found")))?;
-    let domain_case = refund_case_repo::model_to_domain(case_model)?;
-    Ok((domain_tx, domain_case))
+    refund_case_repo::model_to_domain(case_model)
+}
+
+async fn lock_order(db_tx: &DatabaseTransaction, order_id: Uuid) -> Result<Order, DomainError> {
+    load_optional_order(db_tx, Some(order_id), true)
+        .await?
+        .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))
+}
+
+// Run after locking the order, in a separate statement, to see reservations committed
+// by earlier holders of the lock. The pending transaction itself is the reservation.
+async fn reserved_refund_minor(
+    db_tx: &DatabaseTransaction,
+    order_id: Uuid,
+    excluding_tx_id: Option<Uuid>,
+) -> Result<i64, DomainError> {
+    let row = db_tx
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT LEAST(COALESCE(SUM(tx.amount_minor), 0), 9223372036854775807)::bigint AS reserved_minor \
+             FROM refund_transactions tx JOIN refund_cases c ON c.id = tx.case_id \
+             WHERE c.order_id = $1 AND tx.status IN ($2, $3) AND tx.id IS DISTINCT FROM $4",
+            [
+                order_id.into(),
+                RefundTxStatus::Pending.as_str().into(),
+                RefundTxStatus::UnknownTimeout.as_str().into(),
+                excluding_tx_id.into(),
+            ],
+        ))
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("refund reservation sum failed: {err}")))?
+        .ok_or_else(|| DomainError::Infrastructure("refund reservation sum missing".to_owned()))?;
+    row.try_get("", "reserved_minor").map_err(|err| {
+        DomainError::Infrastructure(format!("invalid refund reservation sum: {err}"))
+    })
 }
 
 async fn update_tx_in_tx(

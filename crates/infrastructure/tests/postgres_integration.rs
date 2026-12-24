@@ -2,19 +2,24 @@
 //! concurrent idempotency locking, optimistic case updates, approval tasks,
 //! refund transactions, hash-chained audit logs, and immutability triggers.
 
+use std::sync::Arc;
+
 use chrono::{Duration, Utc};
 use domain::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogRepository,
     CaseAttachmentRepository, CreateRefundCase, Currency, DomainError, IdempotencyBeginResult,
-    IdempotencyStore, Money, NewAuditLog, Order, OrderRepository, OrderStatus,
-    RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
-    RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRepository, UserRole,
+    IdempotencyStore, ManualResolutionKind, ManualResolveCaseCommand, Money, NewAuditLog, Order,
+    OrderRepository, OrderStatus, RefundCaseRepository, RefundCaseStatus,
+    RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus, RiskLevel,
+    UserRepository, UserRole,
 };
 use infrastructure::{
+    ExecuteRefundCommand, ExecuteRefundOutcome, FaultMode, MockPaymentGateway,
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore,
     PgOrderRepository, PgRateLimitStore, PgRefundCaseRepository, PgRefundSettlementRepository,
-    PgRefundTransactionRepository, PgUserRepository, connect_database_url, sha256_hex,
-    verify_audit_chain, verify_audit_chain_from_with_key, verify_audit_log_stream,
+    PgRefundTransactionRepository, PgUserRepository, ReconcileRefundCommand,
+    ReconcileRefundOutcome, RefundExecutionError, RefundExecutionService, connect_database_url,
+    sha256_hex, verify_audit_chain, verify_audit_chain_from_with_key, verify_audit_log_stream,
 };
 use migration::{Migrator, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
@@ -43,6 +48,7 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
     verify_case_attachments(&db, case_id).await.unwrap();
     verify_refund_transactions(&db, case_id).await.unwrap();
     verify_atomic_partial_settlement(&db).await.unwrap();
+    verify_refund_reservations(&db).await.unwrap();
     verify_phase2_settlement_guard(&db).await.unwrap();
     verify_phase2_atomic_transition(&db).await.unwrap();
     verify_phase2_batch_queries(&db).await.unwrap();
@@ -56,6 +62,116 @@ async fn postgres_migration_locking_idempotency_and_immutable_audit() {
         .await
         .unwrap();
     verify_notification_outbox(&db).await.unwrap();
+}
+
+async fn verify_refund_reservations(db: &DatabaseConnection) -> TestResult {
+    let orders = Arc::new(PgOrderRepository::new(db.clone()));
+    let cases = Arc::new(PgRefundCaseRepository::new(db.clone()));
+    let settlement = Arc::new(PgRefundSettlementRepository::new(db.clone()));
+    let gateway = Arc::new(MockPaymentGateway::new());
+    let order = orders
+        .create(
+            &format!("ORD-RESERVE-{}", Uuid::new_v4()),
+            "U-IT-RESERVE",
+            Money::new(1_000, Currency::Twd)?,
+            OrderStatus::Paid,
+            None,
+        )
+        .await?;
+    let amount = Money::new(700, Currency::Twd)?;
+    let mut case_ids = Vec::new();
+    for (status, order_id) in [
+        (RefundCaseStatus::EvaluatingEligibility, None),
+        (RefundCaseStatus::EvaluatingEligibility, None),
+        (RefundCaseStatus::FailedManualReview, Some(order.id)),
+    ] {
+        let case = cases
+            .create(CreateRefundCase {
+                case_no: format!("CASE-RESERVE-{}", Uuid::new_v4()),
+                order_id,
+                workflow_id: format!("wf-reserve-{}", Uuid::new_v4()),
+                customer_line_id: order.customer_line_id.clone(),
+                requested_amount: Some(amount),
+                reason: None,
+                status,
+                risk_level: RiskLevel::Low,
+                initiator_user_id: None,
+            })
+            .await?;
+        case_ids.push(case.id);
+    }
+    let executor = RefundExecutionService::new(
+        orders.clone(),
+        cases,
+        Arc::new(PgRefundTransactionRepository::new(db.clone())),
+        settlement.clone(),
+        Arc::new(PgAuditLogRepository::new(db.clone())),
+        gateway.clone(),
+    );
+    let execute = |case_id| {
+        executor.execute_refund(ExecuteRefundCommand {
+            trace_id: Uuid::new_v4().to_string(),
+            case_id,
+            order_no: order.order_no.clone(),
+            amount,
+            reason: "refund reservation regression".to_owned(),
+            provider_idempotency_key: None,
+            actor_type: ActorType::System,
+            actor_id: "postgres-integration".to_owned(),
+        })
+    };
+    gateway.enqueue_fault(FaultMode::TimeoutAfterCommit);
+    let (left, right) = tokio::join!(execute(case_ids[0]), execute(case_ids[1]));
+    let (tx, blocked_case) = match (left, right) {
+        (
+            Ok(ExecuteRefundOutcome::TimeoutUnknown { tx, .. }),
+            Err(RefundExecutionError::Domain(DomainError::Conflict(_))),
+        ) => (tx, case_ids[1]),
+        (
+            Err(RefundExecutionError::Domain(DomainError::Conflict(_))),
+            Ok(ExecuteRefundOutcome::TimeoutUnknown { tx, .. }),
+        ) => (tx, case_ids[0]),
+        outcomes => return Err(format!("expected one gated payment: {outcomes:?}").into()),
+    };
+    assert_eq!(gateway.total_execute_calls(), 1);
+    assert_eq!(gateway.committed_refund_count(), 1);
+    assert_manual_refund_blocked(&settlement, case_ids[2]).await;
+    assert!(matches!(
+        executor
+            .reconcile_refund(ReconcileRefundCommand {
+                trace_id: Uuid::new_v4().to_string(),
+                tx_id: tx.id,
+                expected_case_id: Some(tx.case_id),
+                order_no: Some(order.order_no.clone()),
+                actor_type: ActorType::System,
+                actor_id: "postgres-integration".to_owned(),
+            })
+            .await?,
+        ReconcileRefundOutcome::ConfirmedSucceeded { .. }
+    ));
+    assert!(matches!(
+        execute(blocked_case).await,
+        Err(RefundExecutionError::Domain(DomainError::Conflict(_)))
+    ));
+    assert_eq!(gateway.total_execute_calls(), 1);
+    let settled_order = orders
+        .find_by_order_no(&order.order_no)
+        .await?
+        .ok_or("expected settled order")?;
+    assert_eq!(settled_order.refunded, amount);
+    Ok(())
+}
+
+async fn assert_manual_refund_blocked(settlement: &PgRefundSettlementRepository, case_id: Uuid) {
+    let result = settlement
+        .resolve_manual_review(ManualResolveCaseCommand {
+            case_id,
+            resolution: ManualResolutionKind::MarkRefunded,
+            audit_entry: None,
+            outbox_notification: None,
+        })
+        .await;
+    assert!(matches!(result, Err(DomainError::Conflict(_))));
 }
 
 async fn verify_order_locking(db: &DatabaseConnection) -> TestResult<Order> {

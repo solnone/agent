@@ -8,8 +8,8 @@ use domain::{
     Currency, DomainError, Money, RefundTransaction, RefundTransactionRepository, RefundTxStatus,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -28,6 +28,34 @@ impl PgRefundTransactionRepository {
     }
 }
 
+pub(super) async fn insert_pending(
+    db: &impl ConnectionTrait,
+    case_id: Uuid,
+    provider_idempotency_key: &str,
+    amount: Money,
+) -> Result<RefundTransaction, DomainError> {
+    let now = Utc::now().fixed_offset();
+    let active = refund_transactions::ActiveModel {
+        id: Set(Uuid::now_v7()),
+        case_id: Set(case_id),
+        provider_idempotency_key: Set(provider_idempotency_key.to_owned()),
+        amount_minor: Set(amount.minor()),
+        currency: Set(amount.currency().as_str().to_owned()),
+        status: Set(RefundTxStatus::Pending.as_str().to_owned()),
+        provider_tx_id: Set(None),
+        failure_reason: Set(None),
+        attempt_count: Set(1),
+        last_reconciled_at: Set(None),
+        created_at: Set(now),
+        updated_at: Set(now),
+    };
+    let inserted = active
+        .insert(db)
+        .await
+        .map_err(|err| map_insert_err("failed to create pending refund tx", &err))?;
+    model_to_domain(inserted)
+}
+
 #[async_trait]
 impl RefundTransactionRepository for PgRefundTransactionRepository {
     async fn create_pending(
@@ -36,28 +64,7 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
         provider_idempotency_key: &str,
         amount: Money,
     ) -> Result<RefundTransaction, DomainError> {
-        let now = Utc::now().fixed_offset();
-        let active = refund_transactions::ActiveModel {
-            id: Set(Uuid::now_v7()),
-            case_id: Set(case_id),
-            provider_idempotency_key: Set(provider_idempotency_key.to_owned()),
-            amount_minor: Set(amount.minor()),
-            currency: Set(amount.currency().as_str().to_owned()),
-            status: Set(RefundTxStatus::Pending.as_str().to_owned()),
-            provider_tx_id: Set(None),
-            failure_reason: Set(None),
-            attempt_count: Set(1),
-            last_reconciled_at: Set(None),
-            created_at: Set(now),
-            updated_at: Set(now),
-        };
-
-        let inserted = active
-            .insert(&self.db)
-            .await
-            .map_err(|err| map_insert_err("failed to create pending refund tx", &err))?;
-
-        model_to_domain(inserted)
+        insert_pending(&self.db, case_id, provider_idempotency_key, amount).await
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundTransaction>, DomainError> {

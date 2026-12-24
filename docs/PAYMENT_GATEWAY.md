@@ -87,17 +87,19 @@
       "settled_at": "2026-12-19T10:00:00Z"
     }
     ```
-  - **429 / 5xx**：Client 視為 `TransientUnavailable`（暫時性不可用）。
+  - **429**：Client 視為 `TransientUnavailable`，沿用同一冪等鍵重試。Adapter 僅可在確認沒有受理請求時回傳 429。
+  - **408 / 409 / 5xx**：結果未確認，視為 `TimeoutUnknownOutcome`，先查詢退款結果。
   - **其他 4xx**：Client 視為 `PermanentDecline`（永久性拒絕）。
 
 ### 端點 2：依冪等鍵查詢（對帳用）`GET {base_url}/v1/refunds/by-idempotency-key/{provider_idempotency_key}`
 當 `POST /v1/refunds` 發生 `TimeoutUnknownOutcome` 時，[`RefundExecutionService::reconcile_refund`](../crates/infrastructure/src/refund_execution.rs) 會呼叫此端點確認金流端真實狀態：
 - **Response**：
-  - **404 Not Found**：Client 視為 `GatewayQueryResult::NotFound`（金流端無紀錄，可安全重試）。
+  - **404 Not Found**：結果仍未確認。可能是查詢尚未同步或路徑設定錯誤，系統保留額度並重試對帳。
   - **2xx（JSON）**：依 `status` 欄位（不分大小寫）回傳對應結構：
     - 已成功：`{ "status": "SUCCEEDED", "provider_tx_id": "psp_tx_001", "amount_minor": 1000 }`
     - 已失敗：`{ "status": "FAILED", "reason": "餘額不足或銀行拒絕" }`
-    - 查無紀錄：`{ "status": "NOT_FOUND" }`
+    - 尚在處理或查詢資料未同步：`{ "status": "PENDING" }`，保留額度並重試對帳。
+    - 已確定未受理：`{ "status": "NOT_FOUND" }`。只有在確認原請求未受理、也不會稍後執行時才能回傳；系統可能沿用原鍵重試，或據此解除人工結案限制。若 PSP 只能回傳未確認的 404，Adapter 必須保留不確定性。
   - **429 / 5xx**：視為 `TransientUnavailable`。
   - **其他非 2xx / 404 狀態**：視為 `PermanentDecline`。
 
@@ -110,4 +112,10 @@
 1. **外部實作 Proxy / Adapter 服務（不需修改本專案程式碼）**：
    架設輕量中介服務實作上述 `/v1/refunds` 與 `/v1/refunds/by-idempotency-key/{provider_idempotency_key}` 契約，內部再轉呼叫目標 PSP API，並將 `PAYMENT_GATEWAY_BASE_URL` 指向該中介服務。
 2. **在本專案內新增專屬實作**：
-   在 `crates/infrastructure/src/` 新增實作 `PaymentGateway` trait 的 struct，並擴充 [`config.rs`](../crates/infrastructure/src/config.rs) 的 `PaymentGatewayKind` 與 [`payment_gateway.rs`](../crates/infrastructure/src/payment_gateway.rs) 的 `build_payment_gateway`。
+   在 `crates/infrastructure/src/` 新增實作 `PaymentGateway` trait 的 struct，並擴充 [`PaymentGatewayKind`](../crates/infrastructure/src/config/types.rs) 與 [`build_payment_gateway`](../crates/infrastructure/src/payment_gateway.rs)。
+
+### Sandbox 上線驗收
+
+- **受理後掉回應**：模擬 PSP 已受理，但 POST 逾時或回 5xx。對帳先回 `PENDING` 或 HTTP 404，再回成功。期間需保留原金額且不得重送 POST；最終只記帳、退款各一次。
+- **確定未受理**：對帳回明確 `NOT_FOUND` 後，使用同一冪等鍵重試，確認最後只退款一次。
+- **冪等鍵保存期**：以實際 PSP 確認保存期涵蓋自動重試、人工對帳及還原後的處理窗口。鍵過期或狀態不可查時，由財務比對 PSP 記錄後處理。

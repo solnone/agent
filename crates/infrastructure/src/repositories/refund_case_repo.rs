@@ -234,7 +234,7 @@ impl RefundCaseRepository for PgRefundCaseRepository {
             DomainError::Infrastructure(format!("refund case tx begin failed: {err}"))
         })?;
 
-        let _existing = refund_cases::Entity::find_by_id(id)
+        let existing = refund_cases::Entity::find_by_id(id)
             .lock_exclusive()
             .one(&tx)
             .await
@@ -242,6 +242,13 @@ impl RefundCaseRepository for PgRefundCaseRepository {
                 DomainError::Infrastructure(format!("refund case lock query failed: {err}"))
             })?
             .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
+        if existing.order_id != order_id
+            && !RefundCaseStatus::from_str(&existing.status)?.can_change_order()
+        {
+            return Err(DomainError::Conflict(
+                "cannot change the order after refund execution or case closure".to_owned(),
+            ));
+        }
 
         let active = refund_cases::ActiveModel {
             id: Set(id),

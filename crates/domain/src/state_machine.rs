@@ -6,6 +6,19 @@ use crate::{
 };
 
 impl RefundCaseStatus {
+    /// Once payment may have started, moving the case would move its reserved balance
+    /// to a different order.
+    pub const fn can_change_order(self) -> bool {
+        matches!(
+            self,
+            Self::Analyzing
+                | Self::WaitingCustomerInfo
+                | Self::EvaluatingEligibility
+                | Self::PendingHumanApproval
+                | Self::EscalatedApproval
+        )
+    }
+
     /// Returns `true` if transitioning from `self` to `target` is permitted by the state machine.
     pub const fn can_transition_to(self, target: Self) -> bool {
         matches!(
@@ -92,6 +105,11 @@ impl RefundCaseStatus {
 }
 
 impl RefundTxStatus {
+    /// Returns whether the amount must still be held against the order balance.
+    pub const fn holds_refund_balance(self) -> bool {
+        matches!(self, Self::Pending | Self::UnknownTimeout)
+    }
+
     /// Returns `true` if transitioning from `self` to `target` is permitted.
     pub const fn can_transition_to(self, target: Self) -> bool {
         matches!(

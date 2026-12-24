@@ -36,6 +36,7 @@ pub use ports::{
     LineContentFetcher, LineNotifier, ManualResolveCaseCommand, ManualResolveCaseOutcome,
     NotificationOutboxRepository, OrderRepository, PaymentGateway, RateLimitStore,
     RefundCaseRepository, RefundSettlementRepository, RefundTransactionRepository,
-    SessionLockGuard, SettleRefundCommand, SettleRefundOutcome, TokenRevocationStore,
-    TransitionRefundTxCommand, TransitionRefundTxOutcome, UpdateUserCommand, UserRepository,
+    ReserveRefundCommand, SessionLockGuard, SettleRefundCommand, SettleRefundOutcome,
+    TokenRevocationStore, TransitionRefundTxCommand, TransitionRefundTxOutcome, UpdateUserCommand,
+    UserRepository,
 };

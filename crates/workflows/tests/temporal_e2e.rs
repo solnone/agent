@@ -7,9 +7,25 @@ use domain::{
     RefundCaseStatus,
 };
 use infrastructure::FaultMode;
-use temporalio_client::{WorkflowExecuteUpdateOptions, WorkflowGetResultOptions};
+use temporalio_client::{
+    Client, WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions, WorkflowGetResultOptions,
+};
+use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use uuid::Uuid;
 use workflows::{HumanDecisionUpdate, RefundWorkflow, RefundWorkflowInput, RefundWorkflowTimings};
+
+async fn replay_server_history(client: &Client, workflow_id: &str) -> common::TestResult {
+    let history = client
+        .get_workflow_handle::<RefundWorkflow>(workflow_id)
+        .fetch_history(WorkflowFetchHistoryOptions::default());
+    let options = WorkflowReplayerOptions::new()
+        .register_workflow::<RefundWorkflow>()?
+        .build();
+    WorkflowReplayer::new(options)?
+        .replay_workflow(history)
+        .await?;
+    Ok(())
+}
 
 #[tokio::test]
 #[ignore = "requires running Temporal server (docker compose up -d temporal)"]
@@ -41,6 +57,7 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
         )
         .await?;
         assert_eq!(waiting.clarification_turns, 1);
+        replay_server_history(&ctx.client, &workflow_id).await?;
 
         // 2. Follow-up LINE message provides order_no + shipping reason -> pauses at PendingHumanApproval.
         let handle = ctx
@@ -65,6 +82,7 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
         .await?;
         let task_id = pending.approval_task_id.ok_or("missing approval_task_id")?;
         assert_eq!(pending.order_no.as_deref(), Some("ORD-2026-001"));
+        replay_server_history(&ctx.client, &workflow_id).await?;
 
         // 3. Human reviewer approves via Temporal #[update].
         let ack = handle
@@ -230,6 +248,7 @@ async fn live_temporal_timeout_after_commit_reconciles_with_zero_double_refund()
         assert!(output.provider_tx_id.is_some());
         assert_eq!(ctx.harness.gateway.committed_refund_count(), 1);
         assert_eq!(ctx.harness.gateway.total_execute_calls(), 1);
+        replay_server_history(&ctx.client, &workflow_id).await?;
         Ok(())
     })
     .await

@@ -2398,6 +2398,55 @@ async fn spawn_one_shot_http_server(
     (format!("http://{addr}"), handle)
 }
 
+#[tokio::test]
+async fn http_payment_gateway_requires_explicit_confirmation_before_releasing_refund() {
+    use domain::{GatewayError, GatewayQueryResult, GatewayRefundRequest};
+    use infrastructure::HttpPaymentGateway;
+
+    for (status, body, confirmed_absent) in [
+        ("404 Not Found", "{}", false),
+        ("200 OK", r#"{"status":"PENDING"}"#, false),
+        (
+            "200 OK",
+            r#"{"status":"SUCCEEDED","amount_minor":700}"#,
+            false,
+        ),
+        ("200 OK", r#"{"status":"NOT_FOUND"}"#, true),
+    ] {
+        let (url, server) = spawn_one_shot_http_server(status, body).await;
+        let gateway =
+            HttpPaymentGateway::new(url, SecretString::from("test-key".to_owned())).unwrap();
+        let result = gateway
+            .query_refund_by_idempotency_key("refund-case-test")
+            .await;
+        if confirmed_absent {
+            assert!(matches!(result, Ok(GatewayQueryResult::NotFound)));
+        } else {
+            assert!(matches!(result, Err(GatewayError::TransientUnavailable(_))));
+        }
+        server.await.unwrap();
+    }
+
+    for status in ["409 Conflict", "503 Service Unavailable"] {
+        let (url, server) = spawn_one_shot_http_server(status, "{}").await;
+        let gateway =
+            HttpPaymentGateway::new(url, SecretString::from("test-key".to_owned())).unwrap();
+        let result = gateway
+            .execute_refund(GatewayRefundRequest {
+                provider_idempotency_key: "refund-case-test".to_owned(),
+                order_no: "ORD-TEST".to_owned(),
+                amount: Money::new(700, Currency::Twd).unwrap(),
+                reason: "test".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            result,
+            Err(GatewayError::TimeoutUnknownOutcome(_))
+        ));
+        server.await.unwrap();
+    }
+}
+
 async fn deliver_via_stub_line_http(
     outbox_repo: std::sync::Arc<InMemoryNotificationOutboxRepository>,
     audit_repo: std::sync::Arc<InMemoryAuditLogRepository>,

@@ -247,6 +247,68 @@ pub trait RefundTransactionRepository: Send + Sync {
     ) -> Result<RefundTransaction, DomainError>;
 }
 
+/// Identifies the payment attempt and the order whose refundable balance it reserves.
+#[derive(Debug, Clone)]
+pub struct ReserveRefundCommand {
+    pub case_id: Uuid,
+    pub order_id: Uuid,
+    pub provider_idempotency_key: String,
+    pub amount: Money,
+}
+
+impl ReserveRefundCommand {
+    pub fn ensure_order_matches(&self, case: &RefundCase) -> Result<(), DomainError> {
+        if case
+            .order_id
+            .is_some_and(|order_id| order_id != self.order_id)
+        {
+            return Err(DomainError::Validation(
+                "refund case must be linked to the requested order".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An unlinked case may be bound only to an order owned by its customer.
+    pub fn ensure_order_owner(&self, case: &RefundCase, order: &Order) -> Result<(), DomainError> {
+        if case.order_id.is_none() && case.customer_line_id != order.customer_line_id {
+            return Err(DomainError::Validation(
+                "refund case customer does not own the requested order".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks replay ownership and whether a pending payment can be sent again.
+    pub fn should_resume(
+        &self,
+        case: &RefundCase,
+        tx: &RefundTransaction,
+    ) -> Result<bool, DomainError> {
+        if tx.case_id != self.case_id {
+            return Err(DomainError::Conflict(
+                "payment idempotency key belongs to another refund case".to_owned(),
+            ));
+        }
+        if tx.status != RefundTxStatus::Pending {
+            return Ok(false);
+        }
+        if case.order_id.is_none() {
+            return Err(DomainError::Conflict(
+                "existing refund transaction has no linked order; reconcile before retry"
+                    .to_owned(),
+            ));
+        }
+        if tx.amount != self.amount {
+            return Err(DomainError::Conflict(format!(
+                "pending refund transaction {} amount ({}) does not match requested ({})",
+                tx.id, tx.amount, self.amount
+            )));
+        }
+        Ok(true)
+    }
+}
+
 /// Command for atomically settling a confirmed gateway refund and optionally writing its audit entry.
 #[derive(Debug, Clone)]
 pub struct SettleRefundCommand {
@@ -313,6 +375,14 @@ pub struct ManualResolveCaseOutcome {
 /// Atomic multi-table persistence port preventing partial-refund double-deduction on retries.
 #[async_trait]
 pub trait RefundSettlementRepository: Send + Sync {
+    /// Atomically reserves order balance and moves the case to `RefundExecuting`.
+    /// Pending and unknown transactions hold their amount until settlement or confirmed failure.
+    /// Repeated calls with the same payment key return the existing transaction.
+    async fn reserve_refund(
+        &self,
+        cmd: ReserveRefundCommand,
+    ) -> Result<RefundTransaction, DomainError>;
+
     /// Atomically marks `tx_id` as `SUCCEEDED`, deducts order refundable balance once,
     /// transitions `case_id` to `REFUNDED` (with explicit reconciliation override allowed for a
     /// `FailedManualReview` case), and appends `audit_entry` (when provided and not a replay)

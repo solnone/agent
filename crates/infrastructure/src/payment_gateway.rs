@@ -328,6 +328,11 @@ impl HttpPaymentGateway {
                     "invalid gateway success response body: {err}"
                 ))
             })?;
+            if body.provider_tx_id.trim().is_empty() {
+                return Err(GatewayError::TimeoutUnknownOutcome(
+                    "gateway reported success without a transaction ID".to_owned(),
+                ));
+            }
             return Ok(GatewayRefundResponse {
                 provider_tx_id: body.provider_tx_id,
                 settled_at: body.settled_at,
@@ -335,7 +340,14 @@ impl HttpPaymentGateway {
         }
 
         let err_text = resp.text().await.unwrap_or_default();
-        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        if status.is_server_error()
+            || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::CONFLICT)
+        {
+            return Err(GatewayError::TimeoutUnknownOutcome(format!(
+                "payment gateway returned HTTP {status}: {err_text}"
+            )));
+        }
+        if status == StatusCode::TOO_MANY_REQUESTS {
             return Err(GatewayError::TransientUnavailable(format!(
                 "payment gateway returned HTTP {status}: {err_text}"
             )));
@@ -367,7 +379,9 @@ impl HttpPaymentGateway {
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {
-            return Ok(GatewayQueryResult::NotFound);
+            return Err(GatewayError::TransientUnavailable(
+                "gateway returned HTTP 404 without confirming the refund outcome".to_owned(),
+            ));
         }
         if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
             let err_text = resp.text().await.unwrap_or_default();
@@ -386,16 +400,28 @@ impl HttpPaymentGateway {
             GatewayError::TransientUnavailable(format!("invalid gateway query JSON: {err}"))
         })?;
         match body.status.trim().to_ascii_uppercase().as_str() {
-            "SUCCEEDED" => Ok(GatewayQueryResult::FoundSucceeded {
-                provider_tx_id: body.provider_tx_id.unwrap_or_default(),
-                amount_minor: body.amount_minor.unwrap_or(0),
-            }),
+            "SUCCEEDED" => match (body.provider_tx_id, body.amount_minor) {
+                (Some(provider_tx_id), Some(amount_minor))
+                    if !provider_tx_id.trim().is_empty() && amount_minor > 0 =>
+                {
+                    Ok(GatewayQueryResult::FoundSucceeded {
+                        provider_tx_id,
+                        amount_minor,
+                    })
+                }
+                _ => Err(GatewayError::TransientUnavailable(
+                    "gateway reported success without a valid transaction ID and amount".to_owned(),
+                )),
+            },
             "FAILED" => Ok(GatewayQueryResult::FoundFailed {
                 reason: body
                     .reason
                     .unwrap_or_else(|| "gateway reported failed refund".to_owned()),
             }),
             "NOT_FOUND" => Ok(GatewayQueryResult::NotFound),
+            "PENDING" => Err(GatewayError::TransientUnavailable(
+                "refund is still pending at the gateway".to_owned(),
+            )),
             other => Err(GatewayQueryResultParseError(other).into()),
         }
     }

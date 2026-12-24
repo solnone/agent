@@ -25,6 +25,30 @@ impl InMemoryRefundTransactionRepository {
     }
 }
 
+pub(super) fn insert_pending(
+    txs: &mut HashMap<Uuid, RefundTransaction>,
+    case_id: Uuid,
+    provider_idempotency_key: &str,
+    amount: Money,
+) -> RefundTransaction {
+    let now = Utc::now();
+    let tx = RefundTransaction {
+        id: Uuid::now_v7(),
+        case_id,
+        provider_idempotency_key: provider_idempotency_key.to_owned(),
+        amount,
+        status: RefundTxStatus::Pending,
+        provider_tx_id: None,
+        failure_reason: None,
+        attempt_count: 1,
+        last_reconciled_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    txs.insert(tx.id, tx.clone());
+    tx
+}
+
 #[async_trait]
 impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
     async fn create_pending(
@@ -42,22 +66,12 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
                 "duplicate provider_idempotency_key '{provider_idempotency_key}'"
             )));
         }
-        let now = Utc::now();
-        let tx = RefundTransaction {
-            id: Uuid::now_v7(),
+        Ok(insert_pending(
+            &mut guard,
             case_id,
-            provider_idempotency_key: provider_idempotency_key.to_owned(),
+            provider_idempotency_key,
             amount,
-            status: RefundTxStatus::Pending,
-            provider_tx_id: None,
-            failure_reason: None,
-            attempt_count: 1,
-            last_reconciled_at: None,
-            created_at: now,
-            updated_at: now,
-        };
-        guard.insert(tx.id, tx.clone());
-        Ok(tx)
+        ))
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<Option<RefundTransaction>, DomainError> {

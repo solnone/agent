@@ -166,12 +166,20 @@ printf '%s\n' '<STRONG_PASSWORD_12_PLUS_CHARS>' | \
 - `POST /api/v1/cases/{case_id}/manual-resolution`（需 `FINANCE_APPROVER` / `ADMIN` 角色、Maker-Checker 檢核與 `Idempotency-Key` Header）：
   - `MARK_REFUNDED`：線下完成退款後結案，必填 `manual_reference`（匯款／憑證編號），於單一 DB 交易內原子扣減訂單可退餘額並寫入稽核鏈。
   - `CLOSE_REJECTED`：人工覆核後駁回結案，必填 `note`（駁回原因），不扣減訂單可退餘額。
-  - 預設會在交易提交後以 best-effort 方式推播 LINE 通知顧客（可設 `notify_customer: false` 關閉）；通知失敗不會回滾已提交結算。
+  - 預設在結案交易內一併寫入通知 Outbox，再嘗試立即推播 LINE（可設 `notify_customer: false` 關閉）。結算成功與通知送達是不同狀態：`PENDING` 等候重送、`SENT` 已送出、`DEAD_LETTER` 需人工檢查。可查詢 `GET /api/v1/notifications?status=DEAD_LETTER`，修正原因後呼叫 `POST /api/v1/notifications/{notification_id}/retry`。
 
 > [!NOTE]
-> 為防止重複退款或漏記已撥款，`FAILED_MANUAL_REVIEW` 仍維持在自動化狀態機的終止狀態（不接受自動化 `settle_succeeded_refund`／`execute_refund` 路徑，亦不會讓後續 LINE 新訊息誤導回已結束的 Workflow）；人工結案前，案件內不得存在任何非 `FAILED` 的金流交易（`PENDING`、`UNKNOWN_TIMEOUT`、`SUCCEEDED`），否則端點會回傳 `409 Conflict`。可先由 `SERVICE_ACCOUNT`／`ADMIN` 呼叫 `POST /api/v1/internal/refunds/{tx_id}/reconcile`：若金流端確認已成功，系統會以單一交易原子結算為 `REFUNDED`；若確認失敗或查無紀錄，交易會轉為 `FAILED`，之後即可執行人工結案。
+> 人工結案前，案件內不得存在任何非 `FAILED` 金流交易（`PENDING`、`UNKNOWN_TIMEOUT`、`SUCCEEDED`），否則端點回傳 `409 Conflict`。可由 `SERVICE_ACCOUNT`／`ADMIN` 呼叫 `POST /api/v1/internal/refunds/{tx_id}/reconcile`：金流確認已成功時，系統原子結算為 `REFUNDED`；確認失敗或確定原請求未受理時，轉為 `FAILED`。若結果未明，系統繼續保留額度。`MARK_REFUNDED` 也會檢查同一訂單其他案件已保留的額度。
+
+### 退款額度保留與金流契約升級
+
+1. 暫停舊版 API、Worker 的退款執行，完成在途交易對帳，再套用 migration 並一起升級 API 與 Worker，避免舊版還能送出未保留額度的退款。
+2. 現有 `PENDING`、`UNKNOWN_TIMEOUT` 交易直接以關聯訂單計入保留額度；部署前調查未綁定訂單或可能超額的在途交易，並與金流紀錄核對。
+3. 若金流 Adapter 原本以 HTTP 404 表示確定未受理，升級為明確回傳 `200 {"status":"NOT_FOUND"}`，並完成[金流 Sandbox 驗收](PAYMENT_GATEWAY.md#sandbox-上線驗收)。
 
 ### 資料庫備份與還原
+
+先在隔離的環境演練。記錄可接受的資料損失（RPO）與恢復時間（RTO）；保留業務 DB、Temporal DB（含 visibility DB）和附件儲存的備份時間與版本。分開執行 `pg_dump` 不會得到跨系統一致的快照。
 
 ```bash
 # 備份業務帳本資料庫
@@ -186,6 +194,12 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T temporal-
 docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres \
   sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < backup_refund_YYYY-MM-DD.dump
 ```
+
+正式還原時，先停止 API、Worker 與入站流量，再還原兩套 DB 和附件。重新啟動可執行退款的 Worker 前：
+
+1. 比對備份時間點之後 PSP 已受理的退款，以及本地 `PENDING`／`UNKNOWN_TIMEOUT` 交易，處理任何 PSP 與帳本差異。
+2. 驗證業務稽核鏈、等待審核或補件的 Temporal 案件，以及附件是否可讀。
+3. 確認舊案件可在新版 Worker 繼續後，才恢復自動退款與 LINE 流量。CI 的 Temporal E2E 會 replay 實際測試伺服器產生的補件、待審核與金流對帳歷史；跨版本部署時也應保留上一版的測試歷史供重播。
 
 ### 零停機 JWT 金鑰輪替
 

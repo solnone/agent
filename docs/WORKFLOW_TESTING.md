@@ -158,7 +158,7 @@ Invoke-RestMethod http://localhost:3000/readyz
 2. 在「**案件查詢與異常人工處理**」區塊確認篩選器為 `FAILED_MANUAL_REVIEW`，點擊「**重新整理案件**」。
 3. 點擊任一異常案件的「**檢視詳情**」，在案件詳情卡片下方的「**金流交易紀錄**」確認 `Idempotency Key`、狀態、嘗試次數與失敗原因。
 4. 依實際線下處理結果執行人工結案（或呼叫 `POST /api/v1/cases/{case_id}/manual-resolution` 搭配 `Idempotency-Key`）：
-   - **人工標記已退（`MARK_REFUNDED`）**：點擊「人工標記已退」並輸入必填的線下退款／匯款憑證編號（`manual_reference`）與選填備註 → 案件轉為 `REFUNDED`，訂單可退餘額原子扣減一次，並 best-effort 推播 LINE 通知顧客（若該案仍有 `PENDING`／`UNKNOWN_TIMEOUT` 交易或已有 `SUCCEEDED` 交易，需先呼叫 `POST /api/v1/internal/refunds/{tx_id}/reconcile` 完成對帳，否則回傳 `409 Conflict`；對帳確認成功會直接原子結算為 `REFUNDED`）。
+   - **人工標記已退（`MARK_REFUNDED`）**：點擊「人工標記已退」並輸入必填的線下退款／匯款憑證編號（`manual_reference`）與選填備註。結算會扣減訂單餘額一次，並持久化待送的 LINE 通知。若同一訂單剩餘額度不足，或本案金流交易仍待對帳，結案會回傳 `409 Conflict`；對帳若確認已撥款，會直接結算為 `REFUNDED`。
    - **駁回結案（`CLOSE_REJECTED`）**：點擊「駁回結案」並輸入必填駁回原因（`note`）→ 案件轉為 `HUMAN_REJECTED`，訂單可退餘額維持不變（同樣要求案件內所有金流交易皆為 `FAILED`，未確認的交易須先對帳）。
 5. 點擊「**驗證 Audit Hash-Chain**」，確認 `MANUAL_REVIEW_CASE_RESOLVED` 稽核紀錄已寫入且 `valid: true`。
 
