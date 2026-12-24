@@ -193,3 +193,15 @@ docker compose -f docker-compose.prod.yml --env-file .env.prod exec -T postgres 
 ```bash
 docker compose -f docker-compose.prod.yml --env-file .env.prod logs -f --tail 100 api worker
 ```
+
+### 最小權限資料庫遷移（選用）
+
+若希望 `api` 與 `worker` 執行期僅使用 DML 權限（不含 DDL），可先以具備 DDL 權限的帳號執行一次性遷移，再將執行期環境變數設為 `RUN_MIGRATIONS_ON_STARTUP=false`：
+
+```bash
+# 以具備 DDL 權限的 DATABASE_URL 執行一次性 migration（內含 PostgreSQL advisory lock）
+DATABASE_URL="postgres://migrator:<password>@postgres:5432/refund_agent" \
+  docker compose -f docker-compose.prod.yml --env-file .env.prod run --rm --no-deps api /usr/local/bin/refund-api migrate
+```
+
+此外，生產環境 `NOTIFICATION_OUTBOX_API_RELAY_ENABLED` 預設為 `false`，由 `refund-worker` 專責輪詢 `notification_outbox` 與更新 `notification_outbox_queue_depth` 指標，避免多程序重複輪詢與指標重複加總。

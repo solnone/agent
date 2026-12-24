@@ -1038,57 +1038,72 @@ fn llm_context_window_bounds_default_and_validate() {
 fn notification_outbox_config_defaults_parses_and_validates_bounds() {
     let default_cfg = default_test_config();
     assert!(default_cfg.notification_outbox.enabled);
+    assert!(default_cfg.notification_outbox.api_relay_enabled);
     assert_eq!(default_cfg.notification_outbox.poll_interval_secs, 5);
     assert_eq!(default_cfg.notification_outbox.batch_size, 20);
     assert_eq!(default_cfg.notification_outbox.lease_secs, 60);
     assert_eq!(default_cfg.notification_outbox.base_backoff_secs, 30);
     assert_eq!(default_cfg.notification_outbox.max_backoff_secs, 1_800);
     assert_eq!(default_cfg.notification_outbox.max_attempts, 10);
+    assert_eq!(default_cfg.notification_outbox.retention_days, 30);
+    assert_eq!(
+        default_cfg
+            .notification_outbox
+            .orphan_attachment_retention_days,
+        7
+    );
+
+    let prod_cfg = production_test_config();
+    assert!(!prod_cfg.notification_outbox.api_relay_enabled);
 
     let custom = AppConfig::from_lookup(|key| match key {
-        "NOTIFICATION_OUTBOX_ENABLED" => Some("false".to_owned()),
+        "NOTIFICATION_OUTBOX_ENABLED" | "NOTIFICATION_OUTBOX_API_RELAY_ENABLED" => {
+            Some("false".to_owned())
+        }
         "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS" => Some("15".to_owned()),
         "NOTIFICATION_OUTBOX_BATCH_SIZE" => Some("50".to_owned()),
         "NOTIFICATION_OUTBOX_LEASE_SECS" => Some("120".to_owned()),
         "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS" => Some("10".to_owned()),
         "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS" => Some("600".to_owned()),
         "NOTIFICATION_OUTBOX_MAX_ATTEMPTS" => Some("7".to_owned()),
+        "NOTIFICATION_OUTBOX_RETENTION_DAYS" => Some("90".to_owned()),
+        "ORPHAN_ATTACHMENT_RETENTION_DAYS" => Some("14".to_owned()),
         _ => None,
     })
     .unwrap();
     assert!(!custom.notification_outbox.enabled);
+    assert!(!custom.notification_outbox.api_relay_enabled);
     assert_eq!(custom.notification_outbox.poll_interval_secs, 15);
     assert_eq!(custom.notification_outbox.batch_size, 50);
     assert_eq!(custom.notification_outbox.lease_secs, 120);
     assert_eq!(custom.notification_outbox.base_backoff_secs, 10);
     assert_eq!(custom.notification_outbox.max_backoff_secs, 600);
     assert_eq!(custom.notification_outbox.max_attempts, 7);
+    assert_eq!(custom.notification_outbox.retention_days, 90);
+    assert_eq!(
+        custom.notification_outbox.orphan_attachment_retention_days,
+        14
+    );
+}
 
-    assert!(matches!(
-        AppConfig::from_lookup(
-            |k| (k == "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS").then(|| "0".to_owned())
-        ),
-        Err(ConfigError::InvalidValue {
-            key: "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
-            ..
-        })
-    ));
-    assert!(matches!(
-        AppConfig::from_lookup(
-            |k| (k == "NOTIFICATION_OUTBOX_BATCH_SIZE").then(|| "501".to_owned())
-        ),
-        Err(ConfigError::InvalidValue {
-            key: "NOTIFICATION_OUTBOX_BATCH_SIZE",
-            ..
-        })
-    ));
-    assert!(matches!(
-        AppConfig::from_lookup(|k| (k == "NOTIFICATION_OUTBOX_LEASE_SECS").then(|| "4".to_owned())),
-        Err(ConfigError::InvalidValue {
-            key: "NOTIFICATION_OUTBOX_LEASE_SECS",
-            ..
-        })
-    ));
+#[test]
+fn notification_outbox_config_rejects_out_of_range_values() {
+    for (key, bad) in [
+        ("NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS", "0"),
+        ("NOTIFICATION_OUTBOX_BATCH_SIZE", "501"),
+        ("NOTIFICATION_OUTBOX_LEASE_SECS", "4"),
+        ("NOTIFICATION_OUTBOX_MAX_ATTEMPTS", "0"),
+        ("NOTIFICATION_OUTBOX_RETENTION_DAYS", "0"),
+        ("ORPHAN_ATTACHMENT_RETENTION_DAYS", "366"),
+    ] {
+        assert!(
+            matches!(
+                AppConfig::from_lookup(|k| (k == key).then(|| bad.to_owned())),
+                Err(ConfigError::InvalidValue { key: k, .. }) if k == key
+            ),
+            "expected InvalidValue for {key}={bad}"
+        );
+    }
     assert!(matches!(
         AppConfig::from_lookup(|k| match k {
             "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS" => Some("60".to_owned()),
@@ -1100,13 +1115,71 @@ fn notification_outbox_config_defaults_parses_and_validates_bounds() {
             ..
         })
     ));
-    assert!(matches!(
-        AppConfig::from_lookup(
-            |k| (k == "NOTIFICATION_OUTBOX_MAX_ATTEMPTS").then(|| "0".to_owned())
-        ),
-        Err(ConfigError::InvalidValue {
-            key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
-            ..
-        })
-    ));
+}
+
+#[test]
+fn run_migrations_on_startup_defaults_true_and_parses_false() {
+    assert!(default_test_config().run_migrations_on_startup);
+    let disabled = AppConfig::from_lookup(|key| match key {
+        "RUN_MIGRATIONS_ON_STARTUP" => Some("false".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(!disabled.run_migrations_on_startup);
+}
+
+#[test]
+fn workflow_timings_defaults_parses_and_validates_bounds() {
+    let default_cfg = default_test_config();
+    assert_eq!(
+        default_cfg.workflow_timings.clarification_timeout_secs,
+        86_400
+    );
+    assert_eq!(default_cfg.workflow_timings.approval_sla_secs, 14_400);
+    assert_eq!(
+        default_cfg.workflow_timings.escalated_approval_timeout_secs,
+        86_400
+    );
+    assert_eq!(default_cfg.workflow_timings.reconcile_backoff_secs, 5);
+    assert_eq!(default_cfg.workflow_timings.max_clarification_turns, 5);
+    assert_eq!(default_cfg.workflow_timings.max_request_info_rounds, 5);
+    assert_eq!(default_cfg.workflow_timings.max_payment_attempts, 3);
+
+    let custom = AppConfig::from_lookup(|key| match key {
+        "WORKFLOW_CLARIFICATION_TIMEOUT_SECS" => Some("3600".to_owned()),
+        "WORKFLOW_APPROVAL_SLA_SECS" => Some("1800".to_owned()),
+        "WORKFLOW_ESCALATED_APPROVAL_TIMEOUT_SECS" => Some("7200".to_owned()),
+        "WORKFLOW_RECONCILE_BACKOFF_SECS" => Some("15".to_owned()),
+        "WORKFLOW_MAX_CLARIFICATION_TURNS" => Some("8".to_owned()),
+        "WORKFLOW_MAX_REQUEST_INFO_ROUNDS" => Some("3".to_owned()),
+        "WORKFLOW_MAX_PAYMENT_ATTEMPTS" => Some("4".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(custom.workflow_timings.clarification_timeout_secs, 3_600);
+    assert_eq!(custom.workflow_timings.approval_sla_secs, 1_800);
+    assert_eq!(
+        custom.workflow_timings.escalated_approval_timeout_secs,
+        7_200
+    );
+    assert_eq!(custom.workflow_timings.reconcile_backoff_secs, 15);
+    assert_eq!(custom.workflow_timings.max_clarification_turns, 8);
+    assert_eq!(custom.workflow_timings.max_request_info_rounds, 3);
+    assert_eq!(custom.workflow_timings.max_payment_attempts, 4);
+
+    for (key, bad) in [
+        ("WORKFLOW_CLARIFICATION_TIMEOUT_SECS", "0"),
+        ("WORKFLOW_APPROVAL_SLA_SECS", "604801"),
+        ("WORKFLOW_ESCALATED_APPROVAL_TIMEOUT_SECS", "0"),
+        ("WORKFLOW_RECONCILE_BACKOFF_SECS", "3601"),
+        ("WORKFLOW_MAX_CLARIFICATION_TURNS", "51"),
+        ("WORKFLOW_MAX_REQUEST_INFO_ROUNDS", "0"),
+        ("WORKFLOW_MAX_PAYMENT_ATTEMPTS", "11"),
+    ] {
+        let err = AppConfig::from_lookup(|k| (k == key).then(|| bad.to_owned()));
+        assert!(
+            matches!(err, Err(ConfigError::InvalidValue { key: k, .. }) if k == key),
+            "expected InvalidValue for {key}={bad}, got {err:?}"
+        );
+    }
 }

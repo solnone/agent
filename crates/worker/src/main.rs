@@ -172,9 +172,13 @@ async fn init_activities(
         .await
         .context("failed to connect worker to PostgreSQL")?;
 
-    run_locked_migrations(&db)
-        .await
-        .context("failed to run SeaORM database migrations")?;
+    if config.run_migrations_on_startup {
+        run_locked_migrations(&db)
+            .await
+            .context("failed to run SeaORM database migrations")?;
+    } else {
+        info!("RUN_MIGRATIONS_ON_STARTUP=false; skipping worker startup database migrations");
+    }
 
     let infra = CoreInfrastructure::from_config(config, &db)
         .await

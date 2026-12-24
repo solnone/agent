@@ -303,4 +303,31 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         }
         Ok(counts)
     }
+
+    async fn purge_terminal_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError> {
+        let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let mut candidates: Vec<(DateTime<Utc>, Uuid)> = guard
+            .values()
+            .filter(|e| {
+                matches!(
+                    e.status,
+                    NotificationStatus::Sent | NotificationStatus::DeadLetter
+                ) && e.updated_at <= cutoff
+            })
+            .map(|e| (e.updated_at, e.id))
+            .collect();
+        candidates.sort_by_key(|(updated_at, id)| (*updated_at, *id));
+        let limit = usize::try_from(batch_limit.max(1)).unwrap_or(usize::MAX);
+        let mut purged = 0_u64;
+        for (_, id) in candidates.into_iter().take(limit) {
+            if guard.remove(&id).is_some() {
+                purged += 1;
+            }
+        }
+        Ok(purged)
+    }
 }

@@ -2359,3 +2359,306 @@ async fn atomic_settlement_and_outbox_rollback_on_invalid_case_transition() {
     ));
     assert_eq!(outbox.list_by_case(case.id).await.unwrap().len(), 0);
 }
+
+#[test]
+fn line_retry_key_for_notification_is_deterministic_rfc4122_uuid_v4() {
+    let notif_id = Uuid::now_v7();
+    let k1 = line_retry_key_for_notification(notif_id);
+    let k2 = line_retry_key_for_notification(notif_id);
+    assert_eq!(k1, k2);
+    let parsed = Uuid::parse_str(&k1).unwrap();
+    assert_eq!(parsed.get_version_num(), 4);
+}
+
+async fn spawn_one_shot_http_server(
+    status_line: &'static str,
+    body: &'static str,
+) -> (String, tokio::task::JoinHandle<Option<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let retry_key = raw.lines().find_map(|line| {
+            let (name, val) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("x-line-retry-key")
+                .then(|| val.trim().to_owned())
+        });
+        let resp = format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+        retry_key
+    });
+    (format!("http://{addr}"), handle)
+}
+
+async fn deliver_via_stub_line_http(
+    outbox_repo: std::sync::Arc<InMemoryNotificationOutboxRepository>,
+    audit_repo: std::sync::Arc<InMemoryAuditLogRepository>,
+    status_line: &'static str,
+    body: &'static str,
+    dedupe_key: &str,
+) -> (DeliveryAttemptResult, Option<String>) {
+    use std::sync::Arc;
+
+    use domain::{NewNotificationOutbox, NotificationChannel, NotificationEventKind};
+
+    let (url, server) = spawn_one_shot_http_server(status_line, body).await;
+    let notifier = Arc::new(
+        HttpLineNotifier::new(SecretString::from("test-line-token".to_owned()))
+            .unwrap()
+            .with_base_url(url),
+    );
+    let cfg = NotificationOutboxConfig {
+        max_attempts: 5,
+        ..NotificationOutboxConfig::default()
+    };
+    let svc = NotificationOutboxService::new(outbox_repo, notifier, audit_repo, "w", cfg);
+    let res = svc
+        .enqueue_and_deliver_now(
+            NewNotificationOutbox {
+                dedupe_key: dedupe_key.to_owned(),
+                case_id: None,
+                workflow_id: None,
+                trace_id: format!("t-{dedupe_key}"),
+                channel: NotificationChannel::Line,
+                event_kind: NotificationEventKind::WorkflowUpdate,
+                recipient_id: "U-LINE-TEST".to_owned(),
+                message: "hello".to_owned(),
+                max_attempts: 5,
+                next_attempt_at: Utc::now(),
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    let captured_key = server.await.unwrap();
+    (res, captured_key)
+}
+
+#[tokio::test]
+async fn http_line_notifier_sends_retry_key_and_classifies_4xx_vs_429_503() {
+    use std::sync::Arc;
+
+    use domain::NotificationStatus;
+
+    let outbox_repo = Arc::new(InMemoryNotificationOutboxRepository::new());
+    let audit_repo = Arc::new(InMemoryAuditLogRepository::new());
+
+    // 1. 200 OK sends deterministic X-Line-Retry-Key matching notification ID.
+    let (ok_res, captured_key) = deliver_via_stub_line_http(
+        outbox_repo.clone(),
+        audit_repo.clone(),
+        "200 OK",
+        "{}",
+        "http-line:ok",
+    )
+    .await;
+    let ok_entry = ok_res.into_entry();
+    assert_eq!(ok_entry.status, NotificationStatus::Sent);
+    assert_eq!(
+        captured_key.as_deref(),
+        Some(line_retry_key_for_notification(ok_entry.id).as_str())
+    );
+
+    // 2. Permanent 400 Bad Request dead-letters immediately on attempt 1.
+    let (bad_res, _) = deliver_via_stub_line_http(
+        outbox_repo.clone(),
+        audit_repo.clone(),
+        "400 Bad Request",
+        r#"{"message":"bad user"}"#,
+        "http-line:400",
+    )
+    .await;
+    assert!(matches!(
+        bad_res,
+        DeliveryAttemptResult::DeadLettered { .. }
+    ));
+    let bad_entry = bad_res.into_entry();
+    assert_eq!(bad_entry.status, NotificationStatus::DeadLetter);
+    assert_eq!(bad_entry.attempt_count, 1);
+
+    // 3. 429 Too Many Requests and 503 Service Unavailable schedule retry (Pending).
+    for (idx, status_line) in [
+        ("429", "429 Too Many Requests"),
+        ("503", "503 Service Unavailable"),
+    ] {
+        let (res, _) = deliver_via_stub_line_http(
+            outbox_repo.clone(),
+            audit_repo.clone(),
+            status_line,
+            r#"{"message":"busy"}"#,
+            &format!("http-line:{idx}"),
+        )
+        .await;
+        assert!(matches!(res, DeliveryAttemptResult::FailedRetryable { .. }));
+        let entry = res.into_entry();
+        assert_eq!(entry.status, NotificationStatus::Pending);
+        assert_eq!(entry.attempt_count, 1);
+    }
+}
+
+#[tokio::test]
+async fn notification_outbox_purge_terminal_before_preserves_pending_and_recent() {
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository, NotificationStatus,
+    };
+
+    let repo = InMemoryNotificationOutboxRepository::new();
+    let old_ts = Utc::now() - Duration::days(45);
+    let cutoff = Utc::now() - Duration::days(30);
+
+    let make = |key: &str| NewNotificationOutbox {
+        dedupe_key: key.to_owned(),
+        case_id: None,
+        workflow_id: None,
+        trace_id: format!("t-{key}"),
+        channel: NotificationChannel::Line,
+        event_kind: NotificationEventKind::WorkflowUpdate,
+        recipient_id: "U-GC".to_owned(),
+        message: "gc".to_owned(),
+        max_attempts: 3,
+        next_attempt_at: old_ts,
+    };
+
+    let (old_sent, _) = repo.enqueue_idempotent(make("old-sent")).await.unwrap();
+    let (old_dlq, _) = repo.enqueue_idempotent(make("old-dlq")).await.unwrap();
+    let (recent_sent, _) = repo.enqueue_idempotent(make("recent-sent")).await.unwrap();
+    let (pending, _) = repo.enqueue_idempotent(make("pending")).await.unwrap();
+
+    for id in [old_sent.id, old_dlq.id, recent_sent.id] {
+        let _ = repo
+            .claim_by_id_for_immediate_delivery(id, "gc-w", old_ts, 60, None)
+            .await
+            .unwrap();
+    }
+    let _ = repo
+        .mark_sent(old_sent.id, "gc-w", "LINE_PUSH", old_ts)
+        .await
+        .unwrap();
+    let _ = repo
+        .mark_attempt_failed(old_dlq.id, "gc-w", "400", old_ts, true, old_ts)
+        .await
+        .unwrap();
+    let _ = repo
+        .mark_sent(recent_sent.id, "gc-w", "LINE_PUSH", Utc::now())
+        .await
+        .unwrap();
+
+    let purged = repo.purge_terminal_before(cutoff, 100).await.unwrap();
+    assert_eq!(purged, 2);
+    assert!(repo.find_by_id(old_sent.id).await.unwrap().is_none());
+    assert!(repo.find_by_id(old_dlq.id).await.unwrap().is_none());
+    assert_eq!(
+        repo.find_by_id(recent_sent.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        NotificationStatus::Sent
+    );
+    assert_eq!(
+        repo.find_by_id(pending.id).await.unwrap().unwrap().status,
+        NotificationStatus::Pending
+    );
+}
+
+#[tokio::test]
+async fn attachment_gc_purges_only_old_unlinked_orphans_and_blobs() {
+    use std::sync::Arc;
+
+    use domain::{AttachmentStorage, CaseAttachmentRepository, CreateCaseAttachment};
+
+    let attachments = Arc::new(InMemoryCaseAttachmentRepository::new());
+    let storage = Arc::new(InMemoryAttachmentStorage::new());
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+
+    let orphan_old = attachments
+        .create(CreateCaseAttachment {
+            case_id: None,
+            workflow_id: "wf-orphan-old".to_owned(),
+            customer_line_id: "U-1".to_owned(),
+            line_message_id: "msg-orphan-old".to_owned(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 16,
+            sha256: "abc".to_owned(),
+            storage_key: "evidence/u1/orphan-old.png".to_owned(),
+        })
+        .await
+        .unwrap();
+    storage
+        .put(&orphan_old.storage_key, "image/png", b"old-blob".to_vec())
+        .await
+        .unwrap();
+
+    let linked_old = attachments
+        .create(CreateCaseAttachment {
+            case_id: Some(Uuid::now_v7()),
+            workflow_id: "wf-linked-old".to_owned(),
+            customer_line_id: "U-1".to_owned(),
+            line_message_id: "msg-linked-old".to_owned(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 16,
+            sha256: "def".to_owned(),
+            storage_key: "evidence/u1/linked-old.png".to_owned(),
+        })
+        .await
+        .unwrap();
+    storage
+        .put(&linked_old.storage_key, "image/png", b"linked".to_vec())
+        .await
+        .unwrap();
+
+    let gc = AttachmentIngestionService::new(attachments.clone(), storage.clone(), audit_logs);
+
+    // Cutoff in the past leaves both records untouched.
+    assert_eq!(
+        gc.purge_expired_orphans(Utc::now() - Duration::days(1), 10)
+            .await
+            .unwrap(),
+        0
+    );
+    // Cutoff in the future deletes only the unlinked orphan and its blob.
+    assert_eq!(
+        gc.purge_expired_orphans(Utc::now() + Duration::seconds(5), 10)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(
+        attachments
+            .find_by_id(orphan_old.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .get(&orphan_old.storage_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        attachments
+            .find_by_id(linked_old.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        storage
+            .get(&linked_old.storage_key)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}

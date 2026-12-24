@@ -1,11 +1,11 @@
 //! `PostgreSQL` repository for customer-uploaded case evidence attachments.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use domain::{CaseAttachment, CaseAttachmentRepository, CreateCaseAttachment, DomainError};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder, Set,
-    sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set, sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -161,6 +161,39 @@ impl CaseAttachmentRepository for PgCaseAttachmentRepository {
             })?;
 
         Ok(res.rows_affected)
+    }
+
+    async fn list_orphans_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<Vec<CaseAttachment>, DomainError> {
+        let rows = case_attachments::Entity::find()
+            .filter(case_attachments::Column::CaseId.is_null())
+            .filter(case_attachments::Column::CreatedAt.lte(cutoff.fixed_offset()))
+            .order_by_asc(case_attachments::Column::CreatedAt)
+            .order_by_asc(case_attachments::Column::Id)
+            .limit(batch_limit.max(1))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("orphan attachment query failed: {err}"))
+            })?;
+
+        Ok(rows.into_iter().map(model_to_domain).collect())
+    }
+
+    async fn delete_unlinked_by_id(&self, id: Uuid) -> Result<bool, DomainError> {
+        let res = case_attachments::Entity::delete_many()
+            .filter(case_attachments::Column::Id.eq(id))
+            .filter(case_attachments::Column::CaseId.is_null())
+            .exec(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("orphan attachment delete failed: {err}"))
+            })?;
+
+        Ok(res.rows_affected > 0)
     }
 }
 

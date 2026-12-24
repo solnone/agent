@@ -10,6 +10,65 @@ use crate::{
     money::Money,
 };
 
+const fn default_escalated_approval_timeout_secs() -> u64 {
+    86_400
+}
+
+const fn default_max_request_info_rounds() -> u32 {
+    5
+}
+
+/// Configurable durable workflow timers and retry bounds shared across API, Worker, and Workflows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefundWorkflowTimings {
+    /// How long to wait for customer follow-up clarification before expiring.
+    pub clarification_timeout_secs: u64,
+    /// SLA window before a pending human approval task is escalated.
+    pub approval_sla_secs: u64,
+    /// Final timeout window after SLA escalation before moving to manual review.
+    #[serde(default = "default_escalated_approval_timeout_secs")]
+    pub escalated_approval_timeout_secs: u64,
+    /// Backoff before querying payment gateway reconciliation after a timeout.
+    pub reconcile_backoff_secs: u64,
+    /// Maximum conversational clarification turns before expiring.
+    pub max_clarification_turns: u32,
+    /// Maximum times a human reviewer may send a case back for `REQUEST_INFO`.
+    #[serde(default = "default_max_request_info_rounds")]
+    pub max_request_info_rounds: u32,
+    /// Maximum payment execution / reconciliation cycles before escalating to manual review.
+    pub max_payment_attempts: u32,
+}
+
+impl Default for RefundWorkflowTimings {
+    fn default() -> Self {
+        Self {
+            clarification_timeout_secs: 86_400,
+            approval_sla_secs: 14_400,
+            escalated_approval_timeout_secs: default_escalated_approval_timeout_secs(),
+            reconcile_backoff_secs: 5,
+            max_clarification_turns: 5,
+            max_request_info_rounds: default_max_request_info_rounds(),
+            max_payment_attempts: 3,
+        }
+    }
+}
+
+impl RefundWorkflowTimings {
+    /// Short timer durations suitable for fast integration and end-to-end tests.
+    #[must_use]
+    pub const fn fast_for_test() -> Self {
+        Self {
+            clarification_timeout_secs: 15,
+            approval_sla_secs: 2,
+            escalated_approval_timeout_secs: 30,
+            reconcile_backoff_secs: 1,
+            max_clarification_turns: 5,
+            max_request_info_rounds: default_max_request_info_rounds(),
+            max_payment_attempts: 3,
+        }
+    }
+}
+
 /// Configurable business thresholds for refund eligibility and human review routing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefundPolicyConfig {

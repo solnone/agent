@@ -17,9 +17,11 @@ use serde::Serialize;
 
 use crate::config::{AppConfig, AppEnvironment};
 
-const LINE_REPLY_ENDPOINT: &str = "https://api.line.me/v2/bot/message/reply";
-const LINE_PUSH_ENDPOINT: &str = "https://api.line.me/v2/bot/message/push";
+const LINE_API_BASE_URL: &str = "https://api.line.me";
+const LINE_REPLY_PATH: &str = "/v2/bot/message/reply";
+const LINE_PUSH_PATH: &str = "/v2/bot/message/push";
 const LINE_DATA_CONTENT_BASE: &str = "https://api-data.line.me/v2/bot/message";
+const LINE_RETRY_KEY_HEADER: &str = "X-Line-Retry-Key";
 
 #[derive(Serialize)]
 struct LineTextMessage<'a> {
@@ -41,10 +43,28 @@ struct LinePushRequest<'a> {
     messages: [LineTextMessage<'a>; 1],
 }
 
+/// Classifies non-success LINE Messaging API HTTP responses so permanent 4xx errors
+/// fail fast into dead-letter queues instead of burning retry budgets.
+fn classify_line_http_error(status: StatusCode, err_body: &str) -> DomainError {
+    if status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+    {
+        return DomainError::Infrastructure(format!("LINE API returned {status}: {err_body}"));
+    }
+    if status.is_client_error() {
+        return DomainError::Validation(format!(
+            "LINE API permanently rejected request ({status}): {err_body}"
+        ));
+    }
+    DomainError::Infrastructure(format!("LINE API returned {status}: {err_body}"))
+}
+
 /// Production LINE Messaging API HTTP client.
 #[derive(Clone)]
 pub struct HttpLineNotifier {
     client: Client,
+    base_url: String,
     channel_access_token: SecretString,
 }
 
@@ -59,11 +79,27 @@ impl HttpLineNotifier {
             })?;
         Ok(Self {
             client,
+            base_url: LINE_API_BASE_URL.to_owned(),
             channel_access_token,
         })
     }
 
-    async fn post_json<T: Serialize + Sync>(&self, url: &str, body: &T) -> Result<(), DomainError> {
+    /// Overrides the LINE API base URL (useful for deterministic HTTP contract tests).
+    #[must_use]
+    pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim().trim_end_matches('/').to_owned();
+        if !trimmed.is_empty() {
+            self.base_url = trimmed;
+        }
+        self
+    }
+
+    async fn post_json<T: Serialize + Sync>(
+        &self,
+        path: &str,
+        body: &T,
+        retry_key: Option<&str>,
+    ) -> Result<(), DomainError> {
         let token = self.channel_access_token.expose_secret();
         if token.trim().is_empty() {
             return Err(DomainError::Validation(
@@ -71,23 +107,20 @@ impl HttpLineNotifier {
             ));
         }
 
-        let resp = self
-            .client
-            .post(url)
-            .bearer_auth(token)
-            .json(body)
-            .send()
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("LINE API request failed: {err}"))
-            })?;
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.post(&url).bearer_auth(token).json(body);
+        if let Some(key) = retry_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.header(LINE_RETRY_KEY_HEADER, key);
+        }
+
+        let resp = req.send().await.map_err(|err| {
+            DomainError::Infrastructure(format!("LINE API request failed: {err}"))
+        })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
-            return Err(DomainError::Infrastructure(format!(
-                "LINE API returned {status}: {err_body}"
-            )));
+            return Err(classify_line_http_error(status, &err_body));
         }
 
         Ok(())
@@ -101,15 +134,25 @@ impl LineNotifier for HttpLineNotifier {
             reply_token,
             messages: [LineTextMessage { kind: "text", text }],
         };
-        self.post_json(LINE_REPLY_ENDPOINT, &payload).await
+        self.post_json(LINE_REPLY_PATH, &payload, None).await
     }
 
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError> {
+        self.push_text_with_retry_key(customer_line_id, text, None)
+            .await
+    }
+
+    async fn push_text_with_retry_key(
+        &self,
+        customer_line_id: &str,
+        text: &str,
+        retry_key: Option<&str>,
+    ) -> Result<(), DomainError> {
         let payload = LinePushRequest {
             to: customer_line_id,
             messages: [LineTextMessage { kind: "text", text }],
         };
-        self.post_json(LINE_PUSH_ENDPOINT, &payload).await
+        self.post_json(LINE_PUSH_PATH, &payload, retry_key).await
     }
 }
 
@@ -119,6 +162,7 @@ pub struct RecordedLineMessage {
     pub target: String,
     pub kind: String,
     pub text: String,
+    pub retry_key: Option<String>,
     pub sent_at: DateTime<Utc>,
 }
 
@@ -157,11 +201,18 @@ impl MockLineNotifier {
             .map_or_else(|_| Vec::new(), |mut guard| std::mem::take(&mut *guard))
     }
 
-    fn record(&self, kind: &str, target: &str, text: &str) -> Result<(), DomainError> {
+    fn record(
+        &self,
+        kind: &str,
+        target: &str,
+        text: &str,
+        retry_key: Option<&str>,
+    ) -> Result<(), DomainError> {
         if self.log_messages {
             tracing::info!(
                 kind = kind,
                 target = target,
+                retry_key = retry_key,
                 text = text,
                 "LINE simulator outbound message"
             );
@@ -173,6 +224,7 @@ impl MockLineNotifier {
             target: target.to_owned(),
             kind: kind.to_owned(),
             text: text.to_owned(),
+            retry_key: retry_key.map(str::to_owned),
             sent_at: Utc::now(),
         });
         Ok(())
@@ -182,11 +234,20 @@ impl MockLineNotifier {
 #[async_trait]
 impl LineNotifier for MockLineNotifier {
     async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError> {
-        self.record("reply", reply_token, text)
+        self.record("reply", reply_token, text, None)
     }
 
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError> {
-        self.record("push", customer_line_id, text)
+        self.record("push", customer_line_id, text, None)
+    }
+
+    async fn push_text_with_retry_key(
+        &self,
+        customer_line_id: &str,
+        text: &str,
+        retry_key: Option<&str>,
+    ) -> Result<(), DomainError> {
+        self.record("push", customer_line_id, text, retry_key)
     }
 }
 

@@ -9,7 +9,7 @@ mod tests;
 
 use std::env;
 
-use domain::RefundPolicyConfig;
+use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 use secrecy::SecretString;
 
 use parse::{
@@ -18,6 +18,7 @@ use parse::{
     parse_llm_provider, parse_llm_tuning, parse_log_file_config, parse_log_format,
     parse_notification_outbox_config, parse_operational_endpoints, parse_payment_gateway_provider,
     parse_refund_policy, parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
+    parse_workflow_timings,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, ConfigError, DEFAULT_LLM_CALL_TIMEOUT_SECS,
@@ -25,6 +26,7 @@ pub use types::{
     DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
     DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
     DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS, DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
     DatabasePoolConfig, LlmProviderKind, LogFileConfig, LogFormat, LogRotation,
     MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS,
     MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS,
@@ -40,6 +42,7 @@ pub(super) const DEV_LINE_SECRET_DEFAULT: &str = "dev-line-secret";
 pub struct AppConfig {
     pub app_env: AppEnvironment,
     pub database_url: SecretString,
+    pub run_migrations_on_startup: bool,
     pub db_pool: DatabasePoolConfig,
     pub api_bind_addr: String,
     pub worker_metrics_bind_addr: Option<String>,
@@ -81,6 +84,7 @@ pub struct AppConfig {
     pub enable_line_simulator: bool,
     pub operational_endpoints: OperationalEndpointsConfig,
     pub refund_policy: RefundPolicyConfig,
+    pub workflow_timings: RefundWorkflowTimings,
     pub notification_outbox: NotificationOutboxConfig,
     pub cors_allowed_origins: Vec<String>,
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
@@ -109,6 +113,7 @@ impl AppConfig {
                 "DATABASE_URL",
                 "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
             )),
+            run_migrations_on_startup: parse_bool_env(&get, "RUN_MIGRATIONS_ON_STARTUP", true)?,
             db_pool: parse_db_pool_config(&get)?,
             api_bind_addr: env_or_default(&get, "API_BIND_ADDR", "0.0.0.0:3000"),
             worker_metrics_bind_addr: parse_worker_metrics_bind_addr(&get),
@@ -186,7 +191,8 @@ impl AppConfig {
             )?,
             operational_endpoints: parse_operational_endpoints(&get, app_env)?,
             refund_policy: parse_refund_policy(&get)?,
-            notification_outbox: parse_notification_outbox_config(&get)?,
+            workflow_timings: parse_workflow_timings(&get)?,
+            notification_outbox: parse_notification_outbox_config(&get, app_env)?,
             cors_allowed_origins: parse_cors_origins(&get, app_env),
             trusted_proxy_cidrs: parse_trusted_proxy_cidrs(&get)?,
             log_format: parse_log_format(&get)?,

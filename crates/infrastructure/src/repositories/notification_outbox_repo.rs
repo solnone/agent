@@ -487,6 +487,34 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
         }
         Ok(counts)
     }
+
+    async fn purge_terminal_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError> {
+        let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
+        let res = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM notification_outbox \
+                 WHERE id IN ( \
+                     SELECT id FROM notification_outbox \
+                     WHERE status IN ('SENT', 'DEAD_LETTER') AND updated_at <= $1 \
+                     ORDER BY updated_at ASC \
+                     LIMIT $2 \
+                 )",
+                [cutoff.fixed_offset().into(), limit.into()],
+            ))
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!(
+                    "notification outbox purge_terminal_before failed: {err}"
+                ))
+            })?;
+        Ok(res.rows_affected())
+    }
 }
 
 pub(crate) fn model_to_domain(

@@ -60,6 +60,16 @@ pub struct OutboxBatchSummary {
     pub dead_lettered: usize,
 }
 
+/// Derives a deterministic RFC 4122 `UUIDv4` string suitable for LINE's `X-Line-Retry-Key`
+/// header from a persistent notification outbox entry ID.
+pub fn line_retry_key_for_notification(notification_id: Uuid) -> String {
+    let mut bytes = *notification_id.as_bytes();
+    // Set version nibble to 4 and RFC 4122 variant bits (10xx).
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
 /// Computes bounded exponential retry backoff in seconds for the given failed `attempt_count`.
 ///
 /// `attempt_count == 1` returns `base_secs`, doubling each attempt up to `max_secs`.
@@ -406,8 +416,9 @@ impl NotificationOutboxService {
                 }
             }
         }
+        let retry_key = line_retry_key_for_notification(entry.id);
         self.line_notifier
-            .push_text(&entry.recipient_id, &entry.message)
+            .push_text_with_retry_key(&entry.recipient_id, &entry.message, Some(&retry_key))
             .await?;
         Ok("LINE_PUSH")
     }

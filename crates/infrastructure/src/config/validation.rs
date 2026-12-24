@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddr;
 
-use domain::RefundPolicyConfig;
+use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 use secrecy::ExposeSecret;
 
 use crate::auth::MIN_JWT_SECRET_LEN;
@@ -23,6 +23,7 @@ impl AppConfig {
     /// Enforces baseline secret length and strict production security invariants.
     pub fn validate(&self) -> Result<(), ConfigError> {
         validate_refund_policy(&self.refund_policy)?;
+        validate_workflow_timings(&self.workflow_timings)?;
         validate_db_pool(&self.db_pool)?;
         validate_log_file(&self.log_file)?;
         validate_notification_outbox(&self.notification_outbox)?;
@@ -398,6 +399,73 @@ fn validate_refund_policy(policy: &RefundPolicyConfig) -> Result<(), ConfigError
     Ok(())
 }
 
+fn validate_workflow_timings(timings: &RefundWorkflowTimings) -> Result<(), ConfigError> {
+    const MAX_WORKFLOW_WAIT_SECS: u64 = 604_800; // 7 days
+
+    for (key, value, min, max) in [
+        (
+            "WORKFLOW_CLARIFICATION_TIMEOUT_SECS",
+            timings.clarification_timeout_secs,
+            1,
+            MAX_WORKFLOW_WAIT_SECS,
+        ),
+        (
+            "WORKFLOW_APPROVAL_SLA_SECS",
+            timings.approval_sla_secs,
+            1,
+            MAX_WORKFLOW_WAIT_SECS,
+        ),
+        (
+            "WORKFLOW_ESCALATED_APPROVAL_TIMEOUT_SECS",
+            timings.escalated_approval_timeout_secs,
+            1,
+            MAX_WORKFLOW_WAIT_SECS,
+        ),
+        (
+            "WORKFLOW_RECONCILE_BACKOFF_SECS",
+            timings.reconcile_backoff_secs,
+            1,
+            3_600,
+        ),
+    ] {
+        if !(min..=max).contains(&value) {
+            return Err(ConfigError::InvalidValue {
+                key,
+                reason: format!("must be between {min} and {max}"),
+            });
+        }
+    }
+
+    for (key, value, min, max) in [
+        (
+            "WORKFLOW_MAX_CLARIFICATION_TURNS",
+            timings.max_clarification_turns,
+            1,
+            50,
+        ),
+        (
+            "WORKFLOW_MAX_REQUEST_INFO_ROUNDS",
+            timings.max_request_info_rounds,
+            1,
+            20,
+        ),
+        (
+            "WORKFLOW_MAX_PAYMENT_ATTEMPTS",
+            timings.max_payment_attempts,
+            1,
+            10,
+        ),
+    ] {
+        if !(min..=max).contains(&value) {
+            return Err(ConfigError::InvalidValue {
+                key,
+                reason: format!("must be between {min} and {max}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), ConfigError> {
     if !(1..=3_600).contains(&cfg.poll_interval_secs) {
         return Err(ConfigError::InvalidValue {
@@ -433,6 +501,18 @@ fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), Co
         return Err(ConfigError::InvalidValue {
             key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
             reason: "must be between 1 and 100".to_owned(),
+        });
+    }
+    if !(1..=3_650).contains(&cfg.retention_days) {
+        return Err(ConfigError::InvalidValue {
+            key: "NOTIFICATION_OUTBOX_RETENTION_DAYS",
+            reason: "must be between 1 and 3650".to_owned(),
+        });
+    }
+    if !(1..=365).contains(&cfg.orphan_attachment_retention_days) {
+        return Err(ConfigError::InvalidValue {
+            key: "ORPHAN_ATTACHMENT_RETENTION_DAYS",
+            reason: "must be between 1 and 365".to_owned(),
         });
     }
     Ok(())

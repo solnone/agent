@@ -8,12 +8,15 @@ use api::{
     rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter},
     state::AppState,
 };
-use chrono::Utc;
-use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use domain::{
+    AttachmentStorage, AuditLogRepository, CaseAttachmentRepository, CustomerSessionLock,
+    IdempotencyStore, NotificationOutboxRepository, RateLimitStore, TokenRevocationStore,
+};
 use infrastructure::{
-    AppConfig, CoreInfrastructure, JwtService, PgCustomerSessionLock, PgIdempotencyStore,
-    PgRateLimitStore, PgTokenRevocationStore, connect_database, connect_session_lock_database,
-    init_tracing_with_file, shutdown_signal,
+    AppConfig, AttachmentIngestionService, CoreInfrastructure, JwtService, PgCustomerSessionLock,
+    PgIdempotencyStore, PgRateLimitStore, PgTokenRevocationStore, connect_database,
+    connect_session_lock_database, init_tracing_with_file, shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
@@ -26,15 +29,71 @@ const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
 const ROOT_USAGE: &str = "\
 Usage:
   refund-api                                   Start the Business API HTTP server
+  refund-api migrate                           Run pending database migrations and exit
   refund-api bootstrap-admin [options]         Create or update the initial ADMIN account
   refund-api --help                            Print this help message
 ";
+const MIGRATE_USAGE: &str = "\
+Usage:
+  refund-api migrate                           Run pending SeaORM migrations under an advisory lock
+
+Options:
+  -h, --help                                   Print this help message
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrateCliAction {
+    Help(&'static str),
+    Run,
+}
+
+fn parse_migrate_args<I, S>(args: I) -> anyhow::Result<MigrateCliAction>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let mut iter = args.into_iter().map(Into::into);
+    match iter.next() {
+        None => Ok(MigrateCliAction::Run),
+        Some(arg) if matches!(arg.as_str(), "-h" | "--help") => {
+            Ok(MigrateCliAction::Help(MIGRATE_USAGE))
+        }
+        Some(other) => {
+            anyhow::bail!("unknown migrate argument '{other}'; run with --help for usage")
+        }
+    }
+}
+
+async fn run_migrate_cli(args: Vec<String>) -> anyhow::Result<()> {
+    match parse_migrate_args(args)? {
+        MigrateCliAction::Help(usage) => {
+            print!("{usage}");
+            Ok(())
+        }
+        MigrateCliAction::Run => {
+            let config =
+                AppConfig::from_env().context("failed to load application configuration")?;
+            let _log_guard =
+                init_tracing_with_file(config.log_format, "refund-migrate", &config.log_file)
+                    .context("failed to initialize migration logging")?;
+            let db = connect_database(&config)
+                .await
+                .context("failed to connect to PostgreSQL")?;
+            run_locked_migrations(&db)
+                .await
+                .context("failed to run SeaORM database migrations")?;
+            info!("database migrations completed successfully");
+            Ok(())
+        }
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let mut args = std::env::args().skip(1);
     if let Some(first) = args.next() {
         return match first.as_str() {
+            "migrate" => run_migrate_cli(args.collect()).await,
             "bootstrap-admin" => api::bootstrap::run_bootstrap_cli(args.collect()).await,
             "-h" | "--help" => {
                 print!("{ROOT_USAGE}");
@@ -59,21 +118,35 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("failed to connect session lock pool to PostgreSQL")?;
 
-    run_locked_migrations(&db)
-        .await
-        .context("failed to run SeaORM database migrations")?;
+    if config.run_migrations_on_startup {
+        run_locked_migrations(&db)
+            .await
+            .context("failed to run SeaORM database migrations")?;
+    } else {
+        info!("RUN_MIGRATIONS_ON_STARTUP=false; skipping startup database migrations");
+    }
 
     let (state, idempotency, rate_limit_store, token_revocations) =
         build_app_state(config.clone(), db, session_lock_db, metrics_handle).await?;
 
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
-    let gc_task = spawn_background_gc_task(
+    let gc_targets = BackgroundGcTargets {
         idempotency,
-        rate_limit_store,
+        rate_limits: rate_limit_store,
         token_revocations,
-        gc_shutdown_rx.clone(),
-    );
-    let outbox_relay_task = if state.notification_outbox_config.enabled {
+        notification_outbox: Arc::clone(&state.notification_outbox),
+        attachments: Arc::clone(&state.attachments),
+        attachment_storage: Arc::clone(&state.attachment_storage),
+        audit_logs: Arc::clone(&state.audit_logs),
+        outbox_retention_days: state.notification_outbox_config.retention_days,
+        orphan_attachment_retention_days: state
+            .notification_outbox_config
+            .orphan_attachment_retention_days,
+    };
+    let gc_task = spawn_background_gc_task(gc_targets, gc_shutdown_rx.clone());
+    let outbox_relay_task = if state.notification_outbox_config.enabled
+        && state.notification_outbox_config.api_relay_enabled
+    {
         let relay_service = Arc::new(state.notification_outbox_service("api-outbox-relay"));
         info!(
             poll_interval_secs = state.notification_outbox_config.poll_interval_secs,
@@ -83,7 +156,11 @@ async fn main() -> anyhow::Result<()> {
         );
         Some(relay_service.spawn_relay_loop(gc_shutdown_rx))
     } else {
-        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping API notification outbox relay");
+        info!(
+            enabled = state.notification_outbox_config.enabled,
+            api_relay_enabled = state.notification_outbox_config.api_relay_enabled,
+            "API notification outbox relay disabled (delegated to refund-worker)"
+        );
         None
     };
 
@@ -203,10 +280,10 @@ async fn build_workflow_dispatcher(
             task_queue = %config.temporal_task_queue,
             "connected API WorkflowDispatcher to Temporal"
         );
-        return Ok(Arc::new(TemporalWorkflowDispatcher::new(
-            client,
-            config.temporal_task_queue.clone(),
-        )));
+        return Ok(Arc::new(
+            TemporalWorkflowDispatcher::new(client, config.temporal_task_queue.clone())
+                .with_timings(config.workflow_timings.clone()),
+        ));
     }
 
     if config.app_env == infrastructure::AppEnvironment::Production {
@@ -216,10 +293,76 @@ async fn build_workflow_dispatcher(
     Ok(Arc::new(RecordingWorkflowDispatcher::new()))
 }
 
-fn spawn_background_gc_task(
+struct BackgroundGcTargets {
     idempotency: Arc<dyn IdempotencyStore>,
     rate_limits: Arc<dyn RateLimitStore>,
     token_revocations: Arc<dyn TokenRevocationStore>,
+    notification_outbox: Arc<dyn NotificationOutboxRepository>,
+    attachments: Arc<dyn CaseAttachmentRepository>,
+    attachment_storage: Arc<dyn AttachmentStorage>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    outbox_retention_days: u64,
+    orphan_attachment_retention_days: u64,
+}
+
+fn log_gc_result(label: &'static str, result: Result<u64, domain::DomainError>) {
+    match result {
+        Ok(purged) if purged > 0 => info!(purged, target = label, "background GC purged records"),
+        Ok(_) => {}
+        Err(err) => warn!(target = label, error = %err, "background GC purge failed"),
+    }
+}
+
+async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
+    log_gc_result(
+        "idempotency_keys",
+        targets
+            .idempotency
+            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
+            .await,
+    );
+    log_gc_result(
+        "rate_limit_buckets",
+        targets
+            .rate_limits
+            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
+            .await,
+    );
+    log_gc_result(
+        "revoked_tokens",
+        targets
+            .token_revocations
+            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
+            .await,
+    );
+
+    let outbox_days = i64::try_from(targets.outbox_retention_days).unwrap_or(30);
+    let outbox_cutoff = now - ChronoDuration::days(outbox_days);
+    log_gc_result(
+        "notification_outbox",
+        targets
+            .notification_outbox
+            .purge_terminal_before(outbox_cutoff, BACKGROUND_GC_BATCH_LIMIT)
+            .await,
+    );
+
+    let orphan_days = i64::try_from(targets.orphan_attachment_retention_days).unwrap_or(7);
+    let orphan_cutoff = now - ChronoDuration::days(orphan_days);
+    let attachment_gc = AttachmentIngestionService::new(
+        Arc::clone(&targets.attachments),
+        Arc::clone(&targets.attachment_storage),
+        Arc::clone(&targets.audit_logs),
+    );
+    log_gc_result(
+        "orphan_case_attachments",
+        attachment_gc
+            .purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
+            .await,
+    );
+}
+
+fn spawn_background_gc_task(
+    targets: BackgroundGcTargets,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -230,34 +373,7 @@ fn spawn_background_gc_task(
         loop {
             tokio::select! {
                 _ = interval.tick() => {
-                    let now = Utc::now();
-                    match idempotency.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
-                        Ok(purged) if purged > 0 => {
-                            info!(purged, "purged expired idempotency keys");
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(error = %err, "idempotency key purge failed");
-                        }
-                    }
-                    match rate_limits.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
-                        Ok(purged) if purged > 0 => {
-                            info!(purged, "purged expired rate-limit buckets");
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(error = %err, "rate-limit bucket purge failed");
-                        }
-                    }
-                    match token_revocations.purge_expired(now, BACKGROUND_GC_BATCH_LIMIT).await {
-                        Ok(purged) if purged > 0 => {
-                            info!(purged, "purged expired revoked tokens");
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            warn!(error = %err, "revoked token purge failed");
-                        }
-                    }
+                    run_background_gc_cycle(&targets, Utc::now()).await;
                 }
                 _ = shutdown_rx.changed() => {
                     break;
@@ -278,5 +394,22 @@ mod tests {
         assert!(build_workflow_dispatcher(&config).await.is_ok());
         config.app_env = AppEnvironment::Production;
         assert!(build_workflow_dispatcher(&config).await.is_err());
+    }
+
+    #[test]
+    fn parse_migrate_args_handles_run_help_and_unknown_flag() {
+        assert_eq!(
+            parse_migrate_args(Vec::<String>::new()).unwrap(),
+            MigrateCliAction::Run
+        );
+        assert_eq!(
+            parse_migrate_args(["--help"]).unwrap(),
+            MigrateCliAction::Help(MIGRATE_USAGE)
+        );
+        assert_eq!(
+            parse_migrate_args(["-h"]).unwrap(),
+            MigrateCliAction::Help(MIGRATE_USAGE)
+        );
+        assert!(parse_migrate_args(["--bogus"]).is_err());
     }
 }

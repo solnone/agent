@@ -100,6 +100,13 @@ impl TemporalWorkflowDispatcher {
         }
     }
 
+    /// Overrides the durable [`RefundWorkflowTimings`] applied to newly started workflows.
+    #[must_use]
+    pub const fn with_timings(mut self, timings: RefundWorkflowTimings) -> Self {
+        self.timings = timings;
+        self
+    }
+
     async fn signal_with_start_customer(
         &self,
         workflow_id: &str,

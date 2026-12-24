@@ -416,6 +416,16 @@ pub trait PaymentGateway: Send + Sync {
 pub trait LineNotifier: Send + Sync {
     async fn reply_text(&self, reply_token: &str, text: &str) -> Result<(), DomainError>;
     async fn push_text(&self, customer_line_id: &str, text: &str) -> Result<(), DomainError>;
+
+    /// Pushes a text message with an optional `X-Line-Retry-Key` `UUIDv4` for idempotency.
+    async fn push_text_with_retry_key(
+        &self,
+        customer_line_id: &str,
+        text: &str,
+        _retry_key: Option<&str>,
+    ) -> Result<(), DomainError> {
+        self.push_text(customer_line_id, text).await
+    }
 }
 
 /// LINE Messaging API binary content retrieval port.
@@ -465,6 +475,17 @@ pub trait CaseAttachmentRepository: Send + Sync {
         workflow_id: &str,
         case_id: Uuid,
     ) -> Result<u64, DomainError>;
+
+    /// Lists up to `batch_limit` unlinked attachments (`case_id IS NULL`) created at or before `cutoff`.
+    async fn list_orphans_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<Vec<crate::model::CaseAttachment>, DomainError>;
+
+    /// Deletes an unlinked (`case_id IS NULL`) attachment record by ID.
+    /// Returns `Ok(false)` if absent or already linked to a case.
+    async fn delete_unlinked_by_id(&self, id: Uuid) -> Result<bool, DomainError>;
 }
 
 /// Pluggable binary object storage port for case evidence attachments.
@@ -605,4 +626,11 @@ pub trait NotificationOutboxRepository: Send + Sync {
 
     /// Returns aggregate counts of outbox entries per lifecycle status.
     async fn count_by_status(&self) -> Result<NotificationStatusCounts, DomainError>;
+
+    /// Deletes up to `batch_limit` terminal (`SENT` / `DEAD_LETTER`) rows updated at or before `cutoff`.
+    async fn purge_terminal_before(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError>;
 }

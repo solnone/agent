@@ -306,12 +306,19 @@ pub const DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS: u64 = 30;
 pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS: u64 = 1_800;
 /// Default maximum delivery attempts before dead-lettering a notification.
 pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS: i32 = 10;
+/// Default retention period (days) for terminal (`SENT` / `DEAD_LETTER`) outbox records.
+pub const DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS: u64 = 30;
+/// Default retention period (days) for unlinked orphan evidence attachments (`case_id IS NULL`).
+pub const DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS: u64 = 7;
 
 /// Configuration for the transactional notification outbox and asynchronous relay workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotificationOutboxConfig {
-    /// Enables the background relay loop inside API/Worker processes.
+    /// Enables the notification outbox relay subsystem overall.
     pub enabled: bool,
+    /// Enables the background relay loop inside `refund-api`.
+    /// Defaults to `false` in production so `refund-worker` owns polling and queue-depth metrics.
+    pub api_relay_enabled: bool,
     /// Seconds between relay poll ticks.
     pub poll_interval_secs: u64,
     /// Maximum outbox entries claimed per batch.
@@ -324,18 +331,25 @@ pub struct NotificationOutboxConfig {
     pub max_backoff_secs: u64,
     /// Maximum failed delivery attempts before transitioning to `DEAD_LETTER`.
     pub max_attempts: i32,
+    /// Retention window in days for terminal (`SENT` / `DEAD_LETTER`) outbox rows.
+    pub retention_days: u64,
+    /// Retention window in days for unlinked orphan case attachments and blobs.
+    pub orphan_attachment_retention_days: u64,
 }
 
 impl Default for NotificationOutboxConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            api_relay_enabled: true,
             poll_interval_secs: DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
             batch_size: DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
             lease_secs: DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
             base_backoff_secs: DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
             max_backoff_secs: DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
             max_attempts: DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+            retention_days: DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+            orphan_attachment_retention_days: DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
         }
     }
 }

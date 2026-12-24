@@ -5,10 +5,10 @@
 use chrono::{Duration, Utc};
 use domain::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogRepository,
-    CreateRefundCase, Currency, DomainError, IdempotencyBeginResult, IdempotencyStore, Money,
-    NewAuditLog, Order, OrderRepository, OrderStatus, RefundCaseRepository, RefundCaseStatus,
-    RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus, RiskLevel,
-    UserRepository, UserRole,
+    CaseAttachmentRepository, CreateRefundCase, Currency, DomainError, IdempotencyBeginResult,
+    IdempotencyStore, Money, NewAuditLog, Order, OrderRepository, OrderStatus,
+    RefundCaseRepository, RefundCaseStatus, RefundSettlementRepository,
+    RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRepository, UserRole,
 };
 use infrastructure::{
     PgApprovalTaskRepository, PgAuditLogRepository, PgCaseAttachmentRepository, PgIdempotencyStore,
@@ -1281,10 +1281,12 @@ async fn verify_notification_outbox(db: &DatabaseConnection) -> TestResult {
         .ok_or("expected outbox entry from settlement")?;
     assert_eq!(entry.status, NotificationStatus::Pending);
 
-    verify_notification_outbox_lifecycle(&outbox, &settlement_repo, &tx, &case, &entry, past).await
+    verify_notification_outbox_lifecycle(db, &outbox, &settlement_repo, &tx, &case, &entry, past)
+        .await
 }
 
 async fn verify_notification_outbox_lifecycle(
+    db: &DatabaseConnection,
     outbox: &infrastructure::PgNotificationOutboxRepository,
     settlement_repo: &PgRefundSettlementRepository,
     tx: &domain::RefundTransaction,
@@ -1401,5 +1403,47 @@ async fn verify_notification_outbox_lifecycle(
 
     let counts = outbox.count_by_status().await?;
     assert!(counts.sent >= 1);
+
+    verify_gc_purges(db, outbox, case).await
+}
+
+async fn verify_gc_purges(
+    db: &DatabaseConnection,
+    outbox: &infrastructure::PgNotificationOutboxRepository,
+    case: &domain::RefundCase,
+) -> TestResult {
+    use domain::NotificationOutboxRepository;
+
+    // Bounded purge deletes only terminal rows at or before cutoff.
+    assert_eq!(
+        outbox
+            .purge_terminal_before(Utc::now() - Duration::days(365), 10)
+            .await?,
+        0
+    );
+    let _ = outbox
+        .purge_terminal_before(Utc::now() + Duration::seconds(5), 10)
+        .await?;
+
+    // Orphan attachment listing and guarded deletion only remove unlinked rows.
+    let att_repo = infrastructure::PgCaseAttachmentRepository::new(db.clone());
+    let orphan = att_repo
+        .create(domain::CreateCaseAttachment {
+            case_id: None,
+            workflow_id: format!("wf-pg-orphan-{}", Uuid::new_v4()),
+            customer_line_id: case.customer_line_id.clone(),
+            line_message_id: format!("msg-pg-orphan-{}", Uuid::new_v4()),
+            content_type: "image/png".to_owned(),
+            size_bytes: 12,
+            sha256: "pg-orphan-sha".to_owned(),
+            storage_key: format!("evidence/pg/orphan-{}.png", Uuid::new_v4()),
+        })
+        .await?;
+    let orphans = att_repo
+        .list_orphans_older_than(Utc::now() + Duration::seconds(5), 100)
+        .await?;
+    assert!(orphans.iter().any(|a| a.id == orphan.id));
+    assert!(att_repo.delete_unlinked_by_id(orphan.id).await?);
+    assert!(!att_repo.delete_unlinked_by_id(orphan.id).await?);
     Ok(())
 }

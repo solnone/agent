@@ -1,6 +1,6 @@
 //! Environment variable parsing helpers for [`super::AppConfig`].
 
-use domain::RefundPolicyConfig;
+use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 use secrecy::SecretString;
 
 use super::types::{
@@ -8,6 +8,7 @@ use super::types::{
     DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
     DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS, DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
     DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS, DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
+    DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS, DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
     DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
     LogFormat, LogRotation, NotificationOutboxConfig, OperationalEndpointsConfig,
     PaymentGatewayKind, TrustedProxyCidr,
@@ -473,8 +474,53 @@ where
     })
 }
 
+pub(super) fn parse_workflow_timings<F>(get: &F) -> Result<RefundWorkflowTimings, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let defaults = RefundWorkflowTimings::default();
+    Ok(RefundWorkflowTimings {
+        clarification_timeout_secs: parse_u64_env(
+            get,
+            "WORKFLOW_CLARIFICATION_TIMEOUT_SECS",
+            defaults.clarification_timeout_secs,
+        )?,
+        approval_sla_secs: parse_u64_env(
+            get,
+            "WORKFLOW_APPROVAL_SLA_SECS",
+            defaults.approval_sla_secs,
+        )?,
+        escalated_approval_timeout_secs: parse_u64_env(
+            get,
+            "WORKFLOW_ESCALATED_APPROVAL_TIMEOUT_SECS",
+            defaults.escalated_approval_timeout_secs,
+        )?,
+        reconcile_backoff_secs: parse_u64_env(
+            get,
+            "WORKFLOW_RECONCILE_BACKOFF_SECS",
+            defaults.reconcile_backoff_secs,
+        )?,
+        max_clarification_turns: parse_u32_env(
+            get,
+            "WORKFLOW_MAX_CLARIFICATION_TURNS",
+            defaults.max_clarification_turns,
+        )?,
+        max_request_info_rounds: parse_u32_env(
+            get,
+            "WORKFLOW_MAX_REQUEST_INFO_ROUNDS",
+            defaults.max_request_info_rounds,
+        )?,
+        max_payment_attempts: parse_u32_env(
+            get,
+            "WORKFLOW_MAX_PAYMENT_ATTEMPTS",
+            defaults.max_payment_attempts,
+        )?,
+    })
+}
+
 pub(super) fn parse_notification_outbox_config<F>(
     get: &F,
+    app_env: AppEnvironment,
 ) -> Result<NotificationOutboxConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
@@ -490,6 +536,11 @@ where
     })?;
     Ok(NotificationOutboxConfig {
         enabled: parse_bool_env(get, "NOTIFICATION_OUTBOX_ENABLED", true)?,
+        api_relay_enabled: parse_bool_env(
+            get,
+            "NOTIFICATION_OUTBOX_API_RELAY_ENABLED",
+            app_env != AppEnvironment::Production,
+        )?,
         poll_interval_secs: parse_u64_env(
             get,
             "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
@@ -516,5 +567,15 @@ where
             DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
         )?,
         max_attempts,
+        retention_days: parse_u64_env(
+            get,
+            "NOTIFICATION_OUTBOX_RETENTION_DAYS",
+            DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+        )?,
+        orphan_attachment_retention_days: parse_u64_env(
+            get,
+            "ORPHAN_ATTACHMENT_RETENTION_DAYS",
+            DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
+        )?,
     })
 }

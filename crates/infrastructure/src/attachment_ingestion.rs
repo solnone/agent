@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use domain::{
     ActorType, AttachmentStorage, AuditLogRepository, CaseAttachment, CaseAttachmentRepository,
     CreateCaseAttachment, DomainError, DownloadedLineContent, NewAuditLog,
@@ -139,6 +140,36 @@ impl AttachmentIngestionService {
         }
 
         Ok(attachment)
+    }
+
+    /// Removes up to `batch_limit` unlinked orphan attachments (`case_id IS NULL`) created at or
+    /// before `cutoff`. Deletes the DB row before the object blob so a concurrently linked
+    /// attachment can never lose its underlying file.
+    pub async fn purge_expired_orphans(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<u64, DomainError> {
+        let orphans = self
+            .attachments
+            .list_orphans_older_than(cutoff, batch_limit)
+            .await?;
+        let mut purged = 0_u64;
+        for orphan in orphans {
+            if !self.attachments.delete_unlinked_by_id(orphan.id).await? {
+                continue;
+            }
+            if let Err(err) = self.storage.delete(&orphan.storage_key).await {
+                warn!(
+                    attachment_id = %orphan.id,
+                    storage_key = %orphan.storage_key,
+                    error = %err,
+                    "deleted orphan attachment record but failed removing object blob"
+                );
+            }
+            purged += 1;
+        }
+        Ok(purged)
     }
 }
 

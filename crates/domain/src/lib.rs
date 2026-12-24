@@ -26,8 +26,8 @@ pub use model::{
 pub use money::{Currency, Money};
 pub use pii::redact_pii_string;
 pub use policy::{
-    EligibilityOutcome, IneligibilityCode, RefundPolicyConfig, evaluate_refund_eligibility,
-    validate_human_decision,
+    EligibilityOutcome, IneligibilityCode, RefundPolicyConfig, RefundWorkflowTimings,
+    evaluate_refund_eligibility, validate_human_decision,
 };
 pub use ports::{
     ApprovalTaskRepository, AttachmentStorage, AuditLogRepository, CaseAttachmentRepository,

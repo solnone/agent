@@ -6,7 +6,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use domain::DomainError;
 use uuid::Uuid;
 
@@ -157,5 +157,31 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
             }
         }
         Ok(updated)
+    }
+
+    async fn list_orphans_older_than(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_limit: u64,
+    ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
+        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<domain::CaseAttachment> = guard
+            .values()
+            .filter(|a| a.case_id.is_none() && a.created_at <= cutoff)
+            .cloned()
+            .collect();
+        items.sort_by_key(|a| (a.created_at, a.id));
+        let limit = usize::try_from(batch_limit.max(1)).unwrap_or(usize::MAX);
+        items.truncate(limit);
+        Ok(items)
+    }
+
+    async fn delete_unlinked_by_id(&self, id: Uuid) -> Result<bool, DomainError> {
+        let mut guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
+        if guard.get(&id).is_some_and(|a| a.case_id.is_none()) {
+            guard.remove(&id);
+            return Ok(true);
+        }
+        Ok(false)
     }
 }
