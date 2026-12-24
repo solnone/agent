@@ -1,20 +1,49 @@
 import { authHeaders, escapeHtml, fetchJson, out } from "./api.js";
+import {
+  bindPagerControls,
+  buildPageParams,
+  createPagerState,
+  resetPager,
+  slicePageResult,
+  updatePagerControls,
+} from "./pagination.js";
 import { USER_ROLES, canManageUsers, getCurrentUserRole, getJwtToken } from "./state.js";
+
+const usersPager = createPagerState();
+
+export function initUsersPagination() {
+  bindPagerControls("users", usersPager, loadUsers);
+}
+
+export function resetUsersPager() {
+  resetPager("users", usersPager);
+}
 
 export async function loadUsers() {
   const tbody = document.getElementById("userRows");
   if (!tbody || !getJwtToken() || !canManageUsers(getCurrentUserRole())) return;
-  const { ok, data } = await fetchJson("/api/v1/users", { headers: authHeaders() });
+  const { fetchLimit, offset } = buildPageParams(usersPager);
+  const { ok, data } = await fetchJson(`/api/v1/users?limit=${fetchLimit}&offset=${offset}`, {
+    headers: authHeaders(),
+  });
   if (!ok || !Array.isArray(data)) {
     out(data);
     tbody.innerHTML = '<tr><td colspan="5" class="muted">載入帳號失敗</td></tr>';
+    updatePagerControls("users", usersPager, 0);
     return;
   }
-  if (data.length === 0) {
+  const { rows } = slicePageResult(data, usersPager);
+  if (rows.length === 0 && usersPager.page > 0) {
+    usersPager.page -= 1;
+    await loadUsers();
+    return;
+  }
+  updatePagerControls("users", usersPager, rows.length);
+  if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無帳號</td></tr>';
     return;
   }
-  tbody.innerHTML = data
+  tbody.innerHTML = rows
     .map((u) => {
       const id = escapeHtml(u.id);
       const options = USER_ROLES.map(

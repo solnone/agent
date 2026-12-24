@@ -19,6 +19,8 @@ const OPS_JS: &str = include_str!("../../assets/ops/ops.js");
 const OPS_SIMULATOR_JS: &str = include_str!("../../assets/ops/simulator.js");
 const OPS_MOD_STATE_JS: &str = include_str!("../../assets/ops/modules/state.js");
 const OPS_MOD_API_JS: &str = include_str!("../../assets/ops/modules/api.js");
+const OPS_MOD_PAGINATION_JS: &str = include_str!("../../assets/ops/modules/pagination.js");
+const OPS_MOD_NOTIFICATIONS_JS: &str = include_str!("../../assets/ops/modules/notifications.js");
 const OPS_MOD_CASE_DETAIL_JS: &str = include_str!("../../assets/ops/modules/case_detail.js");
 const OPS_MOD_APPROVALS_JS: &str = include_str!("../../assets/ops/modules/approvals.js");
 const OPS_MOD_CASES_JS: &str = include_str!("../../assets/ops/modules/cases.js");
@@ -97,6 +99,8 @@ pub async fn ops_module_js(Path(file): Path<String>) -> Response {
     let body = match file.as_str() {
         "state.js" => OPS_MOD_STATE_JS,
         "api.js" => OPS_MOD_API_JS,
+        "pagination.js" => OPS_MOD_PAGINATION_JS,
+        "notifications.js" => OPS_MOD_NOTIFICATIONS_JS,
         "case_detail.js" => OPS_MOD_CASE_DETAIL_JS,
         "approvals.js" => OPS_MOD_APPROVALS_JS,
         "cases.js" => OPS_MOD_CASES_JS,

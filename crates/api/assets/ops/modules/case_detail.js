@@ -1,4 +1,5 @@
 import { authHeaders, escapeHtml, fetchJson, formatBytes, formatMoney, out, riskBadge } from "./api.js";
+import { loadNotifications } from "./notifications.js";
 import {
   canRetryNotifications,
   getActiveDetailTaskId,
@@ -114,8 +115,11 @@ export async function retryNotification(notificationId, caseId) {
     }
   );
   out(data);
-  if (ok && caseId) {
-    await inspectCase(caseId, getActiveDetailTaskId());
+  if (ok) {
+    await loadNotifications();
+    if (caseId) {
+      await inspectCase(caseId, getActiveDetailTaskId());
+    }
   }
 }
 

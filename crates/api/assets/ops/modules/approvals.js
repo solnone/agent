@@ -1,21 +1,48 @@
 import { authHeaders, escapeHtml, fetchJson, formatMoney, out, riskBadge } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
+import {
+  bindPagerControls,
+  buildPageParams,
+  createPagerState,
+  resetPager,
+  slicePageResult,
+  updatePagerControls,
+} from "./pagination.js";
 import { getActiveDetailTaskId } from "./state.js";
 
+const approvalsPager = createPagerState();
+
+export function initApprovalsPagination() {
+  bindPagerControls("approvals", approvalsPager, loadApprovals);
+}
+
+export function resetApprovalsPager() {
+  resetPager("approvals", approvalsPager);
+}
+
 export async function loadApprovals() {
-  const { ok, data } = await fetchJson("/api/v1/approvals", {
+  const { fetchLimit, offset } = buildPageParams(approvalsPager);
+  const { ok, data } = await fetchJson(`/api/v1/approvals?limit=${fetchLimit}&offset=${offset}`, {
     headers: authHeaders(),
   });
   const tbody = document.getElementById("approvalRows");
   if (!ok || !Array.isArray(data)) {
     out(data);
+    updatePagerControls("approvals", approvalsPager, 0);
     return;
   }
-  if (data.length === 0) {
+  const { rows } = slicePageResult(data, approvalsPager);
+  if (rows.length === 0 && approvalsPager.page > 0) {
+    approvalsPager.page -= 1;
+    await loadApprovals();
+    return;
+  }
+  updatePagerControls("approvals", approvalsPager, rows.length);
+  if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無待審核任務</td></tr>';
     return;
   }
-  tbody.innerHTML = data
+  tbody.innerHTML = rows
     .map((t) => {
       const taskId = escapeHtml(t.id);
       const caseId = escapeHtml(t.case_id);

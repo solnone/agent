@@ -108,3 +108,40 @@ jobs:
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  scripts-and-assets:
+    name: Python Scripts, Ops JS & Monitoring Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Python script unit tests
+        run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Syntax-check Ops dashboard JS assets
+        run: |
+          for f in crates/api/assets/ops/*.js crates/api/assets/ops/modules/*.js; do
+            node --check "$f"
+          done
+      - name: Validate Grafana JSON and Prometheus YAML manifests
+        run: |
+          python -m pip install --quiet pyyaml
+          python -c "import json, yaml; json.load(open('deploy/grafana/refund-agent-overview.json', encoding='utf-8')); [yaml.safe_load(open(f, encoding='utf-8')) for f in ['deploy/prometheus/llm-alerts.yml.example', 'deploy/prometheus/ops-alerts.yml.example', 'deploy/prometheus/llm-cost-rules.yml.example']]; print('manifests OK')"
+
+  docker-build:
+    name: Docker Build Smoke Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

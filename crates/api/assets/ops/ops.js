@@ -1,7 +1,27 @@
 import { authHeaders, fetchJson, generateOrderNo, out } from "./modules/api.js";
-import { decide, loadApprovals, verifyAudit } from "./modules/approvals.js";
+import {
+  decide,
+  initApprovalsPagination,
+  loadApprovals,
+  resetApprovalsPager,
+  verifyAudit,
+} from "./modules/approvals.js";
 import { closeCaseDetail, inspectCase, retryNotification } from "./modules/case_detail.js";
-import { loadCases, manualResolveCase } from "./modules/cases.js";
+import {
+  initCasesPagination,
+  loadCases,
+  manualResolveCase,
+  onCaseStatusFilterChange,
+  resetCasesPager,
+} from "./modules/cases.js";
+import {
+  batchRetryVisibleNotifications,
+  initNotificationsPagination,
+  loadNotifications,
+  onNotificationStatusFilterChange,
+  resetNotificationsView,
+  retrySingleNotification,
+} from "./modules/notifications.js";
 import {
   applyOrderPreset,
   createOrder,
@@ -22,9 +42,11 @@ import {
 import {
   createUser,
   initResetPasswordDialog,
+  initUsersPagination,
   loadUsers,
   openResetPasswordDialog,
   patchUser,
+  resetUsersPager,
 } from "./modules/users.js";
 
 window.__opsHelpers = { out, fetchJson };
@@ -37,6 +59,7 @@ function updateAuthUi(roleLabel) {
   const createSection = document.getElementById("createOrderSection");
   const userOpsCard = document.getElementById("userOpsCard");
   const manualReviewCard = document.getElementById("manualReviewCard");
+  const notificationsCard = document.getElementById("notificationsCard");
   const roleHint = document.getElementById("orderRoleHint");
 
   if (currentUserRole) {
@@ -49,8 +72,10 @@ function updateAuthUi(roleLabel) {
     }
     if (canReadApprovals(currentUserRole)) {
       manualReviewCard?.classList.remove("hidden");
+      notificationsCard?.classList.remove("hidden");
     } else {
       manualReviewCard?.classList.add("hidden");
+      notificationsCard?.classList.add("hidden");
     }
     if (canCreateOrders(currentUserRole)) {
       createSection?.classList.remove("hidden");
@@ -71,6 +96,7 @@ function updateAuthUi(roleLabel) {
     createSection?.classList.add("hidden");
     userOpsCard?.classList.add("hidden");
     manualReviewCard?.classList.add("hidden");
+    notificationsCard?.classList.add("hidden");
     if (roleHint) {
       roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
     }
@@ -98,7 +124,7 @@ async function login() {
   }
   const tasks = [];
   if (canReadApprovals(data.role)) {
-    tasks.push(loadApprovals(), loadCases());
+    tasks.push(loadApprovals(), loadNotifications(), loadCases());
   }
   if (canReadAuditLogs(data.role)) {
     tasks.push(loadRecentLineCustomers());
@@ -123,6 +149,10 @@ async function logout() {
   closeCaseDetail();
   updateAuthUi(null);
   resetRecentLineUsersSelect();
+  resetApprovalsPager();
+  resetNotificationsView();
+  resetCasesPager();
+  resetUsersPager();
   for (const id of ["orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
     const el = document.getElementById(id);
     if (el) el.value = "";
@@ -148,11 +178,24 @@ async function logout() {
 
 document.addEventListener("DOMContentLoaded", () => {
   initResetPasswordDialog();
+  initApprovalsPagination();
+  initNotificationsPagination();
+  initCasesPagination();
+  initUsersPagination();
   document.getElementById("loginBtn")?.addEventListener("click", login);
   document.getElementById("logoutBtn")?.addEventListener("click", logout);
   document.getElementById("refreshBtn")?.addEventListener("click", loadApprovals);
   document.getElementById("verifyAuditBtn")?.addEventListener("click", verifyAudit);
   document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
+  document
+    .getElementById("refreshNotificationsBtn")
+    ?.addEventListener("click", loadNotifications);
+  document
+    .getElementById("notificationStatusFilter")
+    ?.addEventListener("change", onNotificationStatusFilterChange);
+  document
+    .getElementById("batchRetryNotificationsBtn")
+    ?.addEventListener("click", batchRetryVisibleNotifications);
   document
     .getElementById("refreshLineUsersBtn")
     ?.addEventListener("click", loadRecentLineCustomers);
@@ -163,7 +206,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
   document.getElementById("createUserBtn")?.addEventListener("click", createUser);
   document.getElementById("refreshCasesBtn")?.addEventListener("click", loadCases);
-  document.getElementById("caseStatusFilter")?.addEventListener("change", loadCases);
+  document.getElementById("caseStatusFilter")?.addEventListener("change", onCaseStatusFilterChange);
   document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
     const val = event.target.value;
     if (val) {
@@ -190,6 +233,8 @@ document.addEventListener("DOMContentLoaded", () => {
       inspectCase(target.dataset.caseId, "");
     } else if (action === "retry-notification" && target.dataset.notificationId) {
       retryNotification(target.dataset.notificationId, target.dataset.caseId || "");
+    } else if (action === "retry-queue-notification" && target.dataset.notificationId) {
+      retrySingleNotification(target.dataset.notificationId);
     } else if (
       action === "manual-resolve" &&
       target.dataset.caseId &&

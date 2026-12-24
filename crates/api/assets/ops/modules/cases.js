@@ -1,33 +1,70 @@
 import { authHeaders, escapeHtml, fetchJson, formatMoney, out, riskBadge } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
 import {
+  bindPagerControls,
+  buildPageParams,
+  createPagerState,
+  resetPager,
+  slicePageResult,
+  updatePagerControls,
+} from "./pagination.js";
+import {
   canReadApprovals,
   canResolveManualCases,
   getCurrentUserRole,
   getJwtToken,
 } from "./state.js";
 
+const casesPager = createPagerState();
+
+export function initCasesPagination() {
+  bindPagerControls("cases", casesPager, loadCases);
+}
+
+export function onCaseStatusFilterChange() {
+  casesPager.page = 0;
+  loadCases();
+}
+
+export function resetCasesPager() {
+  resetPager("cases", casesPager);
+}
+
 export async function loadCases() {
   const tbody = document.getElementById("manualReviewRows");
   const currentUserRole = getCurrentUserRole();
   if (!tbody || !getJwtToken() || !canReadApprovals(currentUserRole)) return;
   const filterVal = document.getElementById("caseStatusFilter")?.value || "FAILED_MANUAL_REVIEW";
-  const qs =
-    filterVal && filterVal !== "ALL"
-      ? `?status=${encodeURIComponent(filterVal)}&limit=100`
-      : "?limit=100";
-  const { ok, data } = await fetchJson(`/api/v1/cases${qs}`, { headers: authHeaders() });
+  const { fetchLimit, offset } = buildPageParams(casesPager);
+  const params = new URLSearchParams();
+  if (filterVal && filterVal !== "ALL") {
+    params.set("status", filterVal);
+  }
+  params.set("limit", String(fetchLimit));
+  params.set("offset", String(offset));
+
+  const { ok, data } = await fetchJson(`/api/v1/cases?${params.toString()}`, {
+    headers: authHeaders(),
+  });
   if (!ok || !Array.isArray(data)) {
     out(data);
     tbody.innerHTML = '<tr><td colspan="5" class="muted">載入案件失敗</td></tr>';
+    updatePagerControls("cases", casesPager, 0);
     return;
   }
-  if (data.length === 0) {
+  const { rows } = slicePageResult(data, casesPager);
+  if (rows.length === 0 && casesPager.page > 0) {
+    casesPager.page -= 1;
+    await loadCases();
+    return;
+  }
+  updatePagerControls("cases", casesPager, rows.length);
+  if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無符合條件的案件</td></tr>';
     return;
   }
   const showResolve = canResolveManualCases(currentUserRole);
-  tbody.innerHTML = data
+  tbody.innerHTML = rows
     .map((c) => {
       const caseId = escapeHtml(c.id);
       const canAct = showResolve && c.status === "FAILED_MANUAL_REVIEW";

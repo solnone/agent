@@ -1,14 +1,11 @@
 # syntax=docker/dockerfile:1
 
-FROM rust:1-bookworm AS chef
+ARG CARGO_CHEF_VERSION=0.1.79
+ARG RUST_VERSION=1.100.1
+
+FROM lukemathwalker/cargo-chef:${CARGO_CHEF_VERSION}-rust-${RUST_VERSION}-bookworm AS chef
 
 WORKDIR /app
-
-# Build dependencies required by vendored protobuf/crypto crates and cargo-chef.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && cargo install cargo-chef --locked
 
 FROM chef AS planner
 
@@ -18,6 +15,11 @@ COPY crates ./crates
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
+
+# Build dependencies required by vendored protobuf/crypto crates.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY --from=planner /app/recipe.json recipe.json
 
@@ -44,5 +46,8 @@ COPY --from=builder /app/target/release/worker /usr/local/bin/refund-worker
 WORKDIR /var/lib/refund-agent
 USER appuser
 EXPOSE 3000
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=15s --retries=3 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:3000/healthz"]
 
 CMD ["/usr/local/bin/refund-api"]

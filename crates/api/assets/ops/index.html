@@ -14,35 +14,102 @@
       <h1>LINE AI Refund Agent — Ops &amp; HITL 審核控制台</h1>
       <p class="muted">Role 4 Human Reviewer &amp; Auditor Portal · <a href="/swagger-ui" class="accent-link">OpenAPI / Swagger UI</a></p>
       <div class="row">
-        <input id="email" value="__DEFAULT_EMAIL__" placeholder="Email" />
-        <input id="password" type="password" value="__DEFAULT_PASSWORD__" placeholder="Password" />
+        <input id="email" value="__DEFAULT_EMAIL__" placeholder="Email" aria-label="帳號 Email" />
+        <input id="password" type="password" value="__DEFAULT_PASSWORD__" placeholder="Password" aria-label="帳號密碼" />
         <button id="loginBtn" type="button">登入取得 JWT</button>
         <button id="logoutBtn" type="button" class="secondary hidden">登出</button>
-        <span id="authStatus" class="muted">尚未登入</span>
+        <span id="authStatus" class="muted" aria-live="polite">尚未登入</span>
       </div>
     </div>
 
     <div class="card">
-      <div class="row space-between">
-        <h2>待審核案件 (Pending Approvals)</h2>
+      <div class="row space-between mb-10">
+        <h2 id="approvalsHeading">待審核案件 (Pending Approvals)</h2>
         <div class="row">
           <button id="refreshBtn" type="button">重新整理</button>
           <button id="verifyAuditBtn" type="button">驗證 Audit Hash-Chain</button>
         </div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>案件編號 / 顧客</th>
-            <th>申請金額 / 風險</th>
-            <th>退款原因</th>
-            <th>審核角色 / 狀態 / SLA</th>
-            <th>佐證</th>
-            <th>決策操作</th>
-          </tr>
-        </thead>
-        <tbody id="approvalRows"><tr><td colspan="6" class="muted">請先登入後點擊重新整理</td></tr></tbody>
-      </table>
+      <div tabindex="0" role="region" aria-labelledby="approvalsHeading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">案件編號 / 顧客</th>
+              <th scope="col">申請金額 / 風險</th>
+              <th scope="col">退款原因</th>
+              <th scope="col">審核角色 / 狀態 / SLA</th>
+              <th scope="col">佐證</th>
+              <th scope="col">決策操作</th>
+            </tr>
+          </thead>
+          <tbody id="approvalRows"><tr><td colspan="6" class="muted">請先登入後點擊重新整理</td></tr></tbody>
+        </table>
+      </div>
+      <nav class="pagination-bar" aria-label="待審核案件分頁">
+        <div class="row">
+          <button id="approvalsPrevBtn" type="button" class="secondary" disabled>上一頁</button>
+          <span id="approvalsPageInfo" class="muted" aria-live="polite">第 1 頁 · 0 筆</span>
+          <button id="approvalsNextBtn" type="button" class="secondary" disabled>下一頁</button>
+        </div>
+        <div class="row">
+          <label for="approvalsPageSize" class="muted">每頁筆數</label>
+          <select id="approvalsPageSize">
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+      </nav>
+    </div>
+
+    <div class="card hidden" id="notificationsCard">
+      <div class="row space-between mb-10">
+        <h2 id="notificationsHeading">通知異常佇列 (Notification Queue)</h2>
+        <div class="row">
+          <label for="notificationStatusFilter" class="muted">狀態</label>
+          <select id="notificationStatusFilter">
+            <option value="DEAD_LETTER" selected>DEAD_LETTER</option>
+            <option value="PENDING">PENDING</option>
+            <option value="PROCESSING">PROCESSING</option>
+            <option value="SENT">SENT</option>
+            <option value="ALL">ALL</option>
+          </select>
+          <button id="refreshNotificationsBtn" type="button" class="secondary">重新整理通知</button>
+          <button id="batchRetryNotificationsBtn" type="button" class="info" disabled>批次重送本頁異常通知</button>
+        </div>
+      </div>
+      <div tabindex="0" role="region" aria-labelledby="notificationsHeading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">狀態</th>
+              <th scope="col">事件類型</th>
+              <th scope="col">接收對象 / 關聯案件</th>
+              <th scope="col">嘗試次數 / 時間</th>
+              <th scope="col">最後錯誤 / 訊息摘要</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="notificationRows">
+            <tr><td colspan="6" class="muted">請先登入後查詢通知佇列</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <nav class="pagination-bar" aria-label="通知佇列分頁">
+        <div class="row">
+          <button id="notificationsPrevBtn" type="button" class="secondary" disabled>上一頁</button>
+          <span id="notificationsPageInfo" class="muted" aria-live="polite">第 1 頁 · 0 筆</span>
+          <button id="notificationsNextBtn" type="button" class="secondary" disabled>下一頁</button>
+        </div>
+        <div class="row">
+          <label for="notificationsPageSize" class="muted">每頁筆數</label>
+          <select id="notificationsPageSize">
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+      </nav>
     </div>
 
     <div class="card hidden" id="caseDetailCard">
@@ -64,8 +131,9 @@
 
     <div class="card hidden" id="manualReviewCard">
       <div class="row space-between mb-10">
-        <h2>案件查詢與異常人工處理 (Cases &amp; Manual Review)</h2>
+        <h2 id="casesHeading">案件查詢與異常人工處理 (Cases &amp; Manual Review)</h2>
         <div class="row">
+          <label for="caseStatusFilter" class="muted">狀態</label>
           <select id="caseStatusFilter">
             <option value="FAILED_MANUAL_REVIEW" selected>FAILED_MANUAL_REVIEW</option>
             <option value="ALL">ALL</option>
@@ -78,31 +146,48 @@
           <button id="refreshCasesBtn" type="button" class="secondary">重新整理案件</button>
         </div>
       </div>
-      <table>
-        <thead>
-          <tr>
-            <th>案件編號 / 顧客</th>
-            <th>申請金額 / 風險</th>
-            <th>狀態 / 退款原因</th>
-            <th>更新時間</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="manualReviewRows">
-          <tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>
-        </tbody>
-      </table>
+      <div tabindex="0" role="region" aria-labelledby="casesHeading" class="table-wrapper">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">案件編號 / 顧客</th>
+              <th scope="col">申請金額 / 風險</th>
+              <th scope="col">狀態 / 退款原因</th>
+              <th scope="col">更新時間</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="manualReviewRows">
+            <tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <nav class="pagination-bar" aria-label="案件列表分頁">
+        <div class="row">
+          <button id="casesPrevBtn" type="button" class="secondary" disabled>上一頁</button>
+          <span id="casesPageInfo" class="muted" aria-live="polite">第 1 頁 · 0 筆</span>
+          <button id="casesNextBtn" type="button" class="secondary" disabled>下一頁</button>
+        </div>
+        <div class="row">
+          <label for="casesPageSize" class="muted">每頁筆數</label>
+          <select id="casesPageSize">
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+      </nav>
     </div>
 
     <div class="card" id="orderOpsCard">
-      <h2>訂單查詢與建立 (Orders Management)</h2>
+      <h2 id="ordersHeading">訂單查詢與建立 (Orders Management)</h2>
       <p id="orderRoleHint" class="muted">請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色</p>
       <div class="row mb-10">
-        <select id="recentLineUsers">
+        <select id="recentLineUsers" aria-label="選擇最近互動的 LINE 用戶">
           <option value="">-- 選擇最近互動的 LINE 用戶 --</option>
         </select>
         <button id="refreshLineUsersBtn" type="button" class="secondary">載入最近 LINE 用戶</button>
-        <input id="orderCustomerLineId" class="flex-1" placeholder="輸入或選擇顧客 LINE ID (例如 U...)" />
+        <input id="orderCustomerLineId" class="flex-1" placeholder="輸入或選擇顧客 LINE ID (例如 U...)" aria-label="顧客 LINE ID" />
         <button id="loadCustomerOrdersBtn" type="button">查詢該顧客訂單</button>
       </div>
       <div id="createOrderSection" class="order-create-box hidden">
@@ -113,13 +198,13 @@
           <button type="button" class="secondary" data-order-preset="finance">財務核准 (DELIVERED / TWD 25,000)</button>
         </div>
         <div class="row">
-          <input id="orderNoInput" placeholder="訂單編號 (例如 ORD-2026-101)" />
-          <input id="orderAmountInput" type="number" min="1" step="1" value="1200" placeholder="金額 (整數)" />
-          <select id="orderCurrencySelect">
+          <input id="orderNoInput" placeholder="訂單編號 (例如 ORD-2026-101)" aria-label="訂單編號" />
+          <input id="orderAmountInput" type="number" min="1" step="1" value="1200" placeholder="金額 (整數)" aria-label="訂單金額" />
+          <select id="orderCurrencySelect" aria-label="幣別">
             <option value="TWD">TWD</option>
             <option value="USD">USD</option>
           </select>
-          <select id="orderStatusSelect">
+          <select id="orderStatusSelect" aria-label="訂單狀態">
             <option value="PAID" selected>PAID</option>
             <option value="SHIPPING">SHIPPING</option>
             <option value="SHIPPED">SHIPPED</option>
@@ -127,36 +212,38 @@
             <option value="PENDING_PAYMENT">PENDING_PAYMENT</option>
             <option value="CANCELLED">CANCELLED</option>
           </select>
-          <input id="orderShippedAtInput" type="datetime-local" title="出貨時間 (選填)" />
+          <input id="orderShippedAtInput" type="datetime-local" title="出貨時間 (選填)" aria-label="出貨時間（選填）" />
           <button id="createOrderBtn" type="button" class="approve">建立訂單</button>
         </div>
       </div>
-      <table class="mt-10">
-        <thead>
-          <tr>
-            <th>訂單編號</th>
-            <th>狀態</th>
-            <th>原金額 / 已退 / 可退餘額</th>
-            <th>出貨時間</th>
-            <th>建立時間</th>
-          </tr>
-        </thead>
-        <tbody id="customerOrderRows">
-          <tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>
-        </tbody>
-      </table>
+      <div tabindex="0" role="region" aria-labelledby="ordersHeading" class="table-wrapper mt-10">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">訂單編號</th>
+              <th scope="col">狀態</th>
+              <th scope="col">原金額 / 已退 / 可退餘額</th>
+              <th scope="col">出貨時間</th>
+              <th scope="col">建立時間</th>
+            </tr>
+          </thead>
+          <tbody id="customerOrderRows">
+            <tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <div class="card hidden" id="userOpsCard">
       <div class="row space-between mb-10">
-        <h2>帳號管理 (User Management · ADMIN)</h2>
+        <h2 id="usersHeading">帳號管理 (User Management · ADMIN)</h2>
         <button id="refreshUsersBtn" type="button" class="secondary">重新整理帳號</button>
       </div>
       <div class="order-create-box">
         <div class="row">
-          <input id="newUserEmail" type="email" placeholder="新帳號 Email" />
-          <input id="newUserPassword" type="password" placeholder="密碼 (至少 12 字元)" />
-          <select id="newUserRole">
+          <input id="newUserEmail" type="email" placeholder="新帳號 Email" aria-label="新帳號 Email" />
+          <input id="newUserPassword" type="password" placeholder="密碼 (至少 12 字元)" aria-label="新帳號密碼" />
+          <select id="newUserRole" aria-label="新帳號角色">
             <option value="REFUND_REVIEWER" selected>REFUND_REVIEWER</option>
             <option value="FINANCE_APPROVER">FINANCE_APPROVER</option>
             <option value="AUDITOR">AUDITOR</option>
@@ -167,20 +254,37 @@
           <button id="createUserBtn" type="button" class="approve">建立帳號</button>
         </div>
       </div>
-      <table class="mt-10">
-        <thead>
-          <tr>
-            <th>Email</th>
-            <th>角色</th>
-            <th>狀態</th>
-            <th>建立 / 更新時間</th>
-            <th>操作</th>
-          </tr>
-        </thead>
-        <tbody id="userRows">
-          <tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>
-        </tbody>
-      </table>
+      <div tabindex="0" role="region" aria-labelledby="usersHeading" class="table-wrapper mt-10">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Email</th>
+              <th scope="col">角色</th>
+              <th scope="col">狀態</th>
+              <th scope="col">建立 / 更新時間</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody id="userRows">
+            <tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <nav class="pagination-bar" aria-label="帳號管理分頁">
+        <div class="row">
+          <button id="usersPrevBtn" type="button" class="secondary" disabled>上一頁</button>
+          <span id="usersPageInfo" class="muted" aria-live="polite">第 1 頁 · 0 筆</span>
+          <button id="usersNextBtn" type="button" class="secondary" disabled>下一頁</button>
+        </div>
+        <div class="row">
+          <label for="usersPageSize" class="muted">每頁筆數</label>
+          <select id="usersPageSize">
+            <option value="20" selected>20</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </div>
+      </nav>
     </div>
 
     __SIMULATOR_SECTION__

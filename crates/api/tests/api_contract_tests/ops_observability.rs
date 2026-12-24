@@ -51,6 +51,15 @@ async fn assert_get_status(router: &Router, uri: &str, expected: StatusCode) -> 
 fn assert_ops_common_hardening_and_order_ui(html: &str) {
     for id in [
         "caseDetailCard",
+        "notificationsCard",
+        "notificationStatusFilter",
+        "notificationRows",
+        "batchRetryNotificationsBtn",
+        "approvalsPrevBtn",
+        "approvalsNextBtn",
+        "notificationsPrevBtn",
+        "casesPrevBtn",
+        "usersPrevBtn",
         "orderOpsCard",
         "recentLineUsers",
         "orderCustomerLineId",
@@ -95,6 +104,8 @@ async fn assert_ops_module_assets(router: &Router) -> TestResult<()> {
     for module in [
         "state.js",
         "api.js",
+        "pagination.js",
+        "notifications.js",
         "case_detail.js",
         "approvals.js",
         "cases.js",
