@@ -40,7 +40,7 @@ export async function loadUsers() {
         </td>
         <td class="row">
           <button type="button" class="${toggleCls}" data-action="toggle-user-active" data-user-id="${id}" data-next-active="${u.is_active ? "false" : "true"}">${toggleLabel}</button>
-          <button type="button" class="info" data-action="reset-user-password" data-user-id="${id}">重設密碼</button>
+          <button type="button" class="info" data-action="reset-user-password" data-user-id="${id}" data-user-email="${escapeHtml(u.email)}">重設密碼</button>
         </td>
       </tr>`;
     })
@@ -91,4 +91,106 @@ export async function patchUser(userId, payload) {
   if (ok) {
     await loadUsers();
   }
+  return ok;
+}
+
+let pendingResetUserId = "";
+let resetDialogInitialized = false;
+
+function isPointerOutsideDialog(event, dialog) {
+  const rect = dialog.getBoundingClientRect();
+  return (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  );
+}
+
+function getResetPasswordElements() {
+  return {
+    dialog: document.getElementById("resetPasswordDialog"),
+    form: document.getElementById("resetPasswordForm"),
+    emailEl: document.getElementById("resetPasswordTargetEmail"),
+    inputEl: document.getElementById("resetPasswordInput"),
+    errorEl: document.getElementById("resetPasswordError"),
+    cancelBtn: document.getElementById("cancelResetPasswordBtn"),
+    submitBtn: document.getElementById("confirmResetPasswordBtn"),
+  };
+}
+
+function clearResetPasswordDialogState() {
+  const { dialog, inputEl, errorEl } = getResetPasswordElements();
+  pendingResetUserId = "";
+  if (inputEl) inputEl.value = "";
+  if (errorEl) errorEl.textContent = "";
+  if (dialog) dialog.returnValue = "";
+}
+
+export function initResetPasswordDialog() {
+  if (resetDialogInitialized) return;
+  const { dialog, form, inputEl, errorEl, cancelBtn, submitBtn } = getResetPasswordElements();
+  if (!dialog || !form || !inputEl) return;
+  resetDialogInitialized = true;
+
+  cancelBtn?.addEventListener("click", () => {
+    dialog.close("cancel");
+  });
+
+  dialog.addEventListener("close", () => {
+    clearResetPasswordDialogState();
+  });
+
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const userId = pendingResetUserId;
+    const password = inputEl.value;
+    if (!userId) {
+      dialog.close("cancel");
+      return;
+    }
+    if (password.trim().length === 0 || password.length < 12 || password.length > 128) {
+      if (errorEl) {
+        errorEl.textContent = "密碼須為 12–128 個非空白字元";
+      }
+      inputEl.focus();
+      return;
+    }
+    if (errorEl) errorEl.textContent = "";
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const ok = await patchUser(userId, { password });
+      if (ok) {
+        dialog.close("submitted");
+      } else if (errorEl) {
+        errorEl.textContent = "重設密碼失敗，請查看下方執行結果";
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    let pressedOutside = false;
+    dialog.addEventListener("pointerdown", (event) => {
+      pressedOutside = isPointerOutsideDialog(event, dialog);
+    });
+    dialog.addEventListener("pointerup", (event) => {
+      if (pressedOutside && isPointerOutsideDialog(event, dialog)) {
+        dialog.close("backdrop");
+      }
+    });
+  }
+}
+
+export function openResetPasswordDialog(userId, email) {
+  initResetPasswordDialog();
+  const { dialog, emailEl, inputEl, errorEl } = getResetPasswordElements();
+  if (!dialog || !inputEl) return;
+  pendingResetUserId = userId;
+  if (emailEl) emailEl.textContent = email || userId;
+  inputEl.value = "";
+  if (errorEl) errorEl.textContent = "";
+  dialog.showModal();
+  inputEl.focus();
 }

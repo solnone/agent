@@ -138,7 +138,7 @@ pub async fn login(
 
     let token = state
         .jwt_service
-        .issue_token(user.id, &user.email, user.role, TOKEN_TTL_SECS)
+        .issue_token_for_user(&user, TOKEN_TTL_SECS)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     append_audit_logged(

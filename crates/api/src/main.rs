@@ -5,7 +5,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::Context;
 use api::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher, build_router,
-    middleware::LoginRateLimiter, state::AppState,
+    rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter},
+    state::AppState,
 };
 use chrono::Utc;
 use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
@@ -149,6 +150,8 @@ async fn build_app_state(
     );
     let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
+    let webhook_rate_limiter =
+        CustomerWebhookRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
 
     let state = AppState {
         users: infra.users,
@@ -178,6 +181,7 @@ async fn build_app_state(
         cors_allowed_origins: config.cors_allowed_origins,
         trusted_proxy_cidrs: config.trusted_proxy_cidrs,
         login_rate_limiter,
+        webhook_rate_limiter,
         metrics_handle: Some(metrics_handle),
         metrics_bearer_token: config.metrics_bearer_token,
     };

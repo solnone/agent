@@ -24,6 +24,10 @@ pub struct Model {
     pub role: String,
     #[sea_orm(comment = "Whether the account is enabled for login")]
     pub is_active: bool,
+    #[sea_orm(
+        comment = "Monotonic token version incremented on password reset to revoke prior JWTs"
+    )]
+    pub token_version: i32,
     #[sea_orm(comment = "Record creation timestamp (UTC)")]
     pub created_at: DateTimeWithTimeZone,
     #[sea_orm(comment = "Last update timestamp (UTC)")]

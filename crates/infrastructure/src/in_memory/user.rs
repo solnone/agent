@@ -84,6 +84,7 @@ impl UserRepository for InMemoryUserRepository {
             password_hash: password_hash.to_owned(),
             role,
             is_active: true,
+            token_version: 1,
             created_at: now,
             updated_at: now,
         };
@@ -127,6 +128,7 @@ impl UserRepository for InMemoryUserRepository {
         }
         if let Some(password_hash) = patch.password_hash {
             user.password_hash = password_hash;
+            user.token_version = user.token_version.saturating_add(1);
         }
         user.updated_at = Utc::now();
         Ok(user.clone())

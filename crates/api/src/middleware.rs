@@ -1,6 +1,6 @@
 //! HTTP middleware & Axum extractors for trace correlation, security headers, JWT `AuthN`, and RBAC.
 
-use std::{net::IpAddr, sync::Arc, time::Duration};
+use std::{net::IpAddr, time::Duration};
 
 use axum::{
     extract::{FromRequestParts, MatchedPath, Request},
@@ -8,53 +8,19 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use domain::{RateLimitDecision, RateLimitStore, UserRole};
-use infrastructure::{AuthClaims, InMemoryRateLimitStore, TrustedProxyCidr};
-use tracing::error;
+use domain::UserRole;
+use infrastructure::{AuthClaims, TrustedProxyCidr};
 use uuid::Uuid;
 
 use crate::{error::ApiError, state::AppState};
+
+pub use crate::rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter, RateLimitError};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
 const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 const MAX_TRACE_ID_LEN: usize = 128;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
-const DEFAULT_LOGIN_MAX_ATTEMPTS: u32 = 30;
-const DEFAULT_LOGIN_WINDOW_SECS: u64 = 60;
-const IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
-const STORE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
-
-/// Failure reason returned by [`LoginRateLimiter`] when a request cannot proceed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RateLimitError {
-    /// Caller exceeded the configured attempt budget and should retry after `retry_after_secs`.
-    Limited { retry_after_secs: u64 },
-    /// Backing rate-limit store failed; login fails closed to preserve brute-force protection.
-    StoreUnavailable,
-}
-
-impl RateLimitError {
-    /// Maps this failure to a client-safe HTTP error without leaking internal store details.
-    pub fn into_api_error(self, trace_id: &str) -> ApiError {
-        match self {
-            Self::Limited { retry_after_secs } => ApiError::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "RATE_LIMITED",
-                "too many login attempts; please retry later",
-            )
-            .with_trace_id(trace_id)
-            .with_retry_after(retry_after_secs),
-            Self::StoreUnavailable => ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "RATE_LIMIT_UNAVAILABLE",
-                "authentication service temporarily unavailable; please retry later",
-            )
-            .with_trace_id(trace_id)
-            .with_retry_after(STORE_UNAVAILABLE_RETRY_AFTER_SECS),
-        }
-    }
-}
 
 fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
     headers
@@ -216,6 +182,13 @@ async fn extract_authenticated_user(
         );
     }
 
+    if claims.token_version.unwrap_or(1) != user.token_version {
+        return Err(
+            ApiError::unauthorized("token has been invalidated by credential update")
+                .with_trace_id(&trace_id),
+        );
+    }
+
     Ok(AuthenticatedUser(claims))
 }
 
@@ -343,90 +316,6 @@ pub async fn request_timeout(req: Request, next: Next) -> Response {
     }
 }
 
-/// Pluggable fixed-window rate limiter protecting login endpoints against brute-force attempts.
-///
-/// Uses `InMemoryRateLimitStore` in tests and `PgRateLimitStore` in multi-replica production.
-#[derive(Clone)]
-pub struct LoginRateLimiter {
-    store: Arc<dyn RateLimitStore>,
-    max_attempts: u32,
-    window_secs: u64,
-}
-
-impl Default for LoginRateLimiter {
-    fn default() -> Self {
-        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
-    }
-}
-
-impl LoginRateLimiter {
-    /// Creates an in-memory [`LoginRateLimiter`] allowing `max_attempts` per `window`.
-    pub fn new(max_attempts: u32, window: Duration) -> Self {
-        Self::with_store(
-            Arc::new(InMemoryRateLimitStore::new()),
-            max_attempts,
-            window,
-        )
-    }
-
-    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`] using default limits.
-    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
-        Self::with_store(
-            store,
-            DEFAULT_LOGIN_MAX_ATTEMPTS,
-            Duration::from_secs(DEFAULT_LOGIN_WINDOW_SECS),
-        )
-    }
-
-    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`].
-    pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
-        Self {
-            store,
-            max_attempts: max_attempts.max(1),
-            window_secs: window.as_secs().max(1),
-        }
-    }
-
-    /// Records an attempt for `key`; returns [`RateLimitError`] when limited or store fails.
-    pub async fn check_and_record(&self, key: &str) -> Result<(), RateLimitError> {
-        self.evaluate(&[(key, self.max_attempts)]).await
-    }
-
-    /// Applies composite rate limiting on both `(client_ip, email)` and `client_ip`
-    /// (`3 * max_attempts`) without incrementing either bucket when a request is rejected.
-    pub async fn check_and_record_login(
-        &self,
-        client_ip: &str,
-        email: &str,
-    ) -> Result<(), RateLimitError> {
-        let ip = client_ip.trim();
-        let normalized_email = email.trim().to_ascii_lowercase();
-        let pair_key = format!("pair:{ip}:{normalized_email}");
-        let ip_key = format!("ip:{ip}");
-        let ip_limit = self.max_attempts.saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
-
-        self.evaluate(&[(&pair_key, self.max_attempts), (&ip_key, ip_limit)])
-            .await
-    }
-
-    async fn evaluate(&self, buckets: &[(&str, u32)]) -> Result<(), RateLimitError> {
-        match self
-            .store
-            .check_and_record_many(buckets, self.window_secs)
-            .await
-        {
-            Ok(RateLimitDecision::Allowed) => Ok(()),
-            Ok(RateLimitDecision::Limited { retry_after_secs }) => {
-                Err(RateLimitError::Limited { retry_after_secs })
-            }
-            Err(err) => {
-                error!(error = %err, "rate-limit store unavailable; failing closed");
-                Err(RateLimitError::StoreUnavailable)
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use axum::{Router, body::Body, http::StatusCode, routing::get};
@@ -443,6 +332,7 @@ mod tests {
             email: "user@example.com".to_owned(),
             role,
             jti: None,
+            token_version: Some(1),
             iat: 1,
             exp: 9_999_999_999,
         }
@@ -569,59 +459,6 @@ mod tests {
         assert_eq!(disabled.status(), StatusCode::FORBIDDEN);
     }
 
-    #[tokio::test]
-    async fn login_rate_limiter_blocks_after_max_attempts() {
-        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
-        assert!(limiter.check_and_record("user@example.com").await.is_ok());
-        assert!(limiter.check_and_record("user@example.com").await.is_ok());
-        assert!(matches!(
-            limiter.check_and_record("user@example.com").await,
-            Err(RateLimitError::Limited { .. })
-        ));
-        assert!(limiter.check_and_record("other@example.com").await.is_ok());
-    }
-
-    #[tokio::test]
-    async fn login_rate_limiter_fails_closed_when_store_is_unavailable() {
-        struct FailingRateLimitStore;
-
-        #[async_trait::async_trait]
-        impl RateLimitStore for FailingRateLimitStore {
-            async fn check_and_record_many(
-                &self,
-                _buckets: &[(&str, u32)],
-                _window_secs: u64,
-            ) -> Result<RateLimitDecision, domain::DomainError> {
-                Err(domain::DomainError::Infrastructure(
-                    "db connection lost".to_owned(),
-                ))
-            }
-
-            async fn purge_expired(
-                &self,
-                _now: chrono::DateTime<chrono::Utc>,
-                _batch_limit: u64,
-            ) -> Result<u64, domain::DomainError> {
-                Ok(0)
-            }
-        }
-
-        let limiter = LoginRateLimiter::with_default_limits(Arc::new(FailingRateLimitStore));
-        assert_eq!(
-            limiter
-                .check_and_record_login("10.0.0.1", "alice@example.com")
-                .await,
-            Err(RateLimitError::StoreUnavailable)
-        );
-        let api_err = RateLimitError::StoreUnavailable.into_api_error("trace-rl");
-        assert_eq!(api_err.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(api_err.code, "RATE_LIMIT_UNAVAILABLE");
-        assert_eq!(
-            api_err.retry_after_secs,
-            Some(STORE_UNAVAILABLE_RETRY_AFTER_SECS)
-        );
-    }
-
     #[test]
     fn extract_or_generate_trace_id_trims_and_bounds_length() {
         let mut headers = HeaderMap::new();
@@ -689,60 +526,5 @@ mod tests {
             extract_client_ip(&HeaderMap::new(), None, &trusted),
             "unknown"
         );
-    }
-
-    #[tokio::test]
-    async fn login_rate_limiter_composite_isolates_ips_and_blocks_ip_stuffing() {
-        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
-
-        // 2 attempts for (10.0.0.1, alice@example.com) pass, 3rd is blocked.
-        assert!(
-            limiter
-                .check_and_record_login("10.0.0.1", "alice@example.com")
-                .await
-                .is_ok()
-        );
-        assert!(
-            limiter
-                .check_and_record_login("10.0.0.1", "alice@example.com")
-                .await
-                .is_ok()
-        );
-        assert!(matches!(
-            limiter
-                .check_and_record_login("10.0.0.1", "alice@example.com")
-                .await,
-            Err(RateLimitError::Limited { .. })
-        ));
-
-        // Same email from a different IP is unaffected.
-        assert!(
-            limiter
-                .check_and_record_login("10.0.0.2", "alice@example.com")
-                .await
-                .is_ok()
-        );
-
-        // Credential stuffing from 10.0.0.3 hits ip limit (2 * 3 = 6 total).
-        for email in ["u1@example.com", "u2@example.com", "u3@example.com"] {
-            assert!(
-                limiter
-                    .check_and_record_login("10.0.0.3", email)
-                    .await
-                    .is_ok()
-            );
-            assert!(
-                limiter
-                    .check_and_record_login("10.0.0.3", email)
-                    .await
-                    .is_ok()
-            );
-        }
-        assert!(matches!(
-            limiter
-                .check_and_record_login("10.0.0.3", "u4@example.com")
-                .await,
-            Err(RateLimitError::Limited { .. })
-        ));
     }
 }

@@ -472,6 +472,7 @@ async fn collect_and_analyze_intent(
         let Some(message_text) = resolve_signal_message_text(ctx, signal.clone()).await? else {
             continue;
         };
+        let sanitized_text = domain::redact_pii_string(&message_text);
 
         let analysis_input = ctx.state_mut(|s| {
             s.phase = RefundCaseStatus::Analyzing;
@@ -482,11 +483,11 @@ async fn collect_and_analyze_intent(
                 trace_id: s.trace_id.clone(),
                 workflow_id: Some(s.workflow_id.clone()),
                 history: s.history.clone(),
-                latest_message: message_text.clone(),
+                latest_message: sanitized_text.clone(),
             };
             s.history.push(ConversationTurn {
                 role: TurnRole::Customer,
-                text: message_text,
+                text: sanitized_text,
             });
             input
         });
@@ -1218,5 +1219,18 @@ mod tests {
         );
         assert_eq!(state.clarification_turns, 0);
         assert_eq!(state.consecutive_llm_failures, 3);
+    }
+
+    #[test]
+    fn workflow_pii_redaction_preserves_image_evidence_summary_and_scrubs_pii() {
+        let evidence = "[顧客已上傳佐證圖片] attachment_id=550e8400-e29b-41d4-a716-446655440000 sha256=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(domain::redact_pii_string(evidence), evidence);
+
+        let customer_msg = "聯絡 alice@example.com，電話 0912-345-678，卡號 4111-1111-1111-1111";
+        let scrubbed = domain::redact_pii_string(customer_msg);
+        assert_eq!(
+            scrubbed,
+            "聯絡 [REDACTED_EMAIL]，電話 [REDACTED_PHONE]，卡號 [REDACTED_CARD]"
+        );
     }
 }

@@ -1,18 +1,26 @@
 //! Multi-session workflow router enabling concurrent per-order refund workflows per LINE customer.
 
 use domain::{DomainError, RefundCase, extract_order_no};
-use tracing::warn;
+use tracing::{debug, warn};
 use workflows::{DEFAULT_REFUND_SESSION_KEY, deterministic_refund_workflow_id};
 
 use crate::state::AppState;
+
+/// Maximum number of concurrent non-terminal refund cases allowed per LINE customer
+/// before explicit order references fall back to an existing workflow.
+pub const MAX_ACTIVE_CASES_PER_CUSTOMER: usize = 5;
 
 /// Resolves the target `Temporal` workflow ID for an incoming LINE customer text message.
 ///
 /// Routing rules:
 /// 1. If the message explicitly contains an `ORD-...` order number:
+///    - Verify the order exists and belongs to `customer_line_id`; otherwise fall back to an
+///      existing awaiting case or the default `active` workflow (preventing spoofed/unbounded spawns).
 ///    - Reuse the existing open workflow if that order already has a non-terminal case for this customer.
 ///    - Otherwise, reuse the default `active` workflow if it is currently awaiting initial order intake
 ///      (`Analyzing` or `WaitingCustomerInfo` with `order_no == None`).
+///    - Otherwise, if the customer has reached [`MAX_ACTIVE_CASES_PER_CUSTOMER`], fall back to an
+///      existing awaiting case or `active` workflow instead of spawning another concurrent workflow.
 ///    - Otherwise, start/signal a dedicated order-scoped workflow `refund-{customer_line_id}-{order_no}`.
 /// 2. If the message does not contain an order number:
 ///    - Route to the most recently updated case awaiting customer input (`WaitingCustomerInfo` or `Analyzing`).
@@ -40,14 +48,17 @@ pub async fn resolve_workflow_id(
         .await;
     }
 
-    if let Some(awaiting_case) = active_cases
+    Ok(fallback_workflow_id(&active_cases, &default_active_wf))
+}
+
+fn fallback_workflow_id(active_cases: &[RefundCase], default_active_wf: &str) -> String {
+    active_cases
         .iter()
         .find(|case| case.status.is_awaiting_customer_input())
-    {
-        return Ok(awaiting_case.workflow_id.clone());
-    }
-
-    Ok(default_active_wf)
+        .map_or_else(
+            || default_active_wf.to_owned(),
+            |case| case.workflow_id.clone(),
+        )
 }
 
 async fn resolve_for_explicit_order(
@@ -57,19 +68,39 @@ async fn resolve_for_explicit_order(
     active_cases: &[RefundCase],
     default_active_wf: &str,
 ) -> Result<String, DomainError> {
-    if let Some(order) = state
+    let Some(order) = state
         .orders
         .find_by_order_no_for_customer(order_no, customer_line_id)
         .await?
-        && let Some(existing_case) = active_cases
-            .iter()
-            .find(|case| case.order_id == Some(order.id))
+    else {
+        debug!(
+            customer_line_id,
+            order_no, "referenced order not found for customer; routing to fallback workflow"
+        );
+        return Ok(fallback_workflow_id(active_cases, default_active_wf));
+    };
+
+    if let Some(existing_case) = active_cases
+        .iter()
+        .find(|case| case.order_id == Some(order.id))
     {
         return Ok(existing_case.workflow_id.clone());
     }
 
     if is_unassigned_active_intake(state, default_active_wf).await {
         return Ok(default_active_wf.to_owned());
+    }
+
+    if active_cases.len() >= MAX_ACTIVE_CASES_PER_CUSTOMER {
+        warn!(
+            customer_line_id,
+            order_no,
+            active_case_count = active_cases.len(),
+            max_active = MAX_ACTIVE_CASES_PER_CUSTOMER,
+            "active refund case limit reached for customer; routing to fallback workflow"
+        );
+        metrics::counter!("line_webhook_session_capped_total").increment(1);
+        return Ok(fallback_workflow_id(active_cases, default_active_wf));
     }
 
     Ok(deterministic_refund_workflow_id(customer_line_id, order_no))
@@ -303,5 +334,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wf, format!("refund-{CUST}-ORD-2026-002"));
+    }
+
+    #[tokio::test]
+    async fn nonexistent_or_foreign_order_no_does_not_spawn_order_scoped_workflow() {
+        let ctx = setup_orders().await;
+        ctx.orders
+            .create(
+                "ORD-OTHER-001",
+                "U-OTHER-CUST",
+                Money::new(1_500, Currency::Twd).unwrap(),
+                OrderStatus::Paid,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let active_wf = format!("refund-{CUST}-active");
+        assert_eq!(
+            resolve_workflow_id(&ctx.state, CUST, "我要退 ORD-FAKE-999")
+                .await
+                .unwrap(),
+            active_wf
+        );
+        assert_eq!(
+            resolve_workflow_id(&ctx.state, CUST, "我要退 ORD-OTHER-001")
+                .await
+                .unwrap(),
+            active_wf
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_order_no_caps_concurrent_active_cases_per_customer() {
+        let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+        for idx in 1..=(MAX_ACTIVE_CASES_PER_CUSTOMER + 1) {
+            let order_no = format!("ORD-CAP-{idx:03}");
+            let order = ctx
+                .orders
+                .create(
+                    &order_no,
+                    CUST,
+                    Money::new(1_500, Currency::Twd).unwrap(),
+                    OrderStatus::Paid,
+                    None,
+                )
+                .await
+                .unwrap();
+            if idx <= MAX_ACTIVE_CASES_PER_CUSTOMER {
+                create_case(
+                    &ctx,
+                    &format!("CASE-CAP-{idx}"),
+                    &format!("refund-{CUST}-{order_no}"),
+                    Some(order.id),
+                    RefundCaseStatus::PendingHumanApproval,
+                )
+                .await;
+            }
+        }
+
+        // Referencing an already-open case still routes directly to its workflow.
+        assert_eq!(
+            resolve_workflow_id(&ctx.state, CUST, "查詢 ORD-CAP-002 進度")
+                .await
+                .unwrap(),
+            format!("refund-{CUST}-ORD-CAP-002")
+        );
+
+        // Referencing a 6th owned order falls back instead of spawning another concurrent workflow.
+        let sixth_order_no = format!("ORD-CAP-{:03}", MAX_ACTIVE_CASES_PER_CUSTOMER + 1);
+        assert_eq!(
+            resolve_workflow_id(&ctx.state, CUST, &format!("我想退 {sixth_order_no}"))
+                .await
+                .unwrap(),
+            format!("refund-{CUST}-active")
+        );
     }
 }

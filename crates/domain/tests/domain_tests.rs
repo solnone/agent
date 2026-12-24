@@ -910,6 +910,7 @@ fn user_debug_redacts_password_hash_and_ineligibility_code_is_screaming_snake_ca
         password_hash: "super-secret-argon2-hash".to_owned(),
         role: UserRole::RefundReviewer,
         is_active: true,
+        token_version: 1,
         created_at: now,
         updated_at: now,
     };

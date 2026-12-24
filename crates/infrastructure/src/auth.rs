@@ -9,7 +9,7 @@ use argon2::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use chrono::Utc;
-use domain::{DomainError, UserRole};
+use domain::{DomainError, User, UserRole};
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, decode_header, encode,
@@ -132,6 +132,8 @@ pub struct AuthClaims {
     pub role: UserRole,
     #[serde(default)]
     pub jti: Option<Uuid>,
+    #[serde(default)]
+    pub token_version: Option<i32>,
     pub iat: u64,
     pub exp: u64,
 }
@@ -202,12 +204,36 @@ impl JwtService {
         })
     }
 
-    /// Issues a signed HS256 JWT token valid for `ttl_secs`, stamped with the active `kid` and unique `jti`.
+    /// Issues a signed HS256 JWT token valid for `ttl_secs` stamped with `token_version = 1`.
     pub fn issue_token(
         &self,
         user_id: Uuid,
         email: &str,
         role: UserRole,
+        ttl_secs: u64,
+    ) -> Result<String, DomainError> {
+        self.issue_token_with_version(user_id, email, role, 1, ttl_secs)
+    }
+
+    /// Issues a signed HS256 JWT token binding the caller's current [`User::token_version`].
+    pub fn issue_token_for_user(&self, user: &User, ttl_secs: u64) -> Result<String, DomainError> {
+        self.issue_token_with_version(
+            user.id,
+            &user.email,
+            user.role,
+            user.token_version,
+            ttl_secs,
+        )
+    }
+
+    /// Issues a signed HS256 JWT token valid for `ttl_secs`, stamped with the active `kid`,
+    /// unique `jti`, and monotonic `token_version`.
+    pub fn issue_token_with_version(
+        &self,
+        user_id: Uuid,
+        email: &str,
+        role: UserRole,
+        token_version: i32,
         ttl_secs: u64,
     ) -> Result<String, DomainError> {
         let now_secs = u64::try_from(Utc::now().timestamp())
@@ -223,6 +249,7 @@ impl JwtService {
             email: email.to_owned(),
             role,
             jti: Some(Uuid::now_v7()),
+            token_version: Some(token_version),
             iat: now_secs,
             exp,
         };

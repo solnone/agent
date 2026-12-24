@@ -6,6 +6,7 @@ pub mod handlers;
 pub mod idempotency_guard;
 pub mod middleware;
 pub mod openapi;
+pub mod rate_limiters;
 pub mod session_router;
 pub mod state;
 pub mod workflow_port;

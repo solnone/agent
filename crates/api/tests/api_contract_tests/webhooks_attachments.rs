@@ -743,3 +743,105 @@ async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
     assert_eq!(replay_body["deduplicated"], 1);
     assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 1);
 }
+
+#[tokio::test]
+async fn line_webhook_rate_limits_per_customer_without_blocking_other_customers() {
+    let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    ctx.state.webhook_rate_limiter =
+        api::rate_limiters::CustomerWebhookRateLimiter::new(1, std::time::Duration::from_secs(60));
+    let router = build_router(ctx.state);
+
+    let payload = json!({
+        "events": [
+            {
+                "type": "message",
+                "webhookEventId": "evt-rl-a1",
+                "source": { "userId": "U-CUST-A" },
+                "message": { "type": "text", "text": "hello 1" }
+            },
+            {
+                "type": "message",
+                "webhookEventId": "evt-rl-a2",
+                "source": { "userId": "U-CUST-A" },
+                "message": { "type": "text", "text": "hello 2" }
+            },
+            {
+                "type": "message",
+                "webhookEventId": "evt-rl-b1",
+                "source": { "userId": "U-CUST-B" },
+                "message": { "type": "text", "text": "hello b" }
+            }
+        ]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let (status, body) = send_signed_line_webhook(&router, &raw_bytes).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["processed"], 2);
+    assert_eq!(body["deduplicated"], 0);
+    assert_eq!(body["rate_limited"], 1);
+    assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 2);
+}
+
+#[tokio::test]
+async fn line_simulator_returns_429_with_retry_after_when_rate_limited() {
+    let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, true).unwrap();
+    ctx.state.webhook_rate_limiter =
+        api::rate_limiters::CustomerWebhookRateLimiter::new(1, std::time::Duration::from_secs(60));
+    let router = build_router(ctx.state);
+
+    let (first_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-SIM-RL",
+            "text": "我要退款",
+            "event_id": "evt-sim-rl-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_st, StatusCode::OK);
+
+    let (second_st, second_body, second_headers) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-SIM-RL",
+            "text": "再傳一次",
+            "event_id": "evt-sim-rl-2"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(second_body["error"]["code"], "RATE_LIMITED");
+    assert!(second_headers.contains_key("retry-after"));
+}
+
+#[tokio::test]
+async fn line_webhook_routes_fake_order_no_to_active_workflow_instead_of_spawning() {
+    let (ctx, router) = setup_app(false).unwrap();
+    let payload = json!({
+        "events": [{
+            "type": "message",
+            "webhookEventId": "evt-fake-ord-1",
+            "source": { "userId": "U-ATTACKER" },
+            "message": { "type": "text", "text": "我要退 ORD-FAKE-999" }
+        }]
+    });
+    let raw_bytes = serde_json::to_vec(&payload).unwrap();
+    let (status, body) = send_signed_line_webhook(&router, &raw_bytes).await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["processed"], 1);
+    assert_eq!(body["workflow_ids"][0], "refund-U-ATTACKER-active");
+    assert_eq!(
+        ctx.workflow_dispatcher.line_messages()[0].workflow_id,
+        "refund-U-ATTACKER-active"
+    );
+}

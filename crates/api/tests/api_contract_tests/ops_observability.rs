@@ -56,6 +56,8 @@ fn assert_ops_common_hardening_and_order_ui(html: &str) {
         "orderCustomerLineId",
         "createOrderSection",
         "createOrderBtn",
+        "resetPasswordDialog",
+        "resetPasswordInput",
     ] {
         assert!(html.contains(id), "expected /ops HTML to contain '{id}'");
     }
@@ -75,7 +77,21 @@ async fn fetch_ops_html(router: &Router) -> TestResult<String> {
 }
 
 async fn assert_ops_module_assets(router: &Router) -> TestResult<()> {
-    assert_get_status(router, "/ops/assets/ops.js", StatusCode::OK).await?;
+    let ops_js_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ops/assets/ops.js")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(ops_js_resp.status(), StatusCode::OK);
+    let ops_js_bytes = axum::body::to_bytes(ops_js_resp.into_body(), usize::MAX).await?;
+    let ops_js = String::from_utf8(ops_js_bytes.to_vec())?;
+    assert!(
+        !ops_js.contains("prompt("),
+        "ops.js must not use plaintext prompt()"
+    );
     for module in [
         "state.js",
         "api.js",

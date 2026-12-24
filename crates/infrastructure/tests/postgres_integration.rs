@@ -968,10 +968,22 @@ async fn verify_user_management(db: &DatabaseConnection) -> TestResult {
     let reviewer = repo
         .create(&reviewer_email, "hash-reviewer-1", UserRole::RefundReviewer)
         .await?;
+    assert_eq!(reviewer.token_version, 1);
 
     let listed = repo.list(500, 0).await?;
     assert!(listed.iter().any(|u| u.id == admin.id));
     assert!(listed.iter().any(|u| u.id == reviewer.id));
+
+    let role_only = repo
+        .update(
+            reviewer.id,
+            domain::UpdateUserCommand {
+                role: Some(UserRole::FinanceApprover),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert_eq!(role_only.token_version, 1);
 
     let updated = repo
         .update(
@@ -986,6 +998,7 @@ async fn verify_user_management(db: &DatabaseConnection) -> TestResult {
     assert_eq!(updated.role, UserRole::FinanceApprover);
     assert!(!updated.is_active);
     assert_eq!(updated.password_hash, "hash-reviewer-2");
+    assert_eq!(updated.token_version, 2);
 
     // Promote reviewer back to active admin only after checking last-active-admin guard
     let other_admins: Vec<_> = listed

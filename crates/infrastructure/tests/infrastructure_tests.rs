@@ -333,6 +333,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
         jti: None,
+        token_version: Some(1),
         iat: now.saturating_sub(120),
         exp: now.saturating_sub(60),
     };
@@ -349,6 +350,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
         jti: None,
+        token_version: Some(1),
         iat: now,
         exp: now + 3600,
     };
@@ -365,6 +367,7 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         email: "user@example.com".to_owned(),
         role: UserRole::Admin,
         jti: None,
+        token_version: Some(1),
         iat: now,
         exp: now + 3600,
     };
@@ -2042,6 +2045,7 @@ fn jwt_service_supports_key_rotation_by_kid_and_rejects_unknown_kid() {
         email: "legacy@example.com".to_owned(),
         role: UserRole::Auditor,
         jti: None,
+        token_version: None,
         iat: now,
         exp: now + 3600,
     };

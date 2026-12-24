@@ -79,6 +79,7 @@ impl UserRepository for PgUserRepository {
             password_hash: Set(password_hash.to_owned()),
             role: Set(role.as_str().to_owned()),
             is_active: Set(true),
+            token_version: Set(1),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -153,6 +154,7 @@ impl UserRepository for PgUserRepository {
         }
         if let Some(password_hash) = patch.password_hash {
             active.password_hash = Set(password_hash);
+            active.token_version = Set(existing.token_version.saturating_add(1));
         }
 
         let updated = active
@@ -175,6 +177,7 @@ fn model_to_domain(m: users::Model) -> Result<User, DomainError> {
         password_hash: m.password_hash,
         role: UserRole::from_str(&m.role)?,
         is_active: m.is_active,
+        token_version: m.token_version,
         created_at: m.created_at.with_timezone(&Utc),
         updated_at: m.updated_at.with_timezone(&Utc),
     })

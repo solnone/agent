@@ -371,6 +371,10 @@ impl_str_enum!(ActorType, "actor type", {
     Human => "HUMAN",
 });
 
+const fn default_token_version() -> i32 {
+    1
+}
+
 /// Authenticated internal user or reviewer.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct User {
@@ -380,6 +384,8 @@ pub struct User {
     pub password_hash: String,
     pub role: UserRole,
     pub is_active: bool,
+    #[serde(default = "default_token_version")]
+    pub token_version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -392,6 +398,7 @@ impl fmt::Debug for User {
             .field("password_hash", &"[REDACTED]")
             .field("role", &self.role)
             .field("is_active", &self.is_active)
+            .field("token_version", &self.token_version)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()

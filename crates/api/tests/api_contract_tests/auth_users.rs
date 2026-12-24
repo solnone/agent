@@ -183,6 +183,7 @@ async fn auth_login_rejects_unknown_email_and_disabled_user() {
             password_hash: pw_hash,
             role: UserRole::RefundReviewer,
             is_active: false,
+            token_version: 1,
             created_at: now,
             updated_at: now,
         },
@@ -797,4 +798,94 @@ async fn user_management_guards_openapi_and_ops_ui() {
             .unwrap();
     assert_eq!(dashboard_st, StatusCode::OK);
     assert!(dashboard_body.as_str().unwrap().contains("userOpsCard"));
+}
+
+#[tokio::test]
+async fn password_reset_immediately_invalidates_existing_jwt() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let old_reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let reviewer = ctx
+        .users
+        .find_by_email("reviewer@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reviewer.token_version, 1);
+
+    let (before_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&old_reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(before_st, StatusCode::OK);
+
+    // Active-flag no-op patch does NOT increment token_version or revoke tokens.
+    let (noop_st, _, _) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", reviewer.id),
+        Some(&admin_tok),
+        &[],
+        Some(json!({ "is_active": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(noop_st, StatusCode::OK);
+    let unchanged = ctx.users.find_by_id(reviewer.id).await.unwrap().unwrap();
+    assert_eq!(unchanged.token_version, 1);
+
+    // Password reset bumps token_version and immediately invalidates old_reviewer_tok.
+    let (reset_st, _, _) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", reviewer.id),
+        Some(&admin_tok),
+        &[],
+        Some(json!({ "password": "NewReviewerPassword!2026" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reset_st, StatusCode::OK);
+    let bumped = ctx.users.find_by_id(reviewer.id).await.unwrap().unwrap();
+    assert_eq!(bumped.token_version, 2);
+
+    let (revoked_st, revoked_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&old_reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(revoked_st, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked_body["error"]["code"], "UNAUTHORIZED");
+
+    let new_reviewer_tok = login_as(&router, "reviewer@example.com", "NewReviewerPassword!2026")
+        .await
+        .unwrap();
+    let (after_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&new_reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_st, StatusCode::OK);
 }

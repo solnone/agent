@@ -7,6 +7,7 @@ pub mod error;
 pub mod model;
 pub mod money;
 pub mod notification_templates;
+pub mod pii;
 pub mod policy;
 pub mod ports;
 pub mod state_machine;
@@ -23,6 +24,7 @@ pub use model::{
     extract_order_no, validate_image_attachment,
 };
 pub use money::{Currency, Money};
+pub use pii::redact_pii_string;
 pub use policy::{
     EligibilityOutcome, IneligibilityCode, RefundPolicyConfig, evaluate_refund_eligibility,
     validate_human_decision,

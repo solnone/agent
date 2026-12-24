@@ -19,7 +19,13 @@ import {
   setCurrentUserRole,
   setJwtToken,
 } from "./modules/state.js";
-import { createUser, loadUsers, patchUser } from "./modules/users.js";
+import {
+  createUser,
+  initResetPasswordDialog,
+  loadUsers,
+  openResetPasswordDialog,
+  patchUser,
+} from "./modules/users.js";
 
 window.__opsHelpers = { out, fetchJson };
 
@@ -141,6 +147,7 @@ async function logout() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  initResetPasswordDialog();
   document.getElementById("loginBtn")?.addEventListener("click", login);
   document.getElementById("logoutBtn")?.addEventListener("click", logout);
   document.getElementById("refreshBtn")?.addEventListener("click", loadApprovals);
@@ -202,13 +209,7 @@ document.addEventListener("DOMContentLoaded", () => {
     } else if (action === "toggle-user-active" && target.dataset.userId) {
       patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" });
     } else if (action === "reset-user-password" && target.dataset.userId) {
-      const nextPassword = prompt("請輸入新密碼（至少 12 個字元）:");
-      if (nextPassword === null) return;
-      if (nextPassword.length < 12) {
-        out("密碼長度至少需 12 個字元");
-        return;
-      }
-      patchUser(target.dataset.userId, { password: nextPassword });
+      openResetPasswordDialog(target.dataset.userId, target.dataset.userEmail || "");
     }
   });
 });

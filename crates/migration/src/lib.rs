@@ -13,6 +13,7 @@ mod m20261219_000001_create_case_attachments;
 mod m20261219_000002_add_rate_limits_and_audit_shards;
 mod m20261219_000003_create_revoked_tokens;
 mod m20261223_000001_create_notification_outbox;
+mod m20261224_000001_add_user_token_version;
 
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(918273645);";
 
@@ -41,6 +42,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261219_000002_add_rate_limits_and_audit_shards::Migration),
             Box::new(m20261219_000003_create_revoked_tokens::Migration),
             Box::new(m20261223_000001_create_notification_outbox::Migration),
+            Box::new(m20261224_000001_add_user_token_version::Migration),
         ]
     }
 }
@@ -51,6 +53,6 @@ mod tests {
 
     #[test]
     fn migrator_registers_all_migrations() {
-        assert_eq!(Migrator::migrations().len(), 7);
+        assert_eq!(Migrator::migrations().len(), 8);
     }
 }

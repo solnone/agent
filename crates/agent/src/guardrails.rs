@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use domain::redact_pii_string;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::intent::{ConversationTurn, RefundIntentDecision, TurnRole};
@@ -135,8 +136,11 @@ pub fn sanitize_agent_decision(decision: RefundIntentDecision) -> RefundIntentDe
         } => RefundIntentDecision::ReadyForEvaluation {
             order_no: order_no.trim().to_owned(),
             requested_minor,
-            reason: truncate_chars(reason.trim(), MAX_TURN_CHARS),
-            customer_summary: truncate_chars(customer_summary.trim(), MAX_TURN_CHARS),
+            reason: truncate_chars(&redact_pii_string(reason.trim()), MAX_TURN_CHARS),
+            customer_summary: truncate_chars(
+                &redact_pii_string(customer_summary.trim()),
+                MAX_TURN_CHARS,
+            ),
         },
     }
 }
@@ -200,7 +204,7 @@ pub fn wrap_untrusted_customer_prompt_with_limits(
             let safe = if turn.role == TurnRole::Customer && detect_prompt_injection(&turn.text) {
                 REDACTED_UNSAFE_TURN.to_owned()
             } else {
-                truncate_chars(&sanitize_delimiters(&turn.text), turn_char_limit)
+                sanitize_customer_turn_text(&turn.text, turn_char_limit)
             };
             let _ = writeln!(prompt, "[{speaker}] {safe}");
         }
@@ -208,12 +212,18 @@ pub fn wrap_untrusted_customer_prompt_with_limits(
     }
 
     prompt.push_str("<customer_message>\n");
-    prompt.push_str(&truncate_chars(
-        &sanitize_delimiters(latest_message),
+    prompt.push_str(&sanitize_customer_turn_text(
+        latest_message,
         turn_char_limit,
     ));
     prompt.push_str("\n</customer_message>");
     prompt
+}
+
+fn sanitize_customer_turn_text(raw: &str, max_chars: usize) -> String {
+    let delimiter_safe = sanitize_delimiters(raw);
+    let pii_safe = redact_pii_string(&delimiter_safe);
+    truncate_chars(&pii_safe, max_chars)
 }
 
 fn truncate_chars(raw: &str, max_chars: usize) -> String {
@@ -473,5 +483,46 @@ mod tests {
         assert!(wrapped.contains("msg-3-"));
         assert!(wrapped.contains("msg-4-"));
         assert!(wrapped.contains("..."));
+    }
+
+    #[test]
+    fn wrap_untrusted_customer_prompt_redacts_pii_while_preserving_order_and_line_ids() {
+        let history = vec![ConversationTurn {
+            role: TurnRole::Customer,
+            text: "歷史訊息 user@example.com 電話 0912-345-678".to_owned(),
+        }];
+        let latest = "我要退 ORD-2026-001，帳號 U1234567890abcdef，卡號 4111-1111-1111-1111，證號 A123456789，聯絡 me@test.tw";
+        let wrapped = wrap_untrusted_customer_prompt(&history, latest);
+
+        assert!(!wrapped.contains("user@example.com"));
+        assert!(!wrapped.contains("0912-345-678"));
+        assert!(!wrapped.contains("4111-1111-1111-1111"));
+        assert!(!wrapped.contains("A123456789"));
+        assert!(!wrapped.contains("me@test.tw"));
+        assert!(wrapped.contains("[REDACTED_EMAIL]"));
+        assert!(wrapped.contains("[REDACTED_PHONE]"));
+        assert!(wrapped.contains("[REDACTED_CARD]"));
+        assert!(wrapped.contains("[REDACTED_ID]"));
+        assert!(wrapped.contains("ORD-2026-001"));
+        assert!(wrapped.contains("U1234567890abcdef"));
+    }
+
+    #[test]
+    fn sanitize_agent_decision_redacts_pii_in_ready_for_evaluation_fields() {
+        let sanitized = sanitize_agent_decision(RefundIntentDecision::ReadyForEvaluation {
+            order_no: " ORD-2026-001 ".to_owned(),
+            requested_minor: Some(1_500),
+            reason: "商品瑕疵，請打 0911-222-333".to_owned(),
+            customer_summary: "顧客 email test@example.com 要求退款".to_owned(),
+        });
+        assert_eq!(
+            sanitized,
+            RefundIntentDecision::ReadyForEvaluation {
+                order_no: "ORD-2026-001".to_owned(),
+                requested_minor: Some(1_500),
+                reason: "商品瑕疵，請打 [REDACTED_PHONE]".to_owned(),
+                customer_summary: "顧客 email [REDACTED_EMAIL] 要求退款".to_owned(),
+            }
+        );
     }
 }

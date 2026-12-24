@@ -16,7 +16,10 @@ use infrastructure::{
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 
-use crate::{middleware::LoginRateLimiter, workflow_port::WorkflowDispatcher};
+use crate::{
+    rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter},
+    workflow_port::WorkflowDispatcher,
+};
 
 /// Shared dependency container passed to Axum via `Router::with_state`.
 #[derive(Clone)]
@@ -48,6 +51,7 @@ pub struct AppState {
     pub cors_allowed_origins: Vec<String>,
     pub trusted_proxy_cidrs: Vec<TrustedProxyCidr>,
     pub login_rate_limiter: LoginRateLimiter,
+    pub webhook_rate_limiter: CustomerWebhookRateLimiter,
     pub metrics_handle: Option<PrometheusHandle>,
     pub metrics_bearer_token: Option<SecretString>,
 }
@@ -146,6 +150,7 @@ impl AppState {
             cors_allowed_origins: vec!["http://localhost:3000".to_owned()],
             trusted_proxy_cidrs: Vec::new(),
             login_rate_limiter: LoginRateLimiter::default(),
+            webhook_rate_limiter: CustomerWebhookRateLimiter::default(),
             metrics_handle: None,
             metrics_bearer_token: None,
         };

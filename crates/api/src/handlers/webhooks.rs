@@ -15,7 +15,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError, handlers::common::append_audit_logged, middleware::TraceId, state::AppState,
+    error::ApiError, handlers::common::append_audit_logged, middleware::TraceId,
+    rate_limiters::RateLimitError, state::AppState,
 };
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
@@ -59,6 +60,8 @@ struct LineMessage {
 pub struct LineWebhookResponse {
     pub processed: usize,
     pub deduplicated: usize,
+    #[serde(default)]
+    pub rate_limited: usize,
     pub workflow_ids: Vec<String>,
 }
 
@@ -131,6 +134,7 @@ pub async fn line_webhook(
 
     let mut processed = 0usize;
     let mut deduplicated = 0usize;
+    let mut rate_limited = 0usize;
     let mut workflow_ids = Vec::new();
 
     for event in payload.events {
@@ -178,12 +182,16 @@ pub async fn line_webhook(
             IngestedEvent::Deduplicated { .. } => {
                 deduplicated += 1;
             }
+            IngestedEvent::RateLimited => {
+                rate_limited += 1;
+            }
         }
     }
 
     Ok(Json(LineWebhookResponse {
         processed,
         deduplicated,
+        rate_limited,
         workflow_ids,
     }))
 }
@@ -212,9 +220,24 @@ pub async fn line_simulator_send(
         );
     }
 
+    state
+        .webhook_rate_limiter
+        .check_and_record_customer(customer_line_id)
+        .await
+        .map_err(|err| err.into_webhook_api_error(&trace_id))?;
+
     let event_id = resolve_sim_id(req.event_id.as_deref(), "sim");
 
-    match ingest_line_text_event(&state, &trace_id, &event_id, customer_line_id, text, None).await?
+    match ingest_line_text_event(
+        &state,
+        &trace_id,
+        &event_id,
+        customer_line_id,
+        text,
+        None,
+        false,
+    )
+    .await?
     {
         IngestedEvent::Processed { workflow_id, .. } => Ok(Json(LineSimulatorResponse {
             event_id,
@@ -226,6 +249,10 @@ pub async fn line_simulator_send(
             workflow_id: workflow_id.unwrap_or_else(|| default_workflow_id(customer_line_id)),
             deduplicated: true,
         })),
+        IngestedEvent::RateLimited => Err(RateLimitError::Limited {
+            retry_after_secs: 60,
+        }
+        .into_webhook_api_error(&trace_id)),
     }
 }
 
@@ -251,6 +278,12 @@ pub async fn line_simulator_send_image(
         );
     }
 
+    state
+        .webhook_rate_limiter
+        .check_and_record_customer(customer_line_id)
+        .await
+        .map_err(|err| err.into_webhook_api_error(&trace_id))?;
+
     let bytes = BASE64_STANDARD
         .decode(req.content_base64.trim())
         .map_err(|err| {
@@ -273,6 +306,7 @@ pub async fn line_simulator_send_image(
                 content_type: req.content_type,
                 bytes,
             }),
+            apply_rate_limit: false,
         },
     )
     .await?
@@ -295,6 +329,10 @@ pub async fn line_simulator_send_image(
             attachment_id,
             deduplicated: true,
         })),
+        IngestedEvent::RateLimited => Err(RateLimitError::Limited {
+            retry_after_secs: 60,
+        }
+        .into_webhook_api_error(&trace_id)),
     }
 }
 
@@ -304,6 +342,7 @@ struct ImageEventInput<'a> {
     message_id: &'a str,
     reply_token: Option<&'a str>,
     inline_content: Option<DownloadedLineContent>,
+    apply_rate_limit: bool,
 }
 
 enum IngestedEvent {
@@ -315,6 +354,7 @@ enum IngestedEvent {
         workflow_id: Option<String>,
         attachment_id: Option<Uuid>,
     },
+    RateLimited,
 }
 
 fn resolve_sim_id(provided: Option<&str>, prefix: &str) -> String {
@@ -370,6 +410,7 @@ async fn dispatch_line_message_event(
                 customer_line_id,
                 text,
                 reply_token,
+                true,
             )
             .await
             .map(Some)
@@ -387,6 +428,7 @@ async fn dispatch_line_message_event(
                     message_id,
                     reply_token,
                     inline_content: None,
+                    apply_rate_limit: true,
                 },
             )
             .await
@@ -403,7 +445,7 @@ async fn ingest_line_follow_event(
     customer_line_id: &str,
 ) -> Result<(), ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:follow").as_bytes());
-    let _ = run_webhook_idempotent(state, trace_id, event_id, &fingerprint, || async {
+    let _ = run_webhook_idempotent(state, trace_id, event_id, &fingerprint, None, || async {
         state
             .audit_logs
             .append(NewAuditLog {
@@ -443,9 +485,14 @@ async fn ingest_line_image_event(
         )
         .as_bytes(),
     );
-    run_webhook_idempotent(state, trace_id, input.event_id, &fingerprint, || {
-        process_acquired_image_event(state, trace_id, input)
-    })
+    run_webhook_idempotent(
+        state,
+        trace_id,
+        input.event_id,
+        &fingerprint,
+        input.apply_rate_limit.then_some(input.customer_line_id),
+        || process_acquired_image_event(state, trace_id, input),
+    )
     .await
 }
 
@@ -588,53 +635,62 @@ async fn ingest_line_text_event(
     customer_line_id: &str,
     text: &str,
     reply_token: Option<&str>,
+    apply_rate_limit: bool,
 ) -> Result<IngestedEvent, ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:{text}").as_bytes());
-    run_webhook_idempotent(state, trace_id, event_id, &fingerprint, || async {
-        let session_guard = state
-            .session_lock
-            .acquire(customer_line_id)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    run_webhook_idempotent(
+        state,
+        trace_id,
+        event_id,
+        &fingerprint,
+        apply_rate_limit.then_some(customer_line_id),
+        || async {
+            let session_guard = state
+                .session_lock
+                .acquire(customer_line_id)
+                .await
+                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-        let workflow_id = crate::session_router::resolve_workflow_id(state, customer_line_id, text)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+            let workflow_id =
+                crate::session_router::resolve_workflow_id(state, customer_line_id, text)
+                    .await
+                    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
-        let dispatched_workflow_id = state
-            .workflow_dispatcher
-            .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-        session_guard.release().await;
+            let dispatched_workflow_id = state
+                .workflow_dispatcher
+                .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
+                .await
+                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+            session_guard.release().await;
 
-        append_audit_logged(
-            state,
-            NewAuditLog {
-                trace_id: trace_id.to_owned(),
-                workflow_id: Some(dispatched_workflow_id.clone()),
-                entity_type: "line_event".to_owned(),
-                entity_id: event_id.to_owned(),
-                actor_type: ActorType::Customer,
-                actor_id: customer_line_id.to_owned(),
-                action: "LINE_MESSAGE_RECEIVED".to_owned(),
-                payload_json: json!({
-                    "event_id": event_id,
-                    "text_length": text.chars().count(),
-                }),
-            },
-        )
-        .await;
+            append_audit_logged(
+                state,
+                NewAuditLog {
+                    trace_id: trace_id.to_owned(),
+                    workflow_id: Some(dispatched_workflow_id.clone()),
+                    entity_type: "line_event".to_owned(),
+                    entity_id: event_id.to_owned(),
+                    actor_type: ActorType::Customer,
+                    actor_id: customer_line_id.to_owned(),
+                    action: "LINE_MESSAGE_RECEIVED".to_owned(),
+                    payload_json: json!({
+                        "event_id": event_id,
+                        "text_length": text.chars().count(),
+                    }),
+                },
+            )
+            .await;
 
-        let replay_body = json!({ "workflow_id": dispatched_workflow_id });
-        Ok((
-            IngestedEvent::Processed {
-                workflow_id: dispatched_workflow_id,
-                attachment_id: None,
-            },
-            replay_body,
-        ))
-    })
+            let replay_body = json!({ "workflow_id": dispatched_workflow_id });
+            Ok((
+                IngestedEvent::Processed {
+                    workflow_id: dispatched_workflow_id,
+                    attachment_id: None,
+                },
+                replay_body,
+            ))
+        },
+    )
     .await
 }
 
@@ -643,6 +699,7 @@ async fn run_webhook_idempotent<F, Fut>(
     trace_id: &str,
     event_id: &str,
     fingerprint: &str,
+    rate_limit_customer: Option<&str>,
     op: F,
 ) -> Result<IngestedEvent, ApiError>
 where
@@ -651,6 +708,34 @@ where
 {
     if let Some(dedup) = begin_webhook_idempotency(state, trace_id, event_id, fingerprint).await? {
         return Ok(dedup);
+    }
+
+    // Check per-customer rate limit only for newly acquired events so duplicate LINE
+    // retry storms are deduplicated without consuming budget or returning false drops.
+    if let Some(customer_line_id) = rate_limit_customer {
+        match state
+            .webhook_rate_limiter
+            .check_and_record_customer(customer_line_id)
+            .await
+        {
+            Ok(()) => {}
+            Err(RateLimitError::Limited { retry_after_secs }) => {
+                release_webhook_idempotency(state, trace_id, event_id).await;
+                metrics::counter!("line_webhook_rate_limited_total").increment(1);
+                tracing::warn!(
+                    trace_id,
+                    customer_line_id,
+                    webhook_event_id = event_id,
+                    retry_after_secs,
+                    "LINE webhook event rate-limited for customer"
+                );
+                return Ok(IngestedEvent::RateLimited);
+            }
+            Err(err @ RateLimitError::StoreUnavailable) => {
+                release_webhook_idempotency(state, trace_id, event_id).await;
+                return Err(err.into_webhook_api_error(trace_id));
+            }
+        }
     }
 
     match op().await {

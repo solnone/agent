@@ -190,5 +190,29 @@
       <pre id="output">Ready.</pre>
     </div>
   </div>
+
+  <dialog id="resetPasswordDialog" class="modal-dialog" closedby="any" aria-labelledby="resetPasswordTitle">
+    <form id="resetPasswordForm" method="dialog" novalidate>
+      <h1 id="resetPasswordTitle" class="modal-title">重設帳號密碼</h1>
+      <p class="muted">目標帳號：<strong id="resetPasswordTargetEmail"></strong></p>
+      <label class="modal-field" for="resetPasswordInput">
+        <span>新密碼（12–128 個字元）</span>
+        <input
+          id="resetPasswordInput"
+          type="password"
+          autocomplete="new-password"
+          minlength="12"
+          maxlength="128"
+          required
+          autofocus
+        />
+      </label>
+      <p id="resetPasswordError" class="modal-error" aria-live="polite"></p>
+      <div class="row modal-actions">
+        <button id="cancelResetPasswordBtn" type="button" class="secondary">取消</button>
+        <button id="confirmResetPasswordBtn" type="submit" class="info">確認重設密碼</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>
