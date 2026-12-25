@@ -3,6 +3,7 @@
 
 mod approvals;
 mod auth_users;
+mod mfa;
 mod notifications;
 mod ops_observability;
 mod orders_cases;

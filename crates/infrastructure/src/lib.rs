@@ -30,6 +30,7 @@ pub mod session_lock;
 pub mod storage;
 pub mod telemetry;
 pub mod token_revocation;
+pub mod totp;
 
 pub use attachment_ingestion::{
     AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
@@ -66,7 +67,7 @@ pub use config::{
     DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
     LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
     MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
-    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
+    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MfaConfig,
     NotificationOutboxConfig, OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind,
     TrustedProxyCidr,
 };
@@ -123,6 +124,14 @@ pub use storage::{
     validate_storage_key,
 };
 pub use telemetry::{
-    TelemetryError, TelemetryGuard, init_telemetry, init_tracing, init_tracing_with_file,
+    TelemetryError, TelemetryGuard, attach_parent_trace_context, attach_parent_traceparent,
+    current_trace_headers, current_traceparent, init_telemetry, init_tracing,
+    init_tracing_with_file, inject_current_trace_headers,
 };
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};
+pub use totp::{
+    MIN_MFA_ENCRYPTION_KEY_LEN, MfaSecretCipher, TOTP_ALLOWED_SKEW_STEPS, TOTP_DIGITS, TOTP_ISSUER,
+    TOTP_PERIOD_SECS, TOTP_SECRET_BYTES, build_otpauth_uri, compute_totp_at_step,
+    decode_base32_nopad, encode_base32_nopad, generate_totp_secret, totp_step_for_unix_secs,
+    verify_totp_code,
+};

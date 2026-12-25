@@ -16,7 +16,9 @@
       <form id="loginForm" class="row" novalidate>
         <input id="email" type="email" autocomplete="username" value="__DEFAULT_EMAIL__" placeholder="Email" aria-label="帳號 Email" />
         <input id="password" type="password" autocomplete="current-password" value="__DEFAULT_PASSWORD__" placeholder="Password" aria-label="帳號密碼" />
+        <input id="totpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="MFA 驗證碼 (選填)" aria-label="MFA 6 位數驗證碼" />
         <button id="loginBtn" type="submit">登入取得 JWT</button>
+        <button id="mfaSettingsBtn" type="button" class="info hidden">MFA 設定</button>
         <button id="logoutBtn" type="button" class="secondary hidden">登出</button>
         <span id="authStatus" class="muted" aria-live="polite">尚未登入</span>
       </form>
@@ -261,12 +263,13 @@
               <th scope="col">Email</th>
               <th scope="col">角色</th>
               <th scope="col">狀態</th>
+              <th scope="col">MFA</th>
               <th scope="col">建立 / 更新時間</th>
               <th scope="col">操作</th>
             </tr>
           </thead>
           <tbody id="userRows">
-            <tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>
+            <tr><td colspan="6" class="muted">請以 ADMIN 角色登入後載入</td></tr>
           </tbody>
         </table>
       </div>
@@ -357,6 +360,45 @@
         <button id="confirmManualResolveBtn" type="submit" class="approve">確認人工結案</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="mfaDialog" class="modal-dialog" closedby="any" aria-labelledby="mfaDialogTitle">
+    <h1 id="mfaDialogTitle" class="modal-title">多因素驗證 (TOTP MFA)</h1>
+    <p id="mfaStatusText" class="muted" aria-live="polite">載入中...</p>
+    <div id="mfaEnrollSection" class="hidden">
+      <div class="row mb-10">
+        <button id="mfaStartEnrollBtn" type="button" class="info">產生綁定金鑰</button>
+      </div>
+      <div id="mfaSecretBox" class="hidden mb-10">
+        <p class="muted">請將下列 Base32 金鑰或 <code>otpauth://</code> URI 加入驗證器（Google Authenticator / 1Password 等）：</p>
+        <div class="row mb-10">
+          <code id="mfaSecretValue"></code>
+          <button id="mfaCopySecretBtn" type="button" class="secondary">複製金鑰</button>
+        </div>
+        <p class="muted"><code id="mfaUriValue"></code></p>
+      </div>
+      <form id="mfaVerifyForm" class="row" novalidate>
+        <input id="mfaVerifyCodeInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="輸入 6 位數驗證碼啟用" aria-label="MFA 啟用驗證碼" />
+        <button id="mfaVerifyBtn" type="submit" class="approve">驗證並啟用 MFA</button>
+      </form>
+    </div>
+    <div id="mfaDisableSection" class="hidden">
+      <form id="mfaDisableForm" novalidate>
+        <label class="modal-field" for="mfaDisablePasswordInput">
+          <span>目前密碼</span>
+          <input id="mfaDisablePasswordInput" type="password" autocomplete="current-password" required />
+        </label>
+        <label class="modal-field" for="mfaDisableCodeInput">
+          <span>6 位數驗證碼</span>
+          <input id="mfaDisableCodeInput" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" required />
+        </label>
+        <button id="mfaDisableBtn" type="submit" class="reject">停用 MFA</button>
+      </form>
+    </div>
+    <p id="mfaDialogError" class="modal-error" aria-live="polite"></p>
+    <div class="row modal-actions">
+      <button id="closeMfaDialogBtn" type="button" class="secondary">關閉</button>
+    </div>
   </dialog>
 </body>
 </html>

@@ -15,7 +15,7 @@ use domain::{
 };
 use infrastructure::{
     AppConfig, AttachmentIngestionService, BACKGROUND_GC_LEADER_LOCK_KEY, BackgroundLeaderLock,
-    CoreInfrastructure, JwtService, PgAdvisoryLeaderLock, PgCustomerSessionLock,
+    CoreInfrastructure, JwtService, MfaSecretCipher, PgAdvisoryLeaderLock, PgCustomerSessionLock,
     PgIdempotencyStore, PgRateLimitStore, PgReadinessProbe, PgTokenRevocationStore,
     connect_database, connect_session_lock_database, init_telemetry, install_prometheus_recorder,
     shutdown_signal,
@@ -231,6 +231,8 @@ async fn build_app_state(
         config.jwt_previous_secrets.clone(),
     )
     .context("invalid JWT secret configuration")?;
+    let mfa_cipher = MfaSecretCipher::from_master_key(config.effective_mfa_encryption_key())
+        .context("invalid MFA encryption key configuration")?;
     let token_revocations: Arc<dyn TokenRevocationStore> =
         Arc::new(PgTokenRevocationStore::new(db.clone()));
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
@@ -267,6 +269,8 @@ async fn build_app_state(
         workflow_dispatcher,
         db_readiness,
         jwt_service,
+        mfa_cipher,
+        require_mfa_for_privileged_roles: config.mfa.require_for_privileged_roles,
         token_revocations: Arc::clone(&token_revocations),
         policy: config.refund_policy,
         line_channel_secret: config.line_channel_secret,

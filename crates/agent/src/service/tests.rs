@@ -1196,3 +1196,190 @@ async fn fallback_half_open_allows_only_one_concurrent_probe() {
         if reply_text == "recovered"
     ));
 }
+
+#[tokio::test]
+async fn rig_agent_accepts_submit_refund_decision_terminal_tool_in_single_round_trip() {
+    let responses = vec![(
+        200,
+        openai_tool_call_response(
+            "call-decision",
+            SubmitRefundDecisionTool::NAME,
+            r#"{"decision":{"kind":"OutOfScope","reply_text":"僅協助處理退款問題。"}}"#,
+            r#"{"prompt_tokens":500,"completion_tokens":35,"total_tokens":535}"#,
+        ),
+    )];
+    let (addr, server_task) = spawn_mock_http_sequence(responses).await;
+
+    let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-terminal-tool"),
+        &format!("http://{addr}/v1"),
+        "decision-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        audit_logs.clone(),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    server_task.await.unwrap();
+    assert_eq!(
+        out.decision,
+        RefundIntentDecision::OutOfScope {
+            reply_text: "僅協助處理退款問題。".to_owned(),
+        }
+    );
+    assert!(
+        out.tool_calls
+            .iter()
+            .any(|t| t.tool_name == SubmitRefundDecisionTool::NAME && t.succeeded)
+    );
+    let entries = audit_logs.list_all_ordered(10).await.unwrap();
+    let analyzed = entries
+        .iter()
+        .find(|e| e.action == "LLM_AGENT_ANALYZED")
+        .unwrap();
+    assert_eq!(analyzed.payload_json["llm_usage"]["calls"], 1);
+}
+
+#[tokio::test]
+async fn rig_agent_recovers_from_malformed_submit_refund_decision_args_on_next_turn() {
+    let responses = vec![
+        (
+            200,
+            openai_tool_call_response(
+                "call-bad",
+                SubmitRefundDecisionTool::NAME,
+                r#"{"decision":{"kind":"InvalidVariant"}}"#,
+                r#"{"prompt_tokens":400,"completion_tokens":20,"total_tokens":420}"#,
+            ),
+        ),
+        (
+            200,
+            openai_tool_call_response(
+                "call-good",
+                SubmitRefundDecisionTool::NAME,
+                r#"{"decision":{"kind":"NeedClarification","missing_fields":["order_no"],"reply_text":"請提供訂單編號"}}"#,
+                r#"{"prompt_tokens":450,"completion_tokens":25,"total_tokens":475}"#,
+            ),
+        ),
+    ];
+    let (addr, server_task) = spawn_mock_http_sequence(responses).await;
+
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-retry-tool"),
+        &format!("http://{addr}/v1"),
+        "decision-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    server_task.await.unwrap();
+    assert_eq!(
+        out.decision,
+        RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned()],
+            reply_text: "請提供訂單編號".to_owned(),
+        }
+    );
+    assert_eq!(out.tool_calls.len(), 2);
+    assert!(!out.tool_calls[0].succeeded);
+    assert!(out.tool_calls[1].succeeded);
+}
+
+#[tokio::test]
+async fn rig_agent_sends_native_multi_turn_messages_with_alternating_roles() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0_u8; 16_384];
+        let mut received = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            received.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&received);
+            if let Some(header_end) = text.find("\r\n\r\n") {
+                let headers = &text[..header_end];
+                let content_len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if received.len() >= header_end + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        let body = openai_tool_call_response(
+            "call-mt",
+            SubmitRefundDecisionTool::NAME,
+            r#"{"decision":{"kind":"NeedClarification","missing_fields":["reason"],"reply_text":"請問原因？"}}"#,
+            r#"{"prompt_tokens":300,"completion_tokens":20,"total_tokens":320}"#,
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        String::from_utf8_lossy(&received).into_owned()
+    });
+
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-mt"),
+        &format!("http://{addr}/v1"),
+        "mt-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let input = AgentAnalysisInput {
+        customer_line_id: "U-MT".to_owned(),
+        trace_id: "trace-mt".to_owned(),
+        workflow_id: Some("wf-mt".to_owned()),
+        history: vec![
+            crate::intent::ConversationTurn {
+                role: crate::intent::TurnRole::Customer,
+                text: "我想退款".to_owned(),
+            },
+            crate::intent::ConversationTurn {
+                role: crate::intent::TurnRole::Assistant,
+                text: "請問您的訂單編號？".to_owned(),
+            },
+        ],
+        latest_message: "ORD-2026-001".to_owned(),
+    };
+    let _ = agent.analyze(input).await.unwrap();
+    let raw_req = server_task.await.unwrap();
+    let (_, body_str) = raw_req.split_once("\r\n\r\n").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+    let msgs = parsed["messages"].as_array().unwrap();
+    let roles: Vec<&str> = msgs
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    // Expect system, user, assistant, user
+    assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+    assert!(
+        parsed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == SubmitRefundDecisionTool::NAME)
+    );
+}

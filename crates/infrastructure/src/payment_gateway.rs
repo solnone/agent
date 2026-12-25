@@ -309,19 +309,18 @@ impl HttpPaymentGateway {
             reason: &req.reason,
         };
 
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(self.api_key.expose_secret())
-            .header("Idempotency-Key", &req.provider_idempotency_key)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|err| {
-                GatewayError::TimeoutUnknownOutcome(format!(
-                    "payment gateway request failed or timed out: {err}"
-                ))
-            })?;
+        let req = crate::telemetry::inject_current_trace_headers(
+            self.client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .header("Idempotency-Key", &req.provider_idempotency_key)
+                .json(&payload),
+        );
+        let resp = req.send().await.map_err(|err| {
+            GatewayError::TimeoutUnknownOutcome(format!(
+                "payment gateway request failed or timed out: {err}"
+            ))
+        })?;
 
         let status = resp.status();
         if status.is_success() {
@@ -373,17 +372,16 @@ impl HttpPaymentGateway {
             ));
         }
         let url = build_query_refund_url(&self.base_url, key)?;
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(self.api_key.expose_secret())
-            .send()
-            .await
-            .map_err(|err| {
-                GatewayError::TimeoutUnknownOutcome(format!(
-                    "payment gateway query failed or timed out: {err}"
-                ))
-            })?;
+        let req = crate::telemetry::inject_current_trace_headers(
+            self.client
+                .get(url)
+                .bearer_auth(self.api_key.expose_secret()),
+        );
+        let resp = req.send().await.map_err(|err| {
+            GatewayError::TimeoutUnknownOutcome(format!(
+                "payment gateway query failed or timed out: {err}"
+            ))
+        })?;
 
         let status = resp.status();
         if status == StatusCode::NOT_FOUND {

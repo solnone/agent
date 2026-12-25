@@ -114,7 +114,9 @@ impl HttpLineNotifier {
         }
 
         let url = format!("{}{path}", self.base_url);
-        let mut req = self.client.post(&url).bearer_auth(token).json(body);
+        let mut req = crate::telemetry::inject_current_trace_headers(
+            self.client.post(&url).bearer_auth(token).json(body),
+        );
         if let Some(key) = retry_key.map(str::trim).filter(|k| !k.is_empty()) {
             req = req.header(LINE_RETRY_KEY_HEADER, key);
         }
@@ -306,15 +308,14 @@ impl LineContentFetcher for HttpLineContentFetcher {
         }
 
         let url = format!("{LINE_DATA_CONTENT_BASE}/{id}/content");
-        let mut resp = self
-            .client
-            .get(&url)
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("LINE content API request failed: {err}"))
-            })?;
+        let mut resp = crate::telemetry::inject_current_trace_headers(
+            self.client.get(&url).bearer_auth(token),
+        )
+        .send()
+        .await
+        .map_err(|err| {
+            DomainError::Infrastructure(format!("LINE content API request failed: {err}"))
+        })?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Err(DomainError::NotFound(format!(

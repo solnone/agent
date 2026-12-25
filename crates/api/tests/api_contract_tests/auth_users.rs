@@ -154,6 +154,30 @@ async fn auth_login_rejects_unknown_email_and_disabled_user() {
         ) -> Result<User, DomainError> {
             Err(DomainError::NotFound(format!("user {id} not found")))
         }
+
+        async fn set_pending_mfa_secret(
+            &self,
+            id: uuid::Uuid,
+            _encrypted_secret: String,
+        ) -> Result<User, DomainError> {
+            Err(DomainError::NotFound(format!("user {id} not found")))
+        }
+
+        async fn enable_mfa(
+            &self,
+            id: uuid::Uuid,
+            _verified_step: i64,
+        ) -> Result<User, DomainError> {
+            Err(DomainError::NotFound(format!("user {id} not found")))
+        }
+
+        async fn disable_mfa(&self, id: uuid::Uuid) -> Result<User, DomainError> {
+            Err(DomainError::NotFound(format!("user {id} not found")))
+        }
+
+        async fn consume_mfa_step(&self, _id: uuid::Uuid, _step: i64) -> Result<bool, DomainError> {
+            Ok(false)
+        }
     }
 
     let (mut ctx, router) = setup_app(true).unwrap();
@@ -184,6 +208,9 @@ async fn auth_login_rejects_unknown_email_and_disabled_user() {
             role: UserRole::RefundReviewer,
             is_active: false,
             token_version: 1,
+            mfa_enabled: false,
+            mfa_totp_secret_enc: None,
+            mfa_last_used_step: None,
             created_at: now,
             updated_at: now,
         },

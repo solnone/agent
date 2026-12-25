@@ -4,6 +4,7 @@
 //! clarification, and invoking read-only tools. Never performs financial writes.
 
 pub mod error;
+pub mod eval;
 pub mod guardrails;
 pub mod intent;
 mod mock_agent;
@@ -12,8 +13,9 @@ pub mod tools;
 
 pub use error::AgentError;
 pub use guardrails::{
-    SYSTEM_PREAMBLE, detect_prompt_injection, sanitize_agent_decision,
-    wrap_untrusted_customer_prompt, wrap_untrusted_customer_prompt_with_limits,
+    SYSTEM_PREAMBLE, build_native_conversation_messages, detect_prompt_injection,
+    sanitize_agent_decision, wrap_untrusted_customer_prompt,
+    wrap_untrusted_customer_prompt_with_limits,
 };
 pub use intent::{
     AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
@@ -25,7 +27,8 @@ pub use service::{
 };
 pub use tools::{
     CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderOutput,
-    LookupOrderTool, OrderSummary, PolicyPreviewOutput, ToolTraceRecorder, new_tool_trace_recorder,
+    LookupOrderTool, OrderSummary, PolicyPreviewOutput, SubmitRefundDecisionTool,
+    ToolTraceRecorder, new_tool_trace_recorder,
 };
 
 #[cfg(test)]

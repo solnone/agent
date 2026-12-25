@@ -18,6 +18,7 @@ mod m20261224_000002_index_refund_reservations;
 mod m20261225_000001_harden_financial_and_audit_constraints;
 mod m20261225_000002_add_operational_query_indexes;
 mod m20261225_000003_create_audit_verify_checkpoints;
+mod m20261225_000004_add_user_mfa;
 
 const MIGRATION_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(918273645);";
 
@@ -51,6 +52,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261225_000001_harden_financial_and_audit_constraints::Migration),
             Box::new(m20261225_000002_add_operational_query_indexes::Migration),
             Box::new(m20261225_000003_create_audit_verify_checkpoints::Migration),
+            Box::new(m20261225_000004_add_user_mfa::Migration),
         ]
     }
 }
@@ -61,6 +63,6 @@ mod tests {
 
     #[test]
     fn migrator_registers_all_migrations() {
-        assert_eq!(Migrator::migrations().len(), 12);
+        assert_eq!(Migrator::migrations().len(), 13);
     }
 }

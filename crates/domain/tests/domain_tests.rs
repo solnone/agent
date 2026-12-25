@@ -930,6 +930,9 @@ fn user_debug_redacts_password_hash_and_ineligibility_code_is_screaming_snake_ca
         role: UserRole::RefundReviewer,
         is_active: true,
         token_version: 1,
+        mfa_enabled: false,
+        mfa_totp_secret_enc: None,
+        mfa_last_used_step: None,
         created_at: now,
         updated_at: now,
     };

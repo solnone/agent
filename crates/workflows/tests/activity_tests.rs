@@ -37,6 +37,7 @@ fn eval_input(tag: &str, order_no: &str, requested_minor: i64) -> EvaluateCaseIn
         customer_summary: format!("{tag} summary"),
         approval_sla_secs: 60,
         evaluated_at: None,
+        traceparent: None,
     }
 }
 
@@ -49,6 +50,7 @@ fn exec_input(tag: &str, eval: &EvaluateCaseOutput) -> ExecuteRefundActivityInpu
         amount: eval.requested_amount,
         reason: format!("{tag} reason"),
         provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
+        traceparent: None,
     }
 }
 
@@ -64,6 +66,7 @@ fn reconcile_input(
         order_no: eval.order_no.clone(),
         tx_id,
         fail_on_not_found: false,
+        traceparent: None,
     }
 }
 
@@ -82,6 +85,7 @@ fn decision_input(
         actor_id: Uuid::new_v4(),
         decision,
         note: note.map(str::to_owned),
+        traceparent: None,
     }
 }
 
@@ -109,6 +113,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 customer_summary: "auto approve test".to_owned(),
                 approval_sla_secs: 60,
                 evaluated_at: None,
+                traceparent: None,
             },
         )
         .await
@@ -125,6 +130,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 amount: eval.requested_amount,
                 reason: "買錯商品".to_owned(),
                 provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
+                traceparent: None,
             },
         )
         .await
@@ -145,6 +151,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 order_no: "ORD-2026-002".to_owned(),
                 tx_id,
                 fail_on_not_found: false,
+                traceparent: None,
             },
         )
         .await
@@ -194,6 +201,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
                 customer_summary: "auto approve retry test".to_owned(),
                 approval_sla_secs: 60,
                 evaluated_at: None,
+                traceparent: None,
             },
         )
         .await
@@ -207,6 +215,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
         amount: eval.requested_amount,
         reason: "買錯商品".to_owned(),
         provider_idempotency_key: canonical_provider_idempotency_key(eval.case_id),
+        traceparent: None,
     };
 
     let first = env
@@ -228,6 +237,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
                 order_no: "ORD-2026-002".to_owned(),
                 tx_id,
                 fail_on_not_found: false,
+                traceparent: None,
             },
         )
         .await
@@ -264,6 +274,7 @@ async fn evaluate_case_retry_is_idempotent_and_avoids_duplicate_approval_tasks()
         customer_summary: "retry idempotency".to_owned(),
         approval_sla_secs: 60,
         evaluated_at: None,
+        traceparent: None,
     };
 
     let first = env
@@ -308,6 +319,7 @@ async fn escalate_approval_task_marks_both_task_and_case_escalated() {
                 customer_summary: "sla test".to_owned(),
                 approval_sla_secs: 60,
                 evaluated_at: None,
+                traceparent: None,
             },
         )
         .await
@@ -321,6 +333,7 @@ async fn escalate_approval_task_marks_both_task_and_case_escalated() {
             trace_id: "trace-act-esc".to_owned(),
             case_id: eval.case_id,
             approval_task_id: task_id,
+            traceparent: None,
         },
     )
     .await
@@ -813,6 +826,7 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             reply_token: Some("expired".to_owned()),
             message: "fallback message".to_owned(),
             outbox: None,
+            traceparent: None,
         },
     )
     .await
@@ -825,6 +839,7 @@ async fn notify_line_customer_falls_back_to_push_when_reply_token_fails() {
             reply_token: None,
             message: "direct push".to_owned(),
             outbox: None,
+            traceparent: None,
         },
     )
     .await
@@ -891,6 +906,7 @@ async fn notify_line_customer_with_outbox_persists_failure_and_dedupes_sent() {
             trace_id: "trace-outbox-1".to_owned(),
             event_kind: NotificationEventKind::RefundSucceeded,
         }),
+        traceparent: None,
     };
 
     // First attempt fails transiently at LINE, persists the row in PENDING with backoff,
@@ -1064,6 +1080,7 @@ async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
                 case_id: None,
                 customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
                 message_id: "msg-act-img-ok".to_owned(),
+                traceparent: None,
             },
         )
         .await
@@ -1119,6 +1136,7 @@ async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
                 case_id: None,
                 customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
                 message_id: "msg-act-img-bad".to_owned(),
+                traceparent: None,
             },
         )
         .await
@@ -1156,6 +1174,7 @@ async fn mark_case_terminal_escalates_executing_and_reconciling_cases() {
             case_id: eval_exec.case_id,
             target_status: RefundCaseStatus::FailedManualReview,
             reason: "payment activity exhausted".to_owned(),
+            traceparent: None,
         },
     )
     .await
@@ -1199,6 +1218,7 @@ async fn mark_case_terminal_escalates_executing_and_reconciling_cases() {
             case_id: eval_rec.case_id,
             target_status: RefundCaseStatus::FailedManualReview,
             reason: "reconcile activity exhausted".to_owned(),
+            traceparent: None,
         },
     )
     .await
@@ -1293,6 +1313,7 @@ async fn analyze_customer_message_records_progress_heartbeats() {
                     history: Vec::new(),
                     latest_message: "我要退款".to_owned(),
                 },
+                traceparent: None,
             },
         )
         .await
@@ -1347,6 +1368,7 @@ async fn analyze_customer_message_respects_activity_cancellation() {
             history: Vec::new(),
             latest_message: "我要退款".to_owned(),
         },
+        traceparent: None,
     };
 
     // 1. Pre-cancelled context returns Cancelled immediately.

@@ -60,6 +60,7 @@ pub struct RefundWorkflow {
     run_id: String,
     customer_line_id: String,
     trace_id: String,
+    traceparent: Option<String>,
     timings: RefundWorkflowTimings,
     phase: RefundCaseStatus,
     history: Vec<ConversationTurn>,
@@ -89,6 +90,7 @@ impl RefundWorkflow {
             run_id: ctx.run_id().to_owned(),
             customer_line_id: input.customer_line_id,
             trace_id: input.trace_id,
+            traceparent: input.traceparent,
             timings: input.timings,
             phase: RefundCaseStatus::Analyzing,
             history: Vec::new(),
@@ -378,10 +380,14 @@ async fn analyze_message_or_fallback(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     analysis_input: AgentAnalysisInput,
 ) -> WorkflowResult<LlmAnalysisStep> {
+    let traceparent = ctx.state(|s| s.traceparent.clone());
     match ctx
         .execute_activity(
             RefundActivities::analyze_customer_message,
-            AnalyzeMessageInput { analysis_input },
+            AnalyzeMessageInput {
+                analysis_input,
+                traceparent,
+            },
             llm_activity_options(),
         )
         .await
@@ -497,6 +503,14 @@ async fn collect_and_analyze_intent(
             s.phase = RefundCaseStatus::Analyzing;
             s.clarification_turns += 1;
             s.last_reply_token.clone_from(&signal.reply_token);
+            if let Some(tp) = signal
+                .traceparent
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                s.traceparent = Some(tp.to_owned());
+            }
             let input = AgentAnalysisInput {
                 customer_line_id: s.customer_line_id.clone(),
                 trace_id: s.trace_id.clone(),
@@ -566,6 +580,14 @@ async fn resolve_signal_message_text(
 
     let ingest_input = ctx.state_mut(|s| {
         s.last_reply_token.clone_from(&signal.reply_token);
+        if let Some(tp) = signal
+            .traceparent
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        {
+            s.traceparent = Some(tp.to_owned());
+        }
         IngestLineImageInput {
             trace_id: s.trace_id.clone(),
             event_id: signal.event_id,
@@ -573,6 +595,7 @@ async fn resolve_signal_message_text(
             case_id: s.case_id,
             customer_line_id: s.customer_line_id.clone(),
             message_id,
+            traceparent: s.traceparent.clone(),
         }
     });
 
@@ -661,6 +684,7 @@ async fn evaluate_case(
         customer_summary: ready.customer_summary.clone(),
         approval_sla_secs: s.timings.approval_sla_secs,
         evaluated_at,
+        traceparent: s.traceparent.clone(),
     });
 
     let eval = ctx
@@ -714,6 +738,7 @@ async fn wait_and_apply_human_decision(
             trace_id: s.trace_id.clone(),
             case_id: eval.case_id,
             approval_task_id: task_id,
+            traceparent: s.traceparent.clone(),
         });
         ctx.execute_activity(
             RefundActivities::escalate_approval_task,
@@ -746,25 +771,7 @@ async fn wait_and_apply_human_decision(
     }
 
     let (decision, apply_input) = ctx
-        .state_mut(|s| {
-            let d = s.pending_decision.take()?;
-            let trace_id = d
-                .trace_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map_or_else(|| s.trace_id.clone(), str::to_owned);
-            let inp = ApplyHumanDecisionInput {
-                workflow_id: s.workflow_id.clone(),
-                trace_id,
-                case_id: eval.case_id,
-                approval_task_id: d.task_id,
-                actor_id: d.actor_id,
-                decision: d.decision,
-                note: d.note.clone(),
-            };
-            Some((d, inp))
-        })
+        .state_mut(|s| take_pending_human_decision_input(s, eval.case_id))
         .ok_or_else(|| {
             ApplicationFailure::non_retryable(anyhow::anyhow!(
                 "human decision missing after wait_condition completed"
@@ -792,6 +799,37 @@ async fn wait_and_apply_human_decision(
             Ok(HumanStepOutcome::RequestInfo(decision.note))
         }
     }
+}
+
+fn take_pending_human_decision_input(
+    s: &mut RefundWorkflow,
+    case_id: Uuid,
+) -> Option<(HumanDecisionUpdate, ApplyHumanDecisionInput)> {
+    let d = s.pending_decision.take()?;
+    let trace_id = d
+        .trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| s.trace_id.clone(), str::to_owned);
+    let traceparent = d
+        .traceparent
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map_or_else(|| s.traceparent.clone(), |t| Some(t.to_owned()));
+    s.traceparent.clone_from(&traceparent);
+    let inp = ApplyHumanDecisionInput {
+        workflow_id: s.workflow_id.clone(),
+        trace_id,
+        case_id,
+        approval_task_id: d.task_id,
+        actor_id: d.actor_id,
+        decision: d.decision,
+        note: d.note.clone(),
+        traceparent,
+    };
+    Some((d, inp))
 }
 
 async fn execute_and_reconcile_refund(
@@ -883,6 +921,7 @@ async fn run_single_payment_attempt(
             amount: eval.requested_amount,
             reason: reason.to_owned(),
             provider_idempotency_key: provider_idempotency_key.to_owned(),
+            traceparent: s.traceparent.clone(),
         }
     });
 
@@ -922,6 +961,7 @@ async fn reconcile_before_manual_review(
         trace_id: s.trace_id.clone(),
         case_id: eval.case_id,
         order_no: eval.order_no.clone(),
+        traceparent: s.traceparent.clone(),
     });
     let rec_opt = match ctx
         .execute_activity(
@@ -998,6 +1038,7 @@ async fn reconcile_after_timeout(
             order_no: eval.order_no.clone(),
             tx_id,
             fail_on_not_found,
+            traceparent: s.traceparent.clone(),
         }
     });
 
@@ -1128,7 +1169,7 @@ async fn mark_case_terminal(
     target_status: RefundCaseStatus,
     reason: &str,
 ) -> WorkflowResult<()> {
-    let trace_id = ctx.state(|s| s.trace_id.clone());
+    let (trace_id, traceparent) = ctx.state(|s| (s.trace_id.clone(), s.traceparent.clone()));
     ctx.execute_activity(
         RefundActivities::mark_case_terminal,
         MarkCaseTerminalInput {
@@ -1136,6 +1177,7 @@ async fn mark_case_terminal(
             case_id,
             target_status,
             reason: reason.to_owned(),
+            traceparent,
         },
         standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
     )
@@ -1204,6 +1246,7 @@ async fn dispatch_customer_notification(
             reply_token: s.last_reply_token.take(),
             message: message.to_owned(),
             outbox,
+            traceparent: s.traceparent.clone(),
         }
     });
     match ctx
@@ -1268,6 +1311,7 @@ mod tests {
             run_id: "run-test".to_owned(),
             customer_line_id: "U-1".to_owned(),
             trace_id: "trace-test".to_owned(),
+            traceparent: None,
             timings: RefundWorkflowTimings::default(),
             phase: RefundCaseStatus::Analyzing,
             history: Vec::new(),

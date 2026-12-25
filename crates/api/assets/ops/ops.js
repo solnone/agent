@@ -31,6 +31,12 @@ import {
   resetCasesPager,
 } from "./modules/cases.js";
 import {
+  closeMfaDialog,
+  initMfaDialog,
+  openMfaDialog,
+  setOnMfaSessionReset,
+} from "./modules/mfa.js";
+import {
   batchRetryVisibleNotifications,
   initNotificationsPagination,
   loadNotifications,
@@ -73,6 +79,7 @@ function updateAuthUi(roleLabel) {
   setCurrentUserRole(currentUserRole);
   const statusEl = document.getElementById("authStatus");
   const logoutBtn = document.getElementById("logoutBtn");
+  const mfaSettingsBtn = document.getElementById("mfaSettingsBtn");
   const createSection = document.getElementById("createOrderSection");
   const userOpsCard = document.getElementById("userOpsCard");
   const approvalsCard = document.getElementById("approvalsCard");
@@ -85,6 +92,7 @@ function updateAuthUi(roleLabel) {
   if (currentUserRole) {
     statusEl.textContent = `已登入 (${currentUserRole})`;
     logoutBtn.classList.remove("hidden");
+    mfaSettingsBtn?.classList.remove("hidden");
     userOpsCard?.classList.toggle("hidden", !canManageUsers(currentUserRole));
     const showApprovals = canReadApprovals(currentUserRole);
     approvalsCard?.classList.toggle("hidden", !showApprovals);
@@ -109,6 +117,7 @@ function updateAuthUi(roleLabel) {
   } else {
     statusEl.textContent = "尚未登入";
     logoutBtn.classList.add("hidden");
+    mfaSettingsBtn?.classList.add("hidden");
     createSection?.classList.add("hidden");
     userOpsCard?.classList.add("hidden");
     approvalsCard?.classList.remove("hidden");
@@ -129,6 +138,7 @@ function clearSessionUi(statusMessage = null) {
   closeResetPasswordDialog();
   closeDecisionDialog();
   closeManualResolveDialog();
+  closeMfaDialog();
   updateAuthUi(null);
   if (statusMessage) {
     const statusEl = document.getElementById("authStatus");
@@ -139,7 +149,7 @@ function clearSessionUi(statusMessage = null) {
   resetNotificationsView();
   resetCasesPager();
   resetUsersPager();
-  for (const id of ["password", "orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
+  for (const id of ["password", "totpCode", "orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
     const el = document.getElementById(id);
     if (el) el.value = "";
   }
@@ -153,7 +163,7 @@ function clearSessionUi(statusMessage = null) {
   const userRows = document.getElementById("userRows");
   if (userRows) {
     userRows.innerHTML =
-      '<tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
+      '<tr><td colspan="6" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
   }
   const manualRows = document.getElementById("manualReviewRows");
   if (manualRows) {
@@ -164,12 +174,15 @@ function clearSessionUi(statusMessage = null) {
 async function login() {
   const emailEl = document.getElementById("email");
   const passwordEl = document.getElementById("password");
+  const totpEl = document.getElementById("totpCode");
   const email = emailEl.value;
   const password = passwordEl.value;
+  const totpCode = totpEl ? totpEl.value.trim() : "";
+  const loginPayload = totpCode ? { email, password, totp_code: totpCode } : { email, password };
   const { ok, data } = await fetchJson("/api/v1/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(loginPayload),
   });
   if (data && typeof data === "object" && "access_token" in data) {
     const { access_token: _redacted, ...safe } = data;
@@ -177,12 +190,22 @@ async function login() {
   } else {
     out(data);
   }
-  if (!ok || !data) return;
+  if (!ok || !data) {
+    if (data?.error?.code === "MFA_REQUIRED" && totpEl) {
+      totpEl.focus();
+    }
+    return;
+  }
 
   passwordEl.value = "";
+  if (totpEl) totpEl.value = "";
   bumpAuthGeneration();
   setJwtToken(data.access_token);
   updateAuthUi(data.role);
+  if (data.mfa_setup_required) {
+    await openMfaDialog();
+    return;
+  }
   if (canCreateOrders(data.role)) {
     const orderNoEl = document.getElementById("orderNoInput");
     if (orderNoEl && !orderNoEl.value.trim()) {
@@ -225,6 +248,10 @@ document.addEventListener("DOMContentLoaded", () => {
   initResetPasswordDialog();
   initDecisionDialog();
   initManualResolveDialog();
+  initMfaDialog();
+  setOnMfaSessionReset((message) => {
+    clearSessionUi(message);
+  });
   initApprovalsPagination();
   initNotificationsPagination();
   initCasesPagination();
@@ -233,6 +260,9 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("loginForm")?.addEventListener("submit", (event) => {
     event.preventDefault();
     withButtonBusy(document.getElementById("loginBtn"), login);
+  });
+  document.getElementById("mfaSettingsBtn")?.addEventListener("click", () => {
+    openMfaDialog();
   });
   document.getElementById("logoutBtn")?.addEventListener("click", (event) => {
     withButtonBusy(event.currentTarget, logout);
@@ -327,6 +357,8 @@ document.addEventListener("DOMContentLoaded", () => {
       );
     } else if (action === "reset-user-password" && target.dataset.userId) {
       openResetPasswordDialog(target.dataset.userId, target.dataset.userEmail || "");
+    } else if (action === "reset-user-mfa" && target.dataset.userId) {
+      withButtonBusy(target, () => patchUser(target.dataset.userId, { reset_mfa: true }));
     }
   });
 });

@@ -16,9 +16,9 @@ use parse::{
     env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
     parse_audit_monitor_config, parse_bool_env, parse_cors_origins, parse_db_pool_config,
     parse_jwt_previous_secrets, parse_llm_provider, parse_llm_tuning, parse_log_file_config,
-    parse_log_format, parse_notification_outbox_config, parse_operational_endpoints,
-    parse_otel_config, parse_payment_gateway_provider, parse_refund_policy,
-    parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
+    parse_log_format, parse_mfa_config, parse_notification_outbox_config,
+    parse_operational_endpoints, parse_otel_config, parse_payment_gateway_provider,
+    parse_refund_policy, parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
     parse_workflow_timings,
 };
 pub use types::{
@@ -32,7 +32,7 @@ pub use types::{
     DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
     LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
     MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
-    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
+    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MfaConfig,
     NotificationOutboxConfig, OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind,
     TrustedProxyCidr,
 };
@@ -57,6 +57,7 @@ pub struct AppConfig {
     pub jwt_key_id: String,
     pub jwt_secret: SecretString,
     pub jwt_previous_secrets: Vec<(String, SecretString)>,
+    pub mfa: MfaConfig,
     pub line_channel_secret: SecretString,
     pub line_channel_access_token: SecretString,
     pub llm_provider: LlmProviderKind,
@@ -143,6 +144,7 @@ impl AppConfig {
             jwt_key_id: env_or_default(&get, "JWT_KEY_ID", crate::auth::DEFAULT_JWT_KEY_ID),
             jwt_secret: SecretString::from(env_or_default(&get, "JWT_SECRET", DEV_JWT_DEFAULT)),
             jwt_previous_secrets: parse_jwt_previous_secrets(&get)?,
+            mfa: parse_mfa_config(&get)?,
             line_channel_secret: SecretString::from(env_or_default(
                 &get,
                 "LINE_CHANNEL_SECRET",
@@ -207,5 +209,10 @@ impl AppConfig {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// Returns the dedicated `MFA_ENCRYPTION_KEY` when configured, falling back to `JWT_SECRET`.
+    pub fn effective_mfa_encryption_key(&self) -> &SecretString {
+        self.mfa.encryption_key.as_ref().unwrap_or(&self.jwt_secret)
     }
 }

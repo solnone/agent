@@ -49,6 +49,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
                 customer_summary: "chaos activity".to_owned(),
                 approval_sla_secs: 60,
                 evaluated_at: None,
+                traceparent: None,
             },
         )
         .await
@@ -62,6 +63,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
         amount: eval.requested_amount,
         reason: "買錯".to_owned(),
         provider_idempotency_key: domain::canonical_provider_idempotency_key(eval.case_id),
+        traceparent: None,
     };
 
     // 1. Transient503 returns retryable ActivityError.
@@ -87,6 +89,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
         order_no: "ORD-2026-002".to_owned(),
         tx_id,
         fail_on_not_found: false,
+        traceparent: None,
     };
     let rec1 = env
         .run(
@@ -144,6 +147,7 @@ async fn live_temporal_cascading_faults_503_before_commit_and_after_commit() {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-chaos-wf".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         common::send_customer_signal(
@@ -198,6 +202,7 @@ async fn live_temporal_payment_activity_exhausted_escalates_case_to_failed_manua
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-pay-exhaust".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         common::send_customer_signal(
@@ -259,6 +264,7 @@ async fn live_temporal_notification_failure_does_not_fail_completed_refund_workf
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-notify-fail".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         common::send_customer_signal(
@@ -396,6 +402,7 @@ async fn live_temporal_llm_outage_degrades_gracefully_and_recovers_on_retry() {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-llm-outage".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         common::send_customer_signal(

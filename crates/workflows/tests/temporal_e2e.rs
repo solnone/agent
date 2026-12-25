@@ -36,6 +36,7 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-e2e-hitl".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         // 1. Ambiguous initial LINE message triggers LLM clarification.
@@ -94,6 +95,7 @@ async fn live_temporal_hitl_clarification_approval_and_refund_lifecycle() {
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("logistics intercepted parcel".to_owned()),
                     trace_id: None,
+                    traceparent: None,
                 },
                 WorkflowExecuteUpdateOptions::builder()
                     .update_id(format!("approve-{task_id}"))
@@ -135,6 +137,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-e2e-sla".to_owned(),
             timings,
+            traceparent: None,
         };
 
         common::send_customer_signal(
@@ -180,6 +183,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
                     decision: ApprovalDecisionKind::Approve,
                     note: None,
                     trace_id: None,
+                    traceparent: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -196,6 +200,7 @@ async fn live_temporal_sla_escalation_and_update_validator() {
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("approved after SLA escalation".to_owned()),
                     trace_id: None,
+                    traceparent: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -224,6 +229,7 @@ async fn live_temporal_timeout_after_commit_reconciles_with_zero_double_refund()
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-e2e-recon".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         common::send_customer_signal(
@@ -264,6 +270,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
             customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
             trace_id: "trace-e2e-reqinfo".to_owned(),
             timings: RefundWorkflowTimings::fast_for_test(),
+            traceparent: None,
         };
 
         // Send exact same event_id twice; workflow deduplicates and processes 1 turn.
@@ -303,6 +310,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
                     decision: ApprovalDecisionKind::RequestInfo,
                     note: Some("請補充物流追蹤單號或收件狀況".to_owned()),
                     trace_id: None,
+                    traceparent: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )
@@ -348,6 +356,7 @@ async fn live_temporal_request_info_loop_and_signal_dedup() {
                     decision: ApprovalDecisionKind::Approve,
                     note: Some("confirmed parcel refused".to_owned()),
                     trace_id: None,
+                    traceparent: None,
                 },
                 WorkflowExecuteUpdateOptions::default(),
             )

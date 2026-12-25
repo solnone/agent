@@ -134,6 +134,10 @@ pub struct AuthClaims {
     pub jti: Option<Uuid>,
     #[serde(default)]
     pub token_version: Option<i32>,
+    #[serde(default)]
+    pub mfa_verified: bool,
+    #[serde(default)]
+    pub mfa_setup_required: bool,
     pub iat: u64,
     pub exp: u64,
 }
@@ -159,6 +163,13 @@ fn validate_jwt_key(kid: &str, secret: &SecretString) -> Result<(), DomainError>
         )));
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct TokenFlags {
+    token_version: i32,
+    mfa_verified: bool,
+    mfa_setup_required: bool,
 }
 
 impl JwtService {
@@ -217,11 +228,27 @@ impl JwtService {
 
     /// Issues a signed HS256 JWT token binding the caller's current [`User::token_version`].
     pub fn issue_token_for_user(&self, user: &User, ttl_secs: u64) -> Result<String, DomainError> {
-        self.issue_token_with_version(
+        self.issue_token_for_user_with_mfa(user, ttl_secs, false, false)
+    }
+
+    /// Issues a signed HS256 JWT token binding `token_version`, `mfa_verified`, and
+    /// `mfa_setup_required`.
+    pub fn issue_token_for_user_with_mfa(
+        &self,
+        user: &User,
+        ttl_secs: u64,
+        mfa_verified: bool,
+        mfa_setup_required: bool,
+    ) -> Result<String, DomainError> {
+        self.issue_token_with_flags(
             user.id,
             &user.email,
             user.role,
-            user.token_version,
+            TokenFlags {
+                token_version: user.token_version,
+                mfa_verified,
+                mfa_setup_required,
+            },
             ttl_secs,
         )
     }
@@ -234,6 +261,27 @@ impl JwtService {
         email: &str,
         role: UserRole,
         token_version: i32,
+        ttl_secs: u64,
+    ) -> Result<String, DomainError> {
+        self.issue_token_with_flags(
+            user_id,
+            email,
+            role,
+            TokenFlags {
+                token_version,
+                mfa_verified: false,
+                mfa_setup_required: false,
+            },
+            ttl_secs,
+        )
+    }
+
+    fn issue_token_with_flags(
+        &self,
+        user_id: Uuid,
+        email: &str,
+        role: UserRole,
+        flags: TokenFlags,
         ttl_secs: u64,
     ) -> Result<String, DomainError> {
         let now_secs = u64::try_from(Utc::now().timestamp())
@@ -249,7 +297,9 @@ impl JwtService {
             email: email.to_owned(),
             role,
             jti: Some(Uuid::now_v7()),
-            token_version: Some(token_version),
+            token_version: Some(flags.token_version),
+            mfa_verified: flags.mfa_verified,
+            mfa_setup_required: flags.mfa_setup_required,
             iat: now_secs,
             exp,
         };

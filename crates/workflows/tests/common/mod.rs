@@ -200,6 +200,7 @@ pub async fn send_customer_signal(
                 text: text.to_owned(),
                 reply_token: reply_token.map(str::to_owned),
                 image_message_id: None,
+                traceparent: None,
             },
             start_opts,
         )

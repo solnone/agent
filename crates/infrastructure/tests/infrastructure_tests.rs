@@ -334,6 +334,8 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         role: UserRole::Admin,
         jti: None,
         token_version: Some(1),
+        mfa_verified: false,
+        mfa_setup_required: false,
         iat: now.saturating_sub(120),
         exp: now.saturating_sub(60),
     };
@@ -351,6 +353,8 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         role: UserRole::Admin,
         jti: None,
         token_version: Some(1),
+        mfa_verified: false,
+        mfa_setup_required: false,
         iat: now,
         exp: now + 3600,
     };
@@ -368,6 +372,8 @@ fn jwt_rejects_expired_wrong_issuer_wrong_audience_and_ttl_overflow() {
         role: UserRole::Admin,
         jti: None,
         token_version: Some(1),
+        mfa_verified: false,
+        mfa_setup_required: false,
         iat: now,
         exp: now + 3600,
     };
@@ -2076,6 +2082,8 @@ fn jwt_service_supports_key_rotation_by_kid_and_rejects_unknown_kid() {
         role: UserRole::Auditor,
         jti: None,
         token_version: None,
+        mfa_verified: false,
+        mfa_setup_required: false,
         iat: now,
         exp: now + 3600,
     };

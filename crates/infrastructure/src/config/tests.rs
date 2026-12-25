@@ -1359,3 +1359,41 @@ fn production_config_rejects_default_db_non_loopback_worker_metrics_and_http_sid
         })
     ));
 }
+
+#[test]
+fn mfa_config_validates_key_length_and_falls_back_to_jwt_secret() {
+    use secrecy::ExposeSecret;
+
+    let cfg = AppConfig::from_lookup(|key| match key {
+        "REQUIRE_MFA_FOR_PRIVILEGED_ROLES" => Some("true".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert!(cfg.mfa.require_for_privileged_roles);
+    assert_eq!(
+        cfg.effective_mfa_encryption_key().expose_secret(),
+        cfg.jwt_secret.expose_secret()
+    );
+
+    let short_key = AppConfig::from_lookup(|key| match key {
+        "MFA_ENCRYPTION_KEY" => Some("too-short".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        short_key,
+        Err(ConfigError::InsecureConfig {
+            key: "MFA_ENCRYPTION_KEY",
+            ..
+        })
+    ));
+
+    let dedicated = AppConfig::from_lookup(|key| match key {
+        "MFA_ENCRYPTION_KEY" => Some("dedicated-mfa-encryption-key-32-bytes-minimum".to_owned()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        dedicated.effective_mfa_encryption_key().expose_secret(),
+        "dedicated-mfa-encryption-key-32-bytes-minimum"
+    );
+}

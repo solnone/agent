@@ -9,7 +9,9 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use domain::NewAuditLog;
-use infrastructure::{MAX_USER_EMAIL_LEN, MAX_USER_PASSWORD_LEN, PasswordService};
+use infrastructure::{
+    MAX_USER_EMAIL_LEN, MAX_USER_PASSWORD_LEN, PasswordService, verify_totp_code,
+};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,6 +33,9 @@ const TOKEN_TTL_SECS: u64 = 3600;
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
+    /// Optional 6-digit RFC 6238 TOTP code (required when the account has MFA enabled).
+    #[serde(default)]
+    pub totp_code: Option<String>,
 }
 
 impl fmt::Debug for LoginRequest {
@@ -38,6 +43,7 @@ impl fmt::Debug for LoginRequest {
         f.debug_struct("LoginRequest")
             .field("email", &self.email)
             .field("password", &"[REDACTED]")
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -50,6 +56,10 @@ pub struct LoginResponse {
     pub expires_in: u64,
     pub role: String,
     pub user_id: Uuid,
+    #[serde(default)]
+    pub mfa_enabled: bool,
+    #[serde(default)]
+    pub mfa_setup_required: bool,
 }
 
 static DUMMY_ARGON2_HASH: OnceLock<String> = OnceLock::new();
@@ -113,6 +123,93 @@ fn validate_login_input(req: &LoginRequest, trace_id: &str) -> Result<String, Ap
         .with_trace_id(trace_id));
     }
     Ok(normalized_email)
+}
+
+/// Verifies a plaintext password against a stored `Argon2id` hash under the shared CPU semaphore.
+pub(crate) async fn verify_password_guarded(
+    password: SecretString,
+    stored_hash: String,
+    trace_id: &str,
+) -> Result<bool, ApiError> {
+    let _permit = acquire_argon2_permit(trace_id)?;
+    tokio::task::spawn_blocking(move || PasswordService::verify_password(&password, &stored_hash))
+        .await
+        .map_err(|err| {
+            ApiError::from(domain::DomainError::Infrastructure(format!(
+                "password verification task failed: {err}"
+            )))
+            .with_trace_id(trace_id)
+        })?
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+}
+
+async fn verify_login_mfa(
+    state: &AppState,
+    user: &domain::User,
+    totp_code: Option<&str>,
+    client_ip: &str,
+    trace_id: &str,
+) -> Result<bool, ApiError> {
+    if !user.mfa_enabled {
+        return Ok(false);
+    }
+    let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
+        record_login_failure("mfa_required", client_ip, trace_id);
+        audit_login_event(
+            state,
+            trace_id,
+            user,
+            "USER_LOGIN_MFA_REQUIRED",
+            json!({ "client_ip": client_ip }),
+        )
+        .await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "MFA_REQUIRED",
+            "multi-factor authentication code is required",
+        )
+        .with_trace_id(trace_id));
+    };
+
+    let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
+        return Err(ApiError::from(domain::DomainError::Infrastructure(
+            "MFA is enabled for this account but encrypted secret is missing".to_owned(),
+        ))
+        .with_trace_id(trace_id));
+    };
+    let secret = state
+        .mfa_cipher
+        .decrypt(encrypted)
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let matched_step = verify_totp_code(&secret, code, Utc::now().timestamp())
+        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let accepted = match matched_step {
+        Some(step) => state
+            .users
+            .consume_mfa_step(user.id, step)
+            .await
+            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?,
+        None => false,
+    };
+
+    if !accepted {
+        record_login_failure("invalid_mfa", client_ip, trace_id);
+        audit_login_event(
+            state,
+            trace_id,
+            user,
+            "USER_LOGIN_MFA_FAILED",
+            json!({ "client_ip": client_ip }),
+        )
+        .await;
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "INVALID_MFA_CODE",
+            "invalid or already used multi-factor authentication code",
+        )
+        .with_trace_id(trace_id));
+    }
+    Ok(true)
 }
 
 async fn audit_login_event(
@@ -179,29 +276,17 @@ pub async fn login(
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     let password_secret = SecretString::from(req.password);
-    let _permit = acquire_argon2_permit(&trace_id)?;
     let Some(user) = maybe_user else {
         // Equalize Argon2id CPU work off the async executor even when the email does not exist.
-        let _ = tokio::task::spawn_blocking(move || {
-            PasswordService::verify_password(&password_secret, dummy_password_hash())
-        })
-        .await;
+        let _ =
+            verify_password_guarded(password_secret, dummy_password_hash().to_owned(), &trace_id)
+                .await;
         record_login_failure("invalid_credentials", &client_ip, &trace_id);
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
     };
 
-    let stored_hash = user.password_hash.clone();
-    let valid = tokio::task::spawn_blocking(move || {
-        PasswordService::verify_password(&password_secret, &stored_hash)
-    })
-    .await
-    .map_err(|err| {
-        ApiError::from(domain::DomainError::Infrastructure(format!(
-            "password verification task failed: {err}"
-        )))
-        .with_trace_id(&trace_id)
-    })?
-    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let valid =
+        verify_password_guarded(password_secret, user.password_hash.clone(), &trace_id).await?;
 
     if !valid {
         record_login_failure("invalid_credentials", &client_ip, &trace_id);
@@ -229,9 +314,21 @@ pub async fn login(
         return Err(ApiError::forbidden("account is disabled").with_trace_id(&trace_id));
     }
 
+    let mfa_verified = verify_login_mfa(
+        &state,
+        &user,
+        req.totp_code.as_deref(),
+        &client_ip,
+        &trace_id,
+    )
+    .await?;
+    let mfa_setup_required = state.require_mfa_for_privileged_roles
+        && user.role.is_privileged_human()
+        && !user.mfa_enabled;
+
     let token = state
         .jwt_service
-        .issue_token_for_user(&user, TOKEN_TTL_SECS)
+        .issue_token_for_user_with_mfa(&user, TOKEN_TTL_SECS, mfa_verified, mfa_setup_required)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     audit_login_event(
@@ -239,7 +336,11 @@ pub async fn login(
         &trace_id,
         &user,
         "USER_LOGIN",
-        json!({ "role": user.role.as_str() }),
+        json!({
+            "role": user.role.as_str(),
+            "mfa_verified": mfa_verified,
+            "mfa_setup_required": mfa_setup_required,
+        }),
     )
     .await;
 
@@ -249,6 +350,8 @@ pub async fn login(
         expires_in: TOKEN_TTL_SECS,
         role: user.role.as_str().to_owned(),
         user_id: user.id,
+        mfa_enabled: user.mfa_enabled,
+        mfa_setup_required,
     }))
 }
 

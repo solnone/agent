@@ -17,6 +17,8 @@ pub struct RefundWorkflowInput {
     pub trace_id: String,
     #[serde(default)]
     pub timings: RefundWorkflowTimings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Temporal signal sent whenever the customer posts a LINE message.
@@ -27,6 +29,8 @@ pub struct CustomerMessageSignal {
     pub reply_token: Option<String>,
     #[serde(default)]
     pub image_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Temporal update payload sent when a human reviewer submits a decision.
@@ -39,6 +43,8 @@ pub struct HumanDecisionUpdate {
     /// Correlation trace ID propagated from the approving HTTP request.
     #[serde(default)]
     pub trace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Synchronous acknowledgment returned to the caller of `submit_human_decision`.
@@ -87,6 +93,8 @@ pub struct IngestLineImageInput {
     pub case_id: Option<Uuid>,
     pub customer_line_id: String,
     pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Outcome of asynchronously downloading, validating, and persisting a LINE image attachment.
@@ -105,6 +113,8 @@ pub enum IngestLineImageOutput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnalyzeMessageInput {
     pub analysis_input: AgentAnalysisInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Output from `RefundActivities::analyze_customer_message`.
@@ -129,6 +139,8 @@ pub struct EvaluateCaseInput {
     /// Deterministic workflow timestamp captured when scheduling evaluation.
     #[serde(default)]
     pub evaluated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Output from `RefundActivities::evaluate_eligibility_and_prepare_case`.
@@ -149,6 +161,8 @@ pub struct EscalateApprovalInput {
     pub trace_id: String,
     pub case_id: Uuid,
     pub approval_task_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Input for `RefundActivities::apply_human_decision`.
@@ -161,6 +175,8 @@ pub struct ApplyHumanDecisionInput {
     pub actor_id: Uuid,
     pub decision: ApprovalDecisionKind,
     pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Input for `RefundActivities::execute_refund_payment`.
@@ -173,6 +189,8 @@ pub struct ExecuteRefundActivityInput {
     pub amount: Money,
     pub reason: String,
     pub provider_idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Structured outcome of payment execution; distinguishes timeouts requiring reconciliation.
@@ -205,6 +223,8 @@ pub struct ReconcileRefundActivityInput {
     /// on the final workflow payment attempt so reserved balance is released cleanly.
     #[serde(default)]
     pub fail_on_not_found: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Input for `RefundActivities::reconcile_case_payment_on_exhaustion`.
@@ -214,6 +234,8 @@ pub struct ReconcileCasePaymentInput {
     pub trace_id: String,
     pub case_id: Uuid,
     pub order_no: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Outcome from querying the payment gateway by `provider_idempotency_key`.
@@ -245,6 +267,8 @@ pub struct NotifyCustomerInput {
     pub message: String,
     #[serde(default)]
     pub outbox: Option<NotifyOutboxMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 /// Input for `RefundActivities::mark_case_terminal`.
@@ -254,6 +278,8 @@ pub struct MarkCaseTerminalInput {
     pub case_id: Uuid,
     pub target_status: RefundCaseStatus,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 #[cfg(test)]

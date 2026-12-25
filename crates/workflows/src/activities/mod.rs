@@ -70,6 +70,7 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = ?input.case_id,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             let downloaded = match self
                 .line_content_fetcher
@@ -126,6 +127,7 @@ impl RefundActivities {
             workflow_id = ?input.analysis_input.workflow_id,
             trace_id = %input.analysis_input.trace_id,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             if ctx.is_cancelled() {
                 return Err(ActivityError::cancelled());
@@ -196,6 +198,7 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             order_no = %input.order_no,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         evaluation::run_evaluate_and_prepare(&self, &input)
             .instrument(span)
             .await
@@ -214,6 +217,7 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = %input.case_id,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         evaluation::run_escalate_approval(&self, &input)
             .instrument(span)
             .await
@@ -233,6 +237,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             decision = input.decision.as_str(),
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         evaluation::run_apply_human_decision(&self, &input)
             .instrument(span)
             .await
@@ -252,6 +257,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         payment::run_execute_refund_payment(&self, &input)
             .instrument(span)
             .await
@@ -271,6 +277,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         payment::run_reconcile_refund_payment(&self, &input)
             .instrument(span)
             .await
@@ -290,6 +297,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         payment::run_reconcile_case_payment_on_exhaustion(&self, &input)
             .instrument(span)
             .await
@@ -311,6 +319,7 @@ impl RefundActivities {
             trace_id = ?input.outbox.as_ref().map(|m| m.trace_id.as_str()),
             case_id = ?input.outbox.as_ref().and_then(|m| m.case_id),
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             let Some(meta) = input.outbox else {
                 return send_line_ephemeral(
@@ -379,6 +388,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             target_status = input.target_status.as_str(),
         );
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             let case = load_case(&self.cases, input.case_id).await?;
             if input.target_status.is_terminal()

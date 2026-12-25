@@ -37,7 +37,7 @@ export async function loadUsers() {
   if (!isCurrentUsersSeq(seq)) return;
   if (!ok || !Array.isArray(data)) {
     out(data);
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">載入帳號失敗</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">載入帳號失敗</td></tr>';
     updatePagerControls("users", usersPager, 0);
     return;
   }
@@ -49,7 +49,7 @@ export async function loadUsers() {
   }
   updatePagerControls("users", usersPager, rows.length);
   if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無帳號</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無帳號</td></tr>';
     return;
   }
   tbody.innerHTML = rows
@@ -62,6 +62,12 @@ export async function loadUsers() {
       const statusBadge = u.is_active
         ? '<span class="badge low">ACTIVE</span>'
         : '<span class="badge critical">DISABLED</span>';
+      const mfaBadge = u.mfa_enabled
+        ? '<span class="badge low">ON</span>'
+        : '<span class="badge">OFF</span>';
+      const resetMfaBtn = u.mfa_enabled
+        ? `<button type="button" class="secondary" data-action="reset-user-mfa" data-user-id="${id}">重設 MFA</button>`
+        : "";
       const toggleLabel = u.is_active ? "停用" : "啟用";
       const toggleCls = u.is_active ? "reject" : "approve";
       return `
@@ -72,6 +78,7 @@ export async function loadUsers() {
           <button type="button" class="secondary" data-action="update-user-role" data-user-id="${id}">儲存角色</button>
         </td>
         <td>${statusBadge}</td>
+        <td>${mfaBadge}</td>
         <td>
           <div class="muted">${escapeHtml(u.created_at)}</div>
           <div class="muted">${escapeHtml(u.updated_at)}</div>
@@ -79,6 +86,7 @@ export async function loadUsers() {
         <td class="row">
           <button type="button" class="${toggleCls}" data-action="toggle-user-active" data-user-id="${id}" data-next-active="${u.is_active ? "false" : "true"}">${toggleLabel}</button>
           <button type="button" class="info" data-action="reset-user-password" data-user-id="${id}" data-user-email="${escapeHtml(u.email)}">重設密碼</button>
+          ${resetMfaBtn}
         </td>
       </tr>`;
     })

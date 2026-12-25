@@ -23,6 +23,7 @@ pub(crate) fn should_bump_token_version(
     patch: &UpdateUserCommand,
 ) -> bool {
     patch.password_hash.is_some()
+        || patch.mfa_reset
         || (existing_active && patch.is_active == Some(false))
         || patch.role.is_some_and(|role| role != existing_role)
 }
@@ -90,6 +91,9 @@ impl UserRepository for PgUserRepository {
             role: Set(role.as_str().to_owned()),
             is_active: Set(true),
             token_version: Set(1),
+            mfa_enabled: Set(false),
+            mfa_totp_secret_enc: Set(None),
+            mfa_last_used_step: Set(None),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -167,6 +171,11 @@ impl UserRepository for PgUserRepository {
         if let Some(password_hash) = patch.password_hash {
             active.password_hash = Set(password_hash);
         }
+        if patch.mfa_reset {
+            active.mfa_enabled = Set(false);
+            active.mfa_totp_secret_enc = Set(None);
+            active.mfa_last_used_step = Set(None);
+        }
         if bump_token_version {
             active.token_version = Set(existing.token_version.saturating_add(1));
         }
@@ -182,6 +191,125 @@ impl UserRepository for PgUserRepository {
 
         model_to_domain(updated)
     }
+
+    async fn set_pending_mfa_secret(
+        &self,
+        id: Uuid,
+        encrypted_secret: String,
+    ) -> Result<User, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa enroll tx begin failed: {err}"))
+        })?;
+        let existing = users::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        if existing.mfa_enabled {
+            return Err(DomainError::Conflict(
+                "MFA is already enabled for this account".to_owned(),
+            ));
+        }
+        let active = users::ActiveModel {
+            id: Set(id),
+            mfa_totp_secret_enc: Set(Some(encrypted_secret)),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("failed saving pending MFA secret: {err}"))
+        })?;
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa enroll tx commit failed: {err}"))
+        })?;
+        model_to_domain(updated)
+    }
+
+    async fn enable_mfa(&self, id: Uuid, verified_step: i64) -> Result<User, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa enable tx begin failed: {err}"))
+        })?;
+        let existing = users::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        if existing.mfa_enabled {
+            return Err(DomainError::Conflict(
+                "MFA is already enabled for this account".to_owned(),
+            ));
+        }
+        if existing.mfa_totp_secret_enc.is_none() {
+            return Err(DomainError::Conflict(
+                "MFA enrollment has not been started for this account".to_owned(),
+            ));
+        }
+        let active = users::ActiveModel {
+            id: Set(id),
+            mfa_enabled: Set(true),
+            mfa_last_used_step: Set(Some(verified_step)),
+            token_version: Set(existing.token_version.saturating_add(1)),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+        let updated = active
+            .update(&tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("failed enabling MFA: {err}")))?;
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa enable tx commit failed: {err}"))
+        })?;
+        model_to_domain(updated)
+    }
+
+    async fn disable_mfa(&self, id: Uuid) -> Result<User, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa disable tx begin failed: {err}"))
+        })?;
+        let existing = users::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        let active = users::ActiveModel {
+            id: Set(id),
+            mfa_enabled: Set(false),
+            mfa_totp_secret_enc: Set(None),
+            mfa_last_used_step: Set(None),
+            token_version: Set(existing.token_version.saturating_add(1)),
+            updated_at: Set(Utc::now().fixed_offset()),
+            ..Default::default()
+        };
+        let updated = active
+            .update(&tx)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("failed disabling MFA: {err}")))?;
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("mfa disable tx commit failed: {err}"))
+        })?;
+        model_to_domain(updated)
+    }
+
+    async fn consume_mfa_step(&self, id: Uuid, step: i64) -> Result<bool, DomainError> {
+        let now = Utc::now().fixed_offset();
+        let res = self
+            .db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE users SET mfa_last_used_step = $1, updated_at = $3 \
+                 WHERE id = $2 AND mfa_enabled = true \
+                 AND (mfa_last_used_step IS NULL OR mfa_last_used_step < $1)",
+                [step.into(), id.into(), now.into()],
+            ))
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("mfa anti-replay update failed: {err}"))
+            })?;
+        Ok(res.rows_affected() == 1)
+    }
 }
 
 fn model_to_domain(m: users::Model) -> Result<User, DomainError> {
@@ -192,6 +320,9 @@ fn model_to_domain(m: users::Model) -> Result<User, DomainError> {
         role: UserRole::from_str(&m.role)?,
         is_active: m.is_active,
         token_version: m.token_version,
+        mfa_enabled: m.mfa_enabled,
+        mfa_totp_secret_enc: m.mfa_totp_secret_enc,
+        mfa_last_used_step: m.mfa_last_used_step,
         created_at: m.created_at.with_timezone(&Utc),
         updated_at: m.updated_at.with_timezone(&Utc),
     })

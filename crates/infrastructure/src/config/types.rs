@@ -358,6 +358,15 @@ impl Default for OtelConfig {
     }
 }
 
+/// Optional TOTP multi-factor authentication configuration for Ops operators.
+#[derive(Debug, Clone, Default)]
+pub struct MfaConfig {
+    /// Optional dedicated >=32-byte key encrypting stored TOTP secrets (defaults to `JWT_SECRET`).
+    pub encryption_key: Option<secrecy::SecretString>,
+    /// Enforces mandatory MFA enrollment for privileged human roles (`ADMIN`, `FINANCE_APPROVER`, `REFUND_REVIEWER`).
+    pub require_for_privileged_roles: bool,
+}
+
 /// Configuration for the transactional notification outbox and asynchronous relay workers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotificationOutboxConfig {

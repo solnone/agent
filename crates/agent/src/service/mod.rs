@@ -32,14 +32,14 @@ use tracing::{error, info, warn};
 use crate::{
     error::AgentError,
     guardrails::{
-        MAX_HISTORY_TURNS, MAX_TURN_CHARS, SYSTEM_PREAMBLE, sanitize_agent_decision,
-        wrap_untrusted_customer_prompt_with_limits,
+        MAX_HISTORY_TURNS, MAX_TURN_CHARS, SYSTEM_PREAMBLE, build_native_conversation_messages,
+        sanitize_agent_decision,
     },
     intent::{
         AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
         RefundIntentDecision, RefundIntentEnvelope,
     },
-    tools::{CheckRefundPolicyTool, LookupOrderTool},
+    tools::{CheckRefundPolicyTool, LookupOrderTool, SubmitRefundDecisionTool},
 };
 
 pub use crate::mock_agent::MockRefundAgent;
@@ -308,19 +308,20 @@ impl RefundAgent for RigRefundAgent {
             &self.cases,
             &self.policy,
         );
+        let decision_tool = SubmitRefundDecisionTool::new(Arc::clone(&trace));
 
-        let wrapped_prompt = wrap_untrusted_customer_prompt_with_limits(
+        let mut messages: Vec<Message> = build_native_conversation_messages(
             &input.history,
             &input.latest_message,
             self.meta.max_history_turns,
             self.meta.max_turn_chars,
         );
-        let mut messages: Vec<Message> = vec![Message::user(wrapped_prompt)];
 
         let (raw_decision, llm_usage) = self
             .run_tool_loop(
                 &lookup_tool,
                 &policy_tool,
+                &decision_tool,
                 &mut messages,
                 on_progress.as_ref(),
             )
@@ -639,12 +640,14 @@ impl RigRefundAgent {
         &self,
         lookup_tool: &LookupOrderTool,
         policy_tool: &CheckRefundPolicyTool,
+        decision_tool: &SubmitRefundDecisionTool,
         messages: &mut Vec<Message>,
         on_progress: Option<&AgentProgressCallback>,
     ) -> Result<(RefundIntentDecision, Option<LlmUsageSummary>), AgentError> {
         let tool_defs = vec![
             Arc::new(tool_definition(lookup_tool)),
             Arc::new(tool_definition(policy_tool)),
+            Arc::new(tool_definition(decision_tool)),
         ];
         let schema = schemars::schema_for!(RefundIntentEnvelope);
         let mut usage = LlmUsageAccumulator::new(self.meta.provider, self.meta.model_name.clone());
@@ -703,7 +706,11 @@ impl RigRefundAgent {
             }
 
             report_progress(on_progress, "tool execution", turn);
-            let tool_results = execute_read_only_calls(lookup_tool, policy_tool, &calls).await?;
+            let (tool_results, submitted) =
+                execute_turn_tool_calls(lookup_tool, policy_tool, decision_tool, &calls).await?;
+            if let Some(decision) = submitted {
+                return Ok((decision, usage.finish()));
+            }
             messages.push(Message::User {
                 content: tool_results,
             });
@@ -714,6 +721,50 @@ impl RigRefundAgent {
             .await;
         Ok((decision, usage.finish()))
     }
+}
+
+async fn execute_turn_tool_calls(
+    lookup_tool: &LookupOrderTool,
+    policy_tool: &CheckRefundPolicyTool,
+    decision_tool: &SubmitRefundDecisionTool,
+    calls: &[ToolCall],
+) -> Result<(Vec<UserContent>, Option<RefundIntentDecision>), AgentError> {
+    let mut read_calls = Vec::new();
+    let mut decision_calls = Vec::new();
+    for call in calls {
+        if call.function.name.as_str() == SubmitRefundDecisionTool::NAME {
+            decision_calls.push(call);
+        } else {
+            read_calls.push(call.clone());
+        }
+    }
+
+    let mut results = execute_read_only_calls(lookup_tool, policy_tool, &read_calls).await?;
+    let mut accepted = None;
+    for call in decision_calls {
+        match decision_tool.parse_checked(call.function.arguments_value()) {
+            Ok(decision) => {
+                accepted = Some(decision);
+                results.push(UserContent::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    vec![ToolResultContent::json(
+                        serde_json::json!({ "accepted": true }),
+                    )],
+                ));
+            }
+            Err(err_msg) => {
+                results.push(UserContent::tool_result(
+                    call.id.clone(),
+                    call.function.name.clone(),
+                    vec![ToolResultContent::json(
+                        serde_json::json!({ "error": err_msg }),
+                    )],
+                ));
+            }
+        }
+    }
+    Ok((results, accepted))
 }
 
 async fn execute_read_only_calls(

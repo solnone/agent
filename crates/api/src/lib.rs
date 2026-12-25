@@ -31,8 +31,8 @@ use utoipa_swagger_ui::SwaggerUi;
 use crate::{
     error::ApiError,
     handlers::{
-        approvals, auth, cases_audit, health, manual_review, notifications, ops, orders, refunds,
-        users, webhooks,
+        approvals, auth, cases_audit, health, manual_review, mfa, notifications, ops, orders,
+        refunds, users, webhooks,
     },
     middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
@@ -103,12 +103,22 @@ pub fn build_router(state: AppState) -> Router {
         .layer(cors)
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
-                tracing::info_span!(
+                let span = tracing::info_span!(
                     "http_request",
                     method = %req.method(),
                     path = %req.uri().path(),
                     trace_id = tracing::field::Empty
-                )
+                );
+                let traceparent = req
+                    .headers()
+                    .get("traceparent")
+                    .and_then(|v| v.to_str().ok());
+                let tracestate = req
+                    .headers()
+                    .get("tracestate")
+                    .and_then(|v| v.to_str().ok());
+                infrastructure::attach_parent_trace_context(&span, traceparent, tracestate);
+                span
             }),
         )
         .with_state(state)
@@ -136,6 +146,10 @@ fn build_core_routes() -> Router<AppState> {
         .route("/webhooks/line", post(webhooks::line_webhook))
         .route("/api/v1/auth/login", post(auth::login))
         .route("/api/v1/auth/logout", post(auth::logout))
+        .route("/api/v1/auth/mfa/status", get(mfa::mfa_status))
+        .route("/api/v1/auth/mfa/enroll", post(mfa::mfa_enroll))
+        .route("/api/v1/auth/mfa/verify", post(mfa::mfa_verify))
+        .route("/api/v1/auth/mfa/disable", post(mfa::mfa_disable))
         .route(
             "/api/v1/users",
             get(users::list_users).post(users::create_user),
@@ -219,6 +233,8 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::CONTENT_TYPE,
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("traceparent"),
+            HeaderName::from_static("tracestate"),
         ])
         .expose_headers([HeaderName::from_static("x-request-id"), header::RETRY_AFTER]);
 

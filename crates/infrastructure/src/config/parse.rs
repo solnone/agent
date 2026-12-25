@@ -11,7 +11,7 @@ use super::types::{
     DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS, DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
     DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS, DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
     DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DEFAULT_WORKER_METRICS_BIND_ADDR, DatabasePoolConfig,
-    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, NotificationOutboxConfig,
+    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, MfaConfig, NotificationOutboxConfig,
     OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
@@ -596,6 +596,20 @@ where
             get,
             "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK",
             DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+        )?,
+    })
+}
+
+pub(super) fn parse_mfa_config<F>(get: &F) -> Result<MfaConfig, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    Ok(MfaConfig {
+        encryption_key: env_non_empty(get, "MFA_ENCRYPTION_KEY").map(SecretString::from),
+        require_for_privileged_roles: parse_bool_env(
+            get,
+            "REQUIRE_MFA_FOR_PRIVILEGED_ROLES",
+            false,
         )?,
     })
 }

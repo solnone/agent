@@ -197,12 +197,20 @@ async fn extract_authenticated_user(
     Ok(AuthenticatedUser(claims))
 }
 
-/// Enforces RBAC role membership on a handler.
+/// Enforces RBAC role membership (and pending MFA enrollment guard) on a handler.
 pub fn require_role(
     claims: &AuthClaims,
     allowed: &[UserRole],
     trace_id: &str,
 ) -> Result<(), ApiError> {
+    if claims.mfa_setup_required {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "MFA_ENROLLMENT_REQUIRED",
+            "MFA enrollment is required for this role; complete setup via /api/v1/auth/mfa/enroll and /api/v1/auth/mfa/verify",
+        )
+        .with_trace_id(trace_id));
+    }
     if allowed.contains(&claims.role) {
         return Ok(());
     }
@@ -341,6 +349,8 @@ mod tests {
             role,
             jti: None,
             token_version: Some(1),
+            mfa_verified: false,
+            mfa_setup_required: false,
             iat: 1,
             exp: 9_999_999_999,
         }

@@ -1109,6 +1109,7 @@ async fn verify_user_management(db: &DatabaseConnection) -> TestResult {
                 role: Some(UserRole::FinanceApprover),
                 is_active: Some(false),
                 password_hash: Some("hash-reviewer-2".to_owned()),
+                mfa_reset: false,
             },
         )
         .await?;

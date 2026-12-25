@@ -113,16 +113,19 @@ impl TemporalWorkflowDispatcher {
         workflow_id: &str,
         event_id: &str,
         customer_line_id: &str,
-        signal_input: CustomerMessageSignal,
+        mut signal_input: CustomerMessageSignal,
     ) -> Result<String, DomainError> {
         let start_opts = WorkflowStartOptions::new(self.task_queue.clone(), workflow_id.to_owned())
             .id_reuse_policy(WorkflowIdReusePolicy::AllowDuplicate)
             .build();
 
+        let traceparent = infrastructure::current_traceparent();
+        signal_input.traceparent.clone_from(&traceparent);
         let workflow_input = RefundWorkflowInput {
             customer_line_id: customer_line_id.to_owned(),
             trace_id: format!("line-{event_id}"),
             timings: self.timings.clone(),
+            traceparent,
         };
 
         tokio::time::timeout(
@@ -174,6 +177,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
                 text: text.to_owned(),
                 reply_token: reply_token.map(str::to_owned),
                 image_message_id: None,
+                traceparent: None,
             },
         )
         .await
@@ -196,6 +200,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
                 text: String::new(),
                 reply_token: reply_token.map(str::to_owned),
                 image_message_id: Some(message_id.to_owned()),
+                traceparent: None,
             },
         )
         .await
@@ -226,6 +231,7 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             decision,
             note: note.map(str::to_owned),
             trace_id: Some(trace_id.to_owned()),
+            traceparent: infrastructure::current_traceparent(),
         };
 
         tokio::time::timeout(

@@ -85,6 +85,9 @@ impl UserRepository for InMemoryUserRepository {
             role,
             is_active: true,
             token_version: 1,
+            mfa_enabled: false,
+            mfa_totp_secret_enc: None,
+            mfa_last_used_step: None,
             created_at: now,
             updated_at: now,
         };
@@ -134,10 +137,82 @@ impl UserRepository for InMemoryUserRepository {
         if let Some(password_hash) = patch.password_hash {
             user.password_hash = password_hash;
         }
+        if patch.mfa_reset {
+            user.mfa_enabled = false;
+            user.mfa_totp_secret_enc = None;
+            user.mfa_last_used_step = None;
+        }
         if bump_token_version {
             user.token_version = user.token_version.saturating_add(1);
         }
         user.updated_at = Utc::now();
         Ok(user.clone())
+    }
+
+    async fn set_pending_mfa_secret(
+        &self,
+        id: Uuid,
+        encrypted_secret: String,
+    ) -> Result<User, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let user = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        if user.mfa_enabled {
+            return Err(DomainError::Conflict(
+                "MFA is already enabled for this account".to_owned(),
+            ));
+        }
+        user.mfa_totp_secret_enc = Some(encrypted_secret);
+        user.updated_at = Utc::now();
+        Ok(user.clone())
+    }
+
+    async fn enable_mfa(&self, id: Uuid, verified_step: i64) -> Result<User, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let user = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        if user.mfa_enabled {
+            return Err(DomainError::Conflict(
+                "MFA is already enabled for this account".to_owned(),
+            ));
+        }
+        if user.mfa_totp_secret_enc.is_none() {
+            return Err(DomainError::Conflict(
+                "MFA enrollment has not been started for this account".to_owned(),
+            ));
+        }
+        user.mfa_enabled = true;
+        user.mfa_last_used_step = Some(verified_step);
+        user.token_version = user.token_version.saturating_add(1);
+        user.updated_at = Utc::now();
+        Ok(user.clone())
+    }
+
+    async fn disable_mfa(&self, id: Uuid) -> Result<User, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let user = guard
+            .get_mut(&id)
+            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        user.mfa_enabled = false;
+        user.mfa_totp_secret_enc = None;
+        user.mfa_last_used_step = None;
+        user.token_version = user.token_version.saturating_add(1);
+        user.updated_at = Utc::now();
+        Ok(user.clone())
+    }
+
+    async fn consume_mfa_step(&self, id: Uuid, step: i64) -> Result<bool, DomainError> {
+        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
+        let Some(user) = guard.get_mut(&id) else {
+            return Ok(false);
+        };
+        if !user.mfa_enabled || user.mfa_last_used_step.is_some_and(|prev| prev >= step) {
+            return Ok(false);
+        }
+        user.mfa_last_used_step = Some(step);
+        user.updated_at = Utc::now();
+        Ok(true)
     }
 }

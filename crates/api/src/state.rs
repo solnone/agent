@@ -10,8 +10,8 @@ use domain::{
     TokenRevocationStore, UserRepository,
 };
 use infrastructure::{
-    JwtService, NotificationOutboxConfig, NotificationOutboxService, OperationalEndpointsConfig,
-    ReadinessProbe, RefundExecutionService, TrustedProxyCidr,
+    JwtService, MfaSecretCipher, NotificationOutboxConfig, NotificationOutboxService,
+    OperationalEndpointsConfig, ReadinessProbe, RefundExecutionService, TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -44,6 +44,8 @@ pub struct AppState {
     pub workflow_dispatcher: Arc<dyn WorkflowDispatcher>,
     pub db_readiness: Arc<dyn ReadinessProbe>,
     pub jwt_service: JwtService,
+    pub mfa_cipher: MfaSecretCipher,
+    pub require_mfa_for_privileged_roles: bool,
     pub token_revocations: Arc<dyn TokenRevocationStore>,
     pub policy: RefundPolicyConfig,
     pub line_channel_secret: SecretString,
@@ -123,7 +125,9 @@ impl AppState {
         let workflow_dispatcher = crate::workflow_port::RecordingWorkflowDispatcher::new();
         let db_readiness = infrastructure::StubReadinessProbe::ok();
         let token_revocations = InMemoryTokenRevocationStore::new();
-        let jwt_service = JwtService::new(SecretString::from(jwt_secret.to_owned()))?;
+        let jwt_secret = SecretString::from(jwt_secret.to_owned());
+        let mfa_cipher = MfaSecretCipher::from_master_key(&jwt_secret)?;
+        let jwt_service = JwtService::new(jwt_secret)?;
 
         let state = Self {
             users: Arc::new(users.clone()),
@@ -146,6 +150,8 @@ impl AppState {
             workflow_dispatcher: Arc::new(workflow_dispatcher.clone()),
             db_readiness: Arc::new(db_readiness.clone()),
             jwt_service,
+            mfa_cipher,
+            require_mfa_for_privileged_roles: false,
             token_revocations: Arc::new(token_revocations.clone()),
             policy: RefundPolicyConfig::default(),
             line_channel_secret: SecretString::from(line_channel_secret.to_owned()),

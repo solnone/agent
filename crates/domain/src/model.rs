@@ -81,6 +81,14 @@ impl UserRole {
                 | (Self::RefundReviewer, Self::RefundReviewer)
         )
     }
+
+    /// Returns `true` for privileged human operator roles subject to optional MFA enforcement.
+    pub const fn is_privileged_human(self) -> bool {
+        matches!(
+            self,
+            Self::Admin | Self::FinanceApprover | Self::RefundReviewer
+        )
+    }
 }
 
 /// Lifecycle state of an e-commerce order.
@@ -412,6 +420,12 @@ pub struct User {
     pub is_active: bool,
     #[serde(default = "default_token_version")]
     pub token_version: i32,
+    #[serde(default)]
+    pub mfa_enabled: bool,
+    #[serde(skip_serializing, default)]
+    pub mfa_totp_secret_enc: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub mfa_last_used_step: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -425,6 +439,12 @@ impl fmt::Debug for User {
             .field("role", &self.role)
             .field("is_active", &self.is_active)
             .field("token_version", &self.token_version)
+            .field("mfa_enabled", &self.mfa_enabled)
+            .field(
+                "mfa_totp_secret_enc",
+                &self.mfa_totp_secret_enc.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("mfa_last_used_step", &self.mfa_last_used_step)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()

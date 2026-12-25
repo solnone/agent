@@ -28,6 +28,16 @@ pub struct Model {
         comment = "Monotonic token version incremented on password reset to revoke prior JWTs"
     )]
     pub token_version: i32,
+    #[sea_orm(comment = "Whether RFC 6238 TOTP MFA is enrolled and required at login")]
+    pub mfa_enabled: bool,
+    #[sea_orm(
+        comment = "Encrypt-then-MAC ciphertext of the user TOTP shared secret (never plaintext)"
+    )]
+    pub mfa_totp_secret_enc: Option<String>,
+    #[sea_orm(
+        comment = "Last accepted TOTP 30s time-step index for monotonic anti-replay enforcement"
+    )]
+    pub mfa_last_used_step: Option<i64>,
     #[sea_orm(comment = "Record creation timestamp (UTC)")]
     pub created_at: DateTimeWithTimeZone,
     #[sea_orm(comment = "Last update timestamp (UTC)")]

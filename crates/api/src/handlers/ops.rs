@@ -26,6 +26,7 @@ const OPS_MOD_APPROVALS_JS: &str = include_str!("../../assets/ops/modules/approv
 const OPS_MOD_CASES_JS: &str = include_str!("../../assets/ops/modules/cases.js");
 const OPS_MOD_ORDERS_JS: &str = include_str!("../../assets/ops/modules/orders.js");
 const OPS_MOD_USERS_JS: &str = include_str!("../../assets/ops/modules/users.js");
+const OPS_MOD_MFA_JS: &str = include_str!("../../assets/ops/modules/mfa.js");
 
 const SIMULATOR_SCRIPT_TAG: &str = r#"<script src="/ops/assets/simulator.js" defer></script>"#;
 const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
@@ -118,6 +119,7 @@ pub async fn ops_module_js(Path(file): Path<String>) -> Response {
         "cases.js" => OPS_MOD_CASES_JS,
         "orders.js" => OPS_MOD_ORDERS_JS,
         "users.js" => OPS_MOD_USERS_JS,
+        "mfa.js" => OPS_MOD_MFA_JS,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     static_asset_response("application/javascript; charset=utf-8", body)

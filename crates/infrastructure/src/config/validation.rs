@@ -15,7 +15,8 @@ use super::{
         LlmProviderKind, LogFileConfig, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
         MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
         MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS,
-        MIN_SESSION_LOCK_TIMEOUT_MS, NotificationOutboxConfig, OtelConfig, PaymentGatewayKind,
+        MIN_SESSION_LOCK_TIMEOUT_MS, MfaConfig, NotificationOutboxConfig, OtelConfig,
+        PaymentGatewayKind,
     },
 };
 
@@ -56,20 +57,30 @@ impl AppConfig {
             });
         }
 
+        self.validate_security_keys()?;
+        self.validate_payment_gateway()?;
+        self.validate_attachment_storage()?;
+
+        if self.app_env == AppEnvironment::Production {
+            self.validate_production()?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_security_keys(&self) -> Result<(), ConfigError> {
         if self.jwt_key_id.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 key: "JWT_KEY_ID",
                 reason: "must not be empty".to_owned(),
             });
         }
-
         if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
             return Err(ConfigError::InsecureConfig {
                 key: "JWT_SECRET",
                 reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
             });
         }
-
         let mut seen_kids = HashSet::with_capacity(self.jwt_previous_secrets.len() + 1);
         seen_kids.insert(self.jwt_key_id.trim());
         for (kid, secret) in &self.jwt_previous_secrets {
@@ -95,7 +106,7 @@ impl AppConfig {
                 });
             }
         }
-
+        validate_mfa_config(&self.mfa)?;
         if let Some(key) = &self.audit_hmac_key
             && key.expose_secret().len() < crate::audit::MIN_AUDIT_HMAC_KEY_LEN
         {
@@ -107,7 +118,6 @@ impl AppConfig {
                 ),
             });
         }
-
         if let Some(token) = &self.metrics_bearer_token
             && token.expose_secret().len() < crate::auth::MIN_METRICS_TOKEN_LEN
         {
@@ -119,14 +129,6 @@ impl AppConfig {
                 ),
             });
         }
-
-        self.validate_payment_gateway()?;
-        self.validate_attachment_storage()?;
-
-        if self.app_env == AppEnvironment::Production {
-            self.validate_production()?;
-        }
-
         Ok(())
     }
 
@@ -560,6 +562,21 @@ fn validate_audit_monitor(cfg: &AuditMonitorConfig) -> Result<(), ConfigError> {
         return Err(ConfigError::InvalidValue {
             key: "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK",
             reason: "must be between 100 and 100000".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_mfa_config(cfg: &MfaConfig) -> Result<(), ConfigError> {
+    if let Some(key) = &cfg.encryption_key
+        && key.expose_secret().len() < crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
+    {
+        return Err(ConfigError::InsecureConfig {
+            key: "MFA_ENCRYPTION_KEY",
+            reason: format!(
+                "must be at least {} bytes",
+                crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
+            ),
         });
     }
     Ok(())

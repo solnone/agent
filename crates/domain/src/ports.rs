@@ -81,6 +81,7 @@ pub struct UpdateUserCommand {
     pub role: Option<UserRole>,
     pub is_active: Option<bool>,
     pub password_hash: Option<String>,
+    pub mfa_reset: bool,
 }
 
 /// Persistence port for internal user accounts.
@@ -96,6 +97,20 @@ pub trait UserRepository: Send + Sync {
         role: UserRole,
     ) -> Result<User, DomainError>;
     async fn update(&self, id: Uuid, patch: UpdateUserCommand) -> Result<User, DomainError>;
+    /// Stores an encrypted pending TOTP secret for an account that has not yet enabled MFA.
+    async fn set_pending_mfa_secret(
+        &self,
+        id: Uuid,
+        encrypted_secret: String,
+    ) -> Result<User, DomainError>;
+    /// Activates MFA using the previously stored pending secret, records `verified_step`,
+    /// and bumps `token_version` to invalidate pre-MFA JWTs.
+    async fn enable_mfa(&self, id: Uuid, verified_step: i64) -> Result<User, DomainError>;
+    /// Disables MFA, wipes the encrypted secret and last-used step, and bumps `token_version`.
+    async fn disable_mfa(&self, id: Uuid) -> Result<User, DomainError>;
+    /// Atomically advances `mfa_last_used_step` to `step` when `step` is strictly newer than the
+    /// previously accepted step. Returns `Ok(false)` on replay or disabled MFA.
+    async fn consume_mfa_step(&self, id: Uuid, step: i64) -> Result<bool, DomainError>;
 }
 
 /// Persistence port for customer orders.

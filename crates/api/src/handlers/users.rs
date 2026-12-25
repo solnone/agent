@@ -35,6 +35,8 @@ pub struct UserDto {
     pub email: String,
     pub role: String,
     pub is_active: bool,
+    #[serde(default)]
+    pub mfa_enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -46,6 +48,7 @@ impl From<User> for UserDto {
             email: u.email,
             role: u.role.as_str().to_owned(),
             is_active: u.is_active,
+            mfa_enabled: u.mfa_enabled,
             created_at: u.created_at,
             updated_at: u.updated_at,
         }
@@ -83,6 +86,8 @@ pub struct UpdateUserRequest {
     pub role: Option<String>,
     pub is_active: Option<bool>,
     pub password: Option<String>,
+    #[serde(default)]
+    pub reset_mfa: Option<bool>,
 }
 
 impl fmt::Debug for UpdateUserRequest {
@@ -91,6 +96,7 @@ impl fmt::Debug for UpdateUserRequest {
             .field("role", &self.role)
             .field("is_active", &self.is_active)
             .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("reset_mfa", &self.reset_mfa)
             .finish()
     }
 }
@@ -214,9 +220,10 @@ pub async fn update_user(
 ) -> Result<Json<UserDto>, ApiError> {
     require_role(&actor, ADMIN_ONLY_ROLES, &trace_id)?;
 
-    if req.role.is_none() && req.is_active.is_none() && req.password.is_none() {
+    let mfa_reset = req.reset_mfa == Some(true);
+    if req.role.is_none() && req.is_active.is_none() && req.password.is_none() && !mfa_reset {
         return Err(ApiError::bad_request(
-            "at least one of role, is_active, or password must be provided",
+            "at least one of role, is_active, password, or reset_mfa=true must be provided",
         )
         .with_trace_id(&trace_id));
     }
@@ -227,6 +234,13 @@ pub async fn update_user(
         .map(UserRole::from_str)
         .transpose()
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+
+    if user_id == actor.sub && mfa_reset {
+        return Err(ApiError::from(DomainError::Conflict(
+            "cannot reset your own MFA via admin patch; use /api/v1/auth/mfa/disable".to_owned(),
+        ))
+        .with_trace_id(&trace_id));
+    }
 
     let self_lockout = user_id == actor.sub
         && (req.is_active == Some(false) || parsed_role.is_some_and(|r| r != UserRole::Admin));
@@ -260,6 +274,7 @@ pub async fn update_user(
                 role: parsed_role,
                 is_active: req.is_active,
                 password_hash,
+                mfa_reset,
             },
         )
         .await
@@ -280,6 +295,7 @@ pub async fn update_user(
                 "role": updated.role.as_str(),
                 "is_active": updated.is_active,
                 "password_reset": password_reset,
+                "mfa_reset": mfa_reset,
             }),
         },
     )

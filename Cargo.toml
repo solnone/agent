@@ -101,6 +101,7 @@ sea-orm-migration = { version = "2.0.4", features = [
 
 # Auth, Cryptography & HTTP Client
 hmac = "0.12"
+sha1 = "0.10"
 sha2 = "0.10"
 hex = "0.4"
 base64 = "0.22"

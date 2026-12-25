@@ -1,11 +1,16 @@
 //! Structured logging, rotating log files, and optional OpenTelemetry OTLP tracing initialization.
 
-use std::fs;
+use std::{collections::HashMap, fs};
 
-use opentelemetry::trace::TracerProvider as _;
+use opentelemetry::{
+    Context, global,
+    propagation::TextMapPropagator as _,
+    trace::{TraceContextExt as _, TracerProvider as _},
+};
 use opentelemetry_otlp::WithExportConfig as _;
 use opentelemetry_sdk::{
     Resource,
+    propagation::TraceContextPropagator,
     trace::{Sampler, SdkTracerProvider},
 };
 use thiserror::Error;
@@ -13,6 +18,7 @@ use tracing_appender::{
     non_blocking::{NonBlocking, WorkerGuard},
     rolling::{InitError, RollingFileAppender, Rotation},
 };
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::config::{LogFileConfig, LogFormat, LogRotation, OtelConfig};
@@ -104,6 +110,7 @@ pub fn init_telemetry(
     file_config: &LogFileConfig,
     otel_config: &OtelConfig,
 ) -> Result<TelemetryGuard, TelemetryError> {
+    global::set_text_map_propagator(TraceContextPropagator::new());
     let file_writer_pair = prepare_file_writer(default_service_name, file_config)?;
     let (file_writer, file_guard) = match file_writer_pair {
         Some((writer, guard)) => (Some(writer), Some(guard)),
@@ -150,6 +157,71 @@ pub fn init_telemetry(
         _file_guard: file_guard,
         tracer_provider,
     })
+}
+
+/// Extracts an `OpenTelemetry` parent [`Context`] from optional W3C `traceparent` / `tracestate`
+/// headers. Empty or malformed values yield an empty (invalid) context without failing.
+pub fn extract_context_from_trace_headers(
+    traceparent: Option<&str>,
+    tracestate: Option<&str>,
+) -> Context {
+    let mut carrier = HashMap::new();
+    if let Some(tp) = traceparent.map(str::trim).filter(|s| !s.is_empty()) {
+        carrier.insert("traceparent".to_owned(), tp.to_owned());
+    }
+    if let Some(ts) = tracestate.map(str::trim).filter(|s| !s.is_empty()) {
+        carrier.insert("tracestate".to_owned(), ts.to_owned());
+    }
+    TraceContextPropagator::new().extract(&carrier)
+}
+
+/// Attaches a valid W3C parent trace context parsed from `traceparent`/`tracestate` onto `span`.
+///
+/// Silently ignores absent or malformed headers so callers can invoke this unconditionally on
+/// ingress requests and Temporal activity spans.
+pub fn attach_parent_trace_context(
+    span: &tracing::Span,
+    traceparent: Option<&str>,
+    tracestate: Option<&str>,
+) {
+    let parent_cx = extract_context_from_trace_headers(traceparent, tracestate);
+    if parent_cx.span().span_context().is_valid() {
+        let _ = span.set_parent(parent_cx);
+    }
+}
+
+/// Attaches a valid W3C `traceparent` header as the parent of `span`.
+pub fn attach_parent_traceparent(span: &tracing::Span, traceparent: Option<&str>) {
+    attach_parent_trace_context(span, traceparent, None);
+}
+
+/// Serializes the active `tracing` span's W3C Trace Context headers (`traceparent`, optional
+/// `tracestate`). Returns an empty list when no valid `OTel` span context is active.
+pub fn current_trace_headers() -> Vec<(String, String)> {
+    let mut carrier = HashMap::new();
+    let cx = tracing::Span::current().context();
+    TraceContextPropagator::new().inject_context(&cx, &mut carrier);
+    carrier
+        .into_iter()
+        .filter(|(_, value)| !value.trim().is_empty())
+        .collect()
+}
+
+/// Returns the active `tracing` span's W3C `traceparent` value, if valid.
+pub fn current_traceparent() -> Option<String> {
+    current_trace_headers()
+        .into_iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("traceparent"))
+        .map(|(_, value)| value)
+}
+
+/// Injects the active span's W3C `traceparent` (and optional `tracestate`) headers onto an
+/// outbound `reqwest` request builder.
+pub fn inject_current_trace_headers(mut req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    for (key, value) in current_trace_headers() {
+        req = req.header(key, value);
+    }
+    req
 }
 
 fn prepare_file_writer(
@@ -400,6 +472,107 @@ mod tests {
         let provider =
             build_tracer_provider("http://127.0.0.1:4318/v1/traces", "refund-test", 0.5).unwrap();
         let _tracer = provider.tracer("refund-test");
+        let _ = provider.shutdown();
+    }
+
+    #[test]
+    fn traceparent_round_trips_trace_id_across_span_boundaries() {
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("traceparent-test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        tracing::subscriber::with_default(subscriber, || {
+            let parent_span = tracing::info_span!("parent");
+            let parent_entered = parent_span.enter();
+            let tp = current_traceparent().expect("active OTel span should emit traceparent");
+            let parent_sc = tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone();
+            assert!(parent_sc.is_valid());
+            assert!(tp.starts_with("00-"));
+            drop(parent_entered);
+
+            let child_span = tracing::info_span!("child");
+            attach_parent_traceparent(&child_span, Some(&tp));
+            let child_entered = child_span.enter();
+            let child_sc = tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone();
+            assert_eq!(child_sc.trace_id(), parent_sc.trace_id());
+            assert_ne!(child_sc.span_id(), parent_sc.span_id());
+            drop(child_entered);
+
+            // Malformed or empty traceparent headers are safely ignored without panicking.
+            let isolated_span = tracing::info_span!("isolated");
+            attach_parent_traceparent(&isolated_span, Some("not-a-valid-traceparent"));
+            attach_parent_traceparent(&isolated_span, Some(""));
+            let iso_entered = isolated_span.enter();
+            let iso_sc = tracing::Span::current()
+                .context()
+                .span()
+                .span_context()
+                .clone();
+            assert_ne!(iso_sc.trace_id(), parent_sc.trace_id());
+            drop(iso_entered);
+        });
+
+        let _ = provider.shutdown();
+    }
+
+    #[tokio::test]
+    async fn inject_current_trace_headers_sends_w3c_traceparent_over_http() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+        use tracing::Instrument as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = stream.write_all(resp.as_bytes()).await;
+            req_text
+        });
+
+        let provider = SdkTracerProvider::builder().build();
+        let tracer = provider.tracer("http-prop-test");
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let _default = tracing::dispatcher::set_default(&dispatch);
+
+        let span = tracing::info_span!("outbound_http");
+        let expected_trace_id = span.context().span().span_context().trace_id().to_string();
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/probe");
+        let resp = async move { inject_current_trace_headers(client.get(url)).send().await }
+            .instrument(span)
+            .await
+            .unwrap();
+        assert!(resp.status().is_success());
+
+        let raw_req = server.await.unwrap();
+        let lower = raw_req.to_ascii_lowercase();
+        let tp_line = lower
+            .lines()
+            .find(|line| line.starts_with("traceparent:"))
+            .unwrap_or_else(|| panic!("missing traceparent header in request:\n{raw_req}"));
+        assert!(
+            tp_line.contains(&expected_trace_id),
+            "expected trace_id {expected_trace_id} in header '{tp_line}'"
+        );
+
         let _ = provider.shutdown();
     }
 }

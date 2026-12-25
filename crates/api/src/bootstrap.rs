@@ -181,6 +181,7 @@ pub async fn bootstrap_user_with_repos(
                     role: Some(req.role),
                     is_active: Some(true),
                     password_hash: Some(password_hash),
+                    mfa_reset: false,
                 },
             )
             .await?;
