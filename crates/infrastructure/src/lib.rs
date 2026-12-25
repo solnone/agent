@@ -4,6 +4,7 @@
 
 pub mod attachment_ingestion;
 pub mod audit;
+pub mod audit_checkpoint;
 pub mod audit_monitor;
 pub mod audit_pii;
 pub mod auth;
@@ -12,7 +13,9 @@ pub mod config;
 pub mod db;
 pub(crate) mod entities;
 pub mod idempotency;
+pub mod image_sanitizer;
 pub mod in_memory;
+pub mod leader_lock;
 pub mod line;
 pub mod metrics_exporter;
 pub mod notification_outbox;
@@ -39,6 +42,9 @@ pub use audit::{
     verify_audit_chain_from_with_key, verify_audit_chain_with_key, verify_audit_log_stream,
     verify_audit_log_stream_with_key, verify_audit_log_window_with_key,
     verify_audit_shards_incremental,
+};
+pub use audit_checkpoint::{
+    AuditVerifyCheckpointStore, InMemoryAuditVerifyCheckpointStore, PgAuditVerifyCheckpointStore,
 };
 pub use audit_monitor::{AuditChainMonitor, AuditMonitorCycleOutcome};
 pub use audit_pii::redact_pii_string;
@@ -69,11 +75,16 @@ pub use db::{
     connect_session_lock_database,
 };
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
+pub use image_sanitizer::{SanitizedImage, sanitize_image_metadata};
 pub use in_memory::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryCaseAttachmentRepository,
     InMemoryNotificationOutboxRepository, InMemoryOrderRepository, InMemoryRefundCaseRepository,
     InMemoryRefundSettlementRepository, InMemoryRefundTransactionRepository,
     InMemoryUserRepository,
+};
+pub use leader_lock::{
+    AUDIT_MONITOR_LEADER_LOCK_KEY, BACKGROUND_GC_LEADER_LOCK_KEY, BackgroundLeaderLock,
+    InMemoryLeaderLock, LeaderLease, PgAdvisoryLeaderLock,
 };
 pub use line::{
     HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,

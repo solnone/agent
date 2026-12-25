@@ -13,8 +13,9 @@ use std::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AppConfig, AuditChainMonitor, CoreInfrastructure, NotificationOutboxService, connect_database,
-    init_telemetry, install_prometheus_recorder, wait_for_shutdown_signal,
+    AUDIT_MONITOR_LEADER_LOCK_KEY, AppConfig, AuditChainMonitor, CoreInfrastructure,
+    NotificationOutboxService, PgAdvisoryLeaderLock, PgAuditVerifyCheckpointStore,
+    connect_database, init_telemetry, install_prometheus_recorder, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use migration::run_locked_migrations;
@@ -61,7 +62,7 @@ async fn main() -> anyhow::Result<()> {
     let ready = Arc::new(AtomicBool::new(false));
     let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
     let (relay_task, audit_monitor_task) =
-        spawn_background_tasks(&config, &activities, &probe_shutdown_rx);
+        spawn_background_tasks(&config, &db, &activities, &probe_shutdown_rx);
     let probe_task = spawn_probe_server(
         config.worker_metrics_bind_addr.as_deref(),
         Arc::clone(&ready),
@@ -143,6 +144,7 @@ type BackgroundTasks = (
 
 fn spawn_background_tasks(
     config: &AppConfig,
+    db: &DatabaseConnection,
     activities: &RefundActivities,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> BackgroundTasks {
@@ -179,6 +181,11 @@ fn spawn_background_tasks(
                 config.audit_monitor,
             )
             .with_case_backlog(Arc::clone(&activities.cases))
+            .with_checkpoint_store(Arc::new(PgAuditVerifyCheckpointStore::new(db.clone())))
+            .with_leader_lock(Arc::new(PgAdvisoryLeaderLock::new(
+                db.clone(),
+                AUDIT_MONITOR_LEADER_LOCK_KEY,
+            )))
             .spawn_loop(shutdown_rx.clone()),
         )
     } else {

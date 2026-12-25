@@ -15,7 +15,16 @@ use serde_json::json;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::idempotency::sha256_hex;
+use crate::{idempotency::sha256_hex, image_sanitizer::sanitize_image_metadata};
+
+struct ImageAuditMeta<'a> {
+    trace_id: &'a str,
+    event_id: &'a str,
+    workflow_id: &'a str,
+    customer_line_id: &'a str,
+    message_id: &'a str,
+    metadata_stripped: bool,
+}
 
 /// Command to validate, persist, and audit a downloaded LINE image evidence attachment.
 pub struct IngestImageCommand<'a> {
@@ -57,6 +66,15 @@ impl AttachmentIngestionService {
     ) -> Result<CaseAttachment, DomainError> {
         let (canonical_mime, ext) =
             validate_image_attachment(&cmd.downloaded.content_type, &cmd.downloaded.bytes)?;
+        let sanitized = sanitize_image_metadata(canonical_mime, cmd.downloaded.bytes)?;
+        let audit_meta = ImageAuditMeta {
+            trace_id: cmd.trace_id,
+            event_id: cmd.event_id,
+            workflow_id: cmd.workflow_id,
+            customer_line_id: cmd.customer_line_id,
+            message_id: cmd.message_id,
+            metadata_stripped: sanitized.metadata_stripped,
+        };
 
         if let Some(existing) = self
             .attachments
@@ -66,17 +84,17 @@ impl AttachmentIngestionService {
             return Ok(existing);
         }
 
-        let size_bytes = i64::try_from(cmd.downloaded.bytes.len()).map_err(|_| {
+        let size_bytes = i64::try_from(sanitized.bytes.len()).map_err(|_| {
             DomainError::Validation("image attachment size exceeds i64 range".to_owned())
         })?;
-        let sha256 = sha256_hex(&cmd.downloaded.bytes);
+        let sha256 = sha256_hex(&sanitized.bytes);
         let storage_key = format!(
             "evidence/{}/{}.{ext}",
             sanitize_key_segment(cmd.customer_line_id),
             Uuid::now_v7()
         );
         self.storage
-            .put(&storage_key, canonical_mime, cmd.downloaded.bytes)
+            .put(&storage_key, canonical_mime, sanitized.bytes)
             .await?;
 
         let storage_key_cleanup = storage_key.clone();
@@ -127,36 +145,41 @@ impl AttachmentIngestionService {
             }
         };
 
+        self.append_image_audit(audit_meta, &attachment).await;
+
+        Ok(attachment)
+    }
+
+    async fn append_image_audit(&self, meta: ImageAuditMeta<'_>, attachment: &CaseAttachment) {
         if let Err(err) = self
             .audit_logs
             .append(NewAuditLog {
-                trace_id: cmd.trace_id.to_owned(),
-                workflow_id: Some(cmd.workflow_id.to_owned()),
+                trace_id: meta.trace_id.to_owned(),
+                workflow_id: Some(meta.workflow_id.to_owned()),
                 entity_type: "case_attachment".to_owned(),
                 entity_id: attachment.id.to_string(),
                 actor_type: ActorType::Customer,
-                actor_id: cmd.customer_line_id.to_owned(),
+                actor_id: meta.customer_line_id.to_owned(),
                 action: "LINE_IMAGE_ATTACHMENT_RECEIVED".to_owned(),
                 payload_json: json!({
-                    "event_id": cmd.event_id,
-                    "line_message_id": cmd.message_id,
+                    "event_id": meta.event_id,
+                    "line_message_id": meta.message_id,
                     "case_id": attachment.case_id,
                     "content_type": attachment.content_type,
                     "size_bytes": attachment.size_bytes,
                     "sha256": attachment.sha256,
+                    "metadata_stripped": meta.metadata_stripped,
                 }),
             })
             .await
         {
             warn!(
-                trace_id = cmd.trace_id,
+                trace_id = meta.trace_id,
                 attachment_id = %attachment.id,
                 error = %err,
                 "failed to append LINE image attachment audit log"
             );
         }
-
-        Ok(attachment)
     }
 
     /// Removes up to `batch_limit` unlinked orphan attachments (`case_id IS NULL`) created at or

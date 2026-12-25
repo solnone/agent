@@ -9,7 +9,9 @@ use tracing::{error, info, warn};
 
 use crate::{
     audit::{ShardVerifyState, verify_audit_shards_incremental},
+    audit_checkpoint::AuditVerifyCheckpointStore,
     config::AuditMonitorConfig,
+    leader_lock::{BackgroundLeaderLock, LeaderLease},
 };
 
 const DEFAULT_VERIFY_BATCH_SIZE: u64 = 1_000;
@@ -25,6 +27,8 @@ pub enum AuditMonitorCycleOutcome {
     },
     /// Cryptographic chain verification failed; immediate operator investigation required.
     TamperDetected { audit_id: i64, reason: String },
+    /// Skipped because another replica currently holds the monitor leader lock.
+    SkippedNotLeader,
     /// Transient infrastructure/database error occurred; cursor and status gauge preserved.
     TransientError(String),
 }
@@ -36,6 +40,8 @@ pub struct AuditChainMonitor {
     hmac_key: Option<SecretString>,
     config: AuditMonitorConfig,
     cases: Option<Arc<dyn RefundCaseRepository>>,
+    checkpoint_store: Option<Arc<dyn AuditVerifyCheckpointStore>>,
+    leader_lock: Option<Arc<dyn BackgroundLeaderLock>>,
     shard_cursors: HashMap<i16, ShardVerifyState>,
     last_verified_id: i64,
     batch_size: u64,
@@ -53,6 +59,8 @@ impl AuditChainMonitor {
             hmac_key,
             config,
             cases: None,
+            checkpoint_store: None,
+            leader_lock: None,
             shard_cursors: HashMap::new(),
             last_verified_id: 0,
             batch_size: DEFAULT_VERIFY_BATCH_SIZE,
@@ -67,6 +75,23 @@ impl AuditChainMonitor {
         self
     }
 
+    /// Attaches a persistent checkpoint store so verification resumes across restarts.
+    #[must_use]
+    pub fn with_checkpoint_store(
+        mut self,
+        checkpoint_store: Arc<dyn AuditVerifyCheckpointStore>,
+    ) -> Self {
+        self.checkpoint_store = Some(checkpoint_store);
+        self
+    }
+
+    /// Attaches a non-blocking leader lock so only one worker replica sweeps per cycle.
+    #[must_use]
+    pub fn with_leader_lock(mut self, leader_lock: Arc<dyn BackgroundLeaderLock>) -> Self {
+        self.leader_lock = Some(leader_lock);
+        self
+    }
+
     /// Returns the highest audit entry ID verified continuously so far.
     pub const fn last_verified_id(&self) -> i64 {
         self.last_verified_id
@@ -74,9 +99,62 @@ impl AuditChainMonitor {
 
     /// Executes one incremental verification window and refreshes operational gauges.
     pub async fn run_cycle(&mut self) -> AuditMonitorCycleOutcome {
-        let outcome = match verify_audit_shards_incremental(
+        let lease = match self.acquire_cycle_lease().await {
+            Ok(lease) => lease,
+            Err(outcome) => return outcome,
+        };
+
+        let outcome = self.run_verification_with_checkpoints().await;
+        self.refresh_manual_review_backlog().await;
+        if let Some(lease) = lease {
+            lease.release().await;
+        }
+        outcome
+    }
+
+    async fn acquire_cycle_lease(
+        &self,
+    ) -> Result<Option<Box<dyn LeaderLease>>, AuditMonitorCycleOutcome> {
+        let Some(lock) = self.leader_lock.as_ref() else {
+            return Ok(None);
+        };
+        match lock.try_acquire().await {
+            Ok(Some(lease)) => Ok(Some(lease)),
+            Ok(None) => {
+                metrics::counter!("audit_chain_verify_skipped_total", "reason" => "not_leader")
+                    .increment(1);
+                Err(AuditMonitorCycleOutcome::SkippedNotLeader)
+            }
+            Err(err) => {
+                let message = err.to_string();
+                warn!(error = %message, "failed to acquire audit monitor leader lock");
+                metrics::counter!("audit_chain_verify_errors_total", "kind" => "transient")
+                    .increment(1);
+                Err(AuditMonitorCycleOutcome::TransientError(message))
+            }
+        }
+    }
+
+    async fn run_verification_with_checkpoints(&mut self) -> AuditMonitorCycleOutcome {
+        if let Some(store) = self.checkpoint_store.as_ref() {
+            match store.load_all().await {
+                Ok(persisted) => self.shard_cursors = persisted,
+                Err(err) => {
+                    let message = err.to_string();
+                    warn!(error = %message, "failed to load audit verification checkpoints");
+                    metrics::counter!("audit_chain_verify_errors_total", "kind" => "transient")
+                        .increment(1);
+                    return AuditMonitorCycleOutcome::TransientError(message);
+                }
+            }
+        }
+
+        let previous_cursors = self.shard_cursors.clone();
+        let mut next_cursors = self.shard_cursors.clone();
+
+        match verify_audit_shards_incremental(
             self.audit_logs.as_ref(),
-            &mut self.shard_cursors,
+            &mut next_cursors,
             self.config.max_entries_per_tick,
             self.batch_size,
             self.hmac_key.as_ref(),
@@ -84,8 +162,11 @@ impl AuditChainMonitor {
         .await
         {
             Ok(report) => {
-                if let Some(last) = report.last_checked_id {
-                    self.last_verified_id = last;
+                self.persist_changed_checkpoints(&previous_cursors, &next_cursors)
+                    .await;
+                self.shard_cursors = next_cursors;
+                if let Some(max_id) = self.shard_cursors.values().map(|s| s.last_id).max() {
+                    self.last_verified_id = max_id;
                 }
                 #[allow(clippy::cast_precision_loss)]
                 {
@@ -127,10 +208,28 @@ impl AuditChainMonitor {
                     .increment(1);
                 AuditMonitorCycleOutcome::TransientError(message)
             }
-        };
+        }
+    }
 
-        self.refresh_manual_review_backlog().await;
-        outcome
+    async fn persist_changed_checkpoints(
+        &self,
+        previous: &HashMap<i16, ShardVerifyState>,
+        next: &HashMap<i16, ShardVerifyState>,
+    ) {
+        let Some(store) = self.checkpoint_store.as_ref() else {
+            return;
+        };
+        let changed: HashMap<i16, ShardVerifyState> = next
+            .iter()
+            .filter(|(shard, state)| previous.get(*shard) != Some(*state))
+            .map(|(&shard, state)| (shard, state.clone()))
+            .collect();
+        if changed.is_empty() {
+            return;
+        }
+        if let Err(err) = store.save_batch(&changed).await {
+            warn!(error = %err, "failed to persist audit verification checkpoints");
+        }
     }
 
     async fn refresh_manual_review_backlog(&self) {
@@ -595,6 +694,87 @@ mod tests {
             AuditMonitorCycleOutcome::Verified {
                 checked_entries: 1,
                 last_verified_id: second_s1.id,
+                has_more: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_resumes_from_persisted_checkpoints_across_restart() {
+        let audit_repo = InMemoryAuditLogRepository::with_shards(2);
+        append_sample(&audit_repo, 1).await;
+        append_sample(&audit_repo, 2).await;
+
+        let checkpoints =
+            Arc::new(crate::audit_checkpoint::InMemoryAuditVerifyCheckpointStore::new());
+        let mut monitor_a = AuditChainMonitor::new(
+            Arc::new(audit_repo.clone()),
+            None,
+            AuditMonitorConfig::default(),
+        )
+        .with_checkpoint_store(Arc::clone(&checkpoints) as Arc<dyn AuditVerifyCheckpointStore>);
+
+        assert_eq!(
+            monitor_a.run_cycle().await,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 2,
+                last_verified_id: 2,
+                has_more: false,
+            }
+        );
+
+        // Fresh monitor simulates a worker restart sharing the same checkpoint store.
+        let mut monitor_b = AuditChainMonitor::new(
+            Arc::new(audit_repo.clone()),
+            None,
+            AuditMonitorConfig::default(),
+        )
+        .with_checkpoint_store(Arc::clone(&checkpoints) as Arc<dyn AuditVerifyCheckpointStore>);
+
+        assert_eq!(
+            monitor_b.run_cycle().await,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 0,
+                last_verified_id: 2,
+                has_more: false,
+            }
+        );
+
+        append_sample(&audit_repo, 3).await;
+        assert_eq!(
+            monitor_b.run_cycle().await,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 1,
+                last_verified_id: 3,
+                has_more: false,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_skips_cycle_when_another_replica_holds_leader_lock() {
+        let audit_repo = InMemoryAuditLogRepository::new();
+        append_sample(&audit_repo, 1).await;
+
+        let lock = Arc::new(crate::leader_lock::InMemoryLeaderLock::new());
+        let held = lock.try_acquire().await.unwrap().expect("external leader");
+
+        let mut monitor =
+            AuditChainMonitor::new(Arc::new(audit_repo), None, AuditMonitorConfig::default())
+                .with_leader_lock(Arc::clone(&lock) as Arc<dyn BackgroundLeaderLock>);
+
+        assert_eq!(
+            monitor.run_cycle().await,
+            AuditMonitorCycleOutcome::SkippedNotLeader
+        );
+        assert_eq!(monitor.last_verified_id(), 0);
+
+        held.release().await;
+        assert_eq!(
+            monitor.run_cycle().await,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 1,
+                last_verified_id: 1,
                 has_more: false,
             }
         );

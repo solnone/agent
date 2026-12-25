@@ -14,7 +14,8 @@ use domain::{
     IdempotencyStore, NotificationOutboxRepository, RateLimitStore, TokenRevocationStore,
 };
 use infrastructure::{
-    AppConfig, AttachmentIngestionService, CoreInfrastructure, JwtService, PgCustomerSessionLock,
+    AppConfig, AttachmentIngestionService, BACKGROUND_GC_LEADER_LOCK_KEY, BackgroundLeaderLock,
+    CoreInfrastructure, JwtService, PgAdvisoryLeaderLock, PgCustomerSessionLock,
     PgIdempotencyStore, PgRateLimitStore, PgReadinessProbe, PgTokenRevocationStore,
     connect_database, connect_session_lock_database, init_telemetry, install_prometheus_recorder,
     shutdown_signal,
@@ -134,11 +135,16 @@ async fn main() -> anyhow::Result<()> {
         info!("RUN_MIGRATIONS_ON_STARTUP=false; skipping startup database migrations");
     }
 
+    let db_for_gc = db.clone();
     let (state, idempotency, rate_limit_store, token_revocations) =
         build_app_state(config.clone(), db, session_lock_db, metrics_handle).await?;
 
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
     let gc_targets = BackgroundGcTargets {
+        leader_lock: Arc::new(PgAdvisoryLeaderLock::new(
+            db_for_gc,
+            BACKGROUND_GC_LEADER_LOCK_KEY,
+        )),
         idempotency,
         rate_limits: rate_limit_store,
         token_revocations,
@@ -305,6 +311,7 @@ async fn build_workflow_dispatcher(
 }
 
 struct BackgroundGcTargets {
+    leader_lock: Arc<dyn BackgroundLeaderLock>,
     idempotency: Arc<dyn IdempotencyStore>,
     rate_limits: Arc<dyn RateLimitStore>,
     token_revocations: Arc<dyn TokenRevocationStore>,
@@ -348,6 +355,19 @@ where
 }
 
 async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
+    let lease = match targets.leader_lock.try_acquire().await {
+        Ok(Some(lease)) => lease,
+        Ok(None) => {
+            tracing::debug!("skipping background GC cycle; another replica holds the leader lock");
+            metrics::counter!("background_gc_skipped_total", "reason" => "not_leader").increment(1);
+            return;
+        }
+        Err(err) => {
+            warn!(error = %err, "failed to acquire background GC leader lock; skipping cycle");
+            return;
+        }
+    };
+
     drain_gc_table("idempotency_keys", || {
         targets
             .idempotency
@@ -387,6 +407,8 @@ async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Ut
         attachment_gc.purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
     })
     .await;
+
+    lease.release().await;
 }
 
 fn spawn_background_gc_task(
@@ -439,5 +461,78 @@ mod tests {
             MigrateCliAction::Help(MIGRATE_USAGE)
         );
         assert!(parse_migrate_args(["--bogus"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn background_gc_cycle_skips_when_leader_lock_held_and_runs_after_release() {
+        let lock = Arc::new(infrastructure::InMemoryLeaderLock::new());
+        let attachments = Arc::new(infrastructure::InMemoryCaseAttachmentRepository::new());
+        let storage = Arc::new(infrastructure::InMemoryAttachmentStorage::new());
+        let now = Utc::now();
+
+        let orphan = attachments
+            .create(domain::CreateCaseAttachment {
+                case_id: None,
+                workflow_id: "wf-gc-test".to_owned(),
+                customer_line_id: "U-GC".to_owned(),
+                line_message_id: "msg-gc-1".to_owned(),
+                content_type: "image/png".to_owned(),
+                size_bytes: 4,
+                sha256: "0".repeat(64),
+                storage_key: "evidence/U-GC/old.png".to_owned(),
+            })
+            .await
+            .unwrap();
+        storage
+            .put("evidence/U-GC/old.png", "image/png", vec![1, 2, 3, 4])
+            .await
+            .unwrap();
+        assert_eq!(
+            attachments
+                .list_orphans_older_than(now + ChronoDuration::seconds(1), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let targets = BackgroundGcTargets {
+            leader_lock: Arc::clone(&lock) as Arc<dyn BackgroundLeaderLock>,
+            idempotency: Arc::new(infrastructure::InMemoryIdempotencyStore::new()),
+            rate_limits: Arc::new(infrastructure::InMemoryRateLimitStore::new()),
+            token_revocations: Arc::new(infrastructure::InMemoryTokenRevocationStore::new()),
+            notification_outbox: Arc::new(
+                infrastructure::InMemoryNotificationOutboxRepository::new(),
+            ),
+            attachments: Arc::clone(&attachments) as Arc<dyn CaseAttachmentRepository>,
+            attachment_storage: Arc::clone(&storage) as Arc<dyn AttachmentStorage>,
+            audit_logs: Arc::new(infrastructure::InMemoryAuditLogRepository::new()),
+            outbox_retention_days: 30,
+            orphan_attachment_retention_days: 7,
+        };
+
+        // Use a future `now` so the newly created orphan falls past the 7-day retention window.
+        let future_now = now + ChronoDuration::days(10);
+        let held = lock.try_acquire().await.unwrap().expect("external leader");
+        run_background_gc_cycle(&targets, future_now).await;
+        assert!(attachments.find_by_id(orphan.id).await.unwrap().is_some());
+        assert!(
+            storage
+                .get("evidence/U-GC/old.png")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        held.release().await;
+
+        run_background_gc_cycle(&targets, future_now).await;
+        assert!(attachments.find_by_id(orphan.id).await.unwrap().is_none());
+        assert!(
+            storage
+                .get("evidence/U-GC/old.png")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

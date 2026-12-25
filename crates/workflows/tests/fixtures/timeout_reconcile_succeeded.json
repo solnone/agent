@@ -1,0 +1,1201 @@
+{
+  "events": [
+    {
+      "event_id": 1,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 1,
+      "version": 0,
+      "task_id": 1,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowExecutionStartedEventAttributes": {
+          "workflow_type": {
+            "name": "RefundWorkflow"
+          },
+          "parent_workflow_namespace": "",
+          "parent_workflow_namespace_id": "",
+          "parent_workflow_execution": null,
+          "parent_initiated_event_id": 0,
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "input": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJjdXN0b21lcl9saW5lX2lkIjoiVS1SRVBMQVktQ1VTVCIsInRyYWNlX2lkIjoidHJhY2UtcmVwbGF5LXJlY29uY2lsZSIsInRpbWluZ3MiOnsiY2xhcmlmaWNhdGlvbl90aW1lb3V0X3NlY3MiOjE1LCJhcHByb3ZhbF9zbGFfc2VjcyI6MiwiZXNjYWxhdGVkX2FwcHJvdmFsX3RpbWVvdXRfc2VjcyI6MzAsInJlY29uY2lsZV9iYWNrb2ZmX3NlY3MiOjEsIm1heF9jbGFyaWZpY2F0aW9uX3R1cm5zIjo1LCJtYXhfcmVxdWVzdF9pbmZvX3JvdW5kcyI6NSwibWF4X3BheW1lbnRfYXR0ZW1wdHMiOjN9fQ=="
+              }
+            ]
+          },
+          "workflow_execution_timeout": null,
+          "workflow_run_timeout": null,
+          "workflow_task_timeout": null,
+          "continued_execution_run_id": "",
+          "initiator": 0,
+          "continued_failure": null,
+          "last_completion_result": null,
+          "original_execution_run_id": "run-replay-reconcile-1",
+          "identity": "",
+          "first_execution_run_id": "run-replay-reconcile-1",
+          "retry_policy": null,
+          "attempt": 1,
+          "workflow_execution_expiration_time": null,
+          "cron_schedule": "",
+          "first_workflow_task_backoff": null,
+          "memo": null,
+          "search_attributes": null,
+          "prev_auto_reset_points": null,
+          "header": null,
+          "parent_initiated_event_version": 0,
+          "workflow_id": "refund-replay-reconcile-1",
+          "source_version_stamp": null,
+          "completion_callbacks": [],
+          "root_workflow_execution": null,
+          "inherited_build_id": "",
+          "versioning_override": null,
+          "parent_pinned_worker_deployment_version": "",
+          "priority": null,
+          "inherited_pinned_version": null,
+          "inherited_auto_upgrade_info": null,
+          "eager_execution_accepted": false,
+          "declined_target_version_upgrade": null,
+          "time_skipping_config": null,
+          "time_skipping_state_propagation": null,
+          "propagated_nexus_serialization_context": null,
+          "inherited_session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 2,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 26,
+      "version": 0,
+      "task_id": 2,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowExecutionSignaledEventAttributes": {
+          "signal_name": "customer_message",
+          "input": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJldmVudF9pZCI6ImV2dC1nb2xkZW4tMSIsInRleHQiOiLmiJHopoHpgIAgT1JELTIwMjYtMDAyIOWVhuWTgeeRleeWtSIsInJlcGx5X3Rva2VuIjoicmVwbHktZ29sZGVuLTEiLCJpbWFnZV9tZXNzYWdlX2lkIjpudWxsfQ=="
+              }
+            ]
+          },
+          "identity": "replay-client",
+          "header": null,
+          "skip_generate_workflow_task": false,
+          "external_workflow_execution": null,
+          "request_id": ""
+        }
+      }
+    },
+    {
+      "event_id": 3,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 3,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 4,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 4,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 3,
+          "identity": "replay-worker",
+          "request_id": "req-1",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 5,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 5,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 3,
+          "started_event_id": 4,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 6,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 10,
+      "version": 0,
+      "task_id": 6,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskScheduledEventAttributes": {
+          "activity_id": "1",
+          "activity_type": {
+            "name": "RefundActivities::analyze_customer_message"
+          },
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "header": null,
+          "input": null,
+          "schedule_to_close_timeout": null,
+          "schedule_to_start_timeout": null,
+          "start_to_close_timeout": "180.000000000s",
+          "heartbeat_timeout": null,
+          "workflow_task_completed_event_id": 5,
+          "retry_policy": null,
+          "use_workflow_build_id": false,
+          "priority": null,
+          "session_options": null
+        }
+      }
+    },
+    {
+      "event_id": 7,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 11,
+      "version": 0,
+      "task_id": 7,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskStartedEventAttributes": {
+          "scheduled_event_id": 6,
+          "identity": "replay-worker",
+          "request_id": "act-req-6",
+          "attempt": 1,
+          "last_failure": null,
+          "worker_version": null,
+          "build_id_redirect_counter": 0
+        }
+      }
+    },
+    {
+      "event_id": 8,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 12,
+      "version": 0,
+      "task_id": 8,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJvdXRwdXQiOnsiZGVjaXNpb24iOnsia2luZCI6IlJlYWR5Rm9yRXZhbHVhdGlvbiIsIm9yZGVyX25vIjoiT1JELTIwMjYtMDAyIiwicmVxdWVzdGVkX21pbm9yIjoxMjAwLCJyZWFzb24iOiLllYblk4HnkZXnlrUiLCJjdXN0b21lcl9zdW1tYXJ5Ijoi6aGn5a6i55Sz6KuL6KiC5ZauIE9SRC0yMDI2LTAwMiDpgIDmrL4ifSwidG9vbF9jYWxscyI6W10sImluamVjdGlvbl9mbGFnZ2VkIjpmYWxzZX19"
+              }
+            ]
+          },
+          "scheduled_event_id": 6,
+          "started_event_id": 7,
+          "identity": "replay-worker",
+          "worker_version": null
+        }
+      }
+    },
+    {
+      "event_id": 9,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 9,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 10,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 10,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 9,
+          "identity": "replay-worker",
+          "request_id": "req-2",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 11,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 11,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 9,
+          "started_event_id": 10,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 12,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 10,
+      "version": 0,
+      "task_id": 12,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskScheduledEventAttributes": {
+          "activity_id": "2",
+          "activity_type": {
+            "name": "RefundActivities::evaluate_eligibility_and_prepare_case"
+          },
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "header": null,
+          "input": null,
+          "schedule_to_close_timeout": null,
+          "schedule_to_start_timeout": null,
+          "start_to_close_timeout": "30.000000000s",
+          "heartbeat_timeout": null,
+          "workflow_task_completed_event_id": 11,
+          "retry_policy": null,
+          "use_workflow_build_id": false,
+          "priority": null,
+          "session_options": null
+        }
+      }
+    },
+    {
+      "event_id": 13,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 11,
+      "version": 0,
+      "task_id": 13,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskStartedEventAttributes": {
+          "scheduled_event_id": 12,
+          "identity": "replay-worker",
+          "request_id": "act-req-12",
+          "attempt": 1,
+          "last_failure": null,
+          "worker_version": null,
+          "build_id_redirect_counter": 0
+        }
+      }
+    },
+    {
+      "event_id": 14,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 12,
+      "version": 0,
+      "task_id": 14,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJjYXNlX2lkIjoiMDE5NDljZjgtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDEwIiwib3JkZXJfbm8iOiJPUkQtMjAyNi0wMDIiLCJyZXF1ZXN0ZWRfYW1vdW50Ijp7Im1pbm9yIjoxMjAwLCJjdXJyZW5jeSI6IlRXRCJ9LCJlbGlnaWJpbGl0eSI6eyJFbGlnaWJsZUF1dG9BcHByb3ZlIjp7InJpc2tfbGV2ZWwiOiJMT1ciLCJyZWFzb25zIjpbIndpdGhpbiBhdXRvLWFwcHJvdmUgdGhyZXNob2xkIl19fSwiYXBwcm92YWxfdGFza19pZCI6bnVsbCwiY3VzdG9tZXJfbWVzc2FnZSI6IuiHquWLleaguOWHhiJ9"
+              }
+            ]
+          },
+          "scheduled_event_id": 12,
+          "started_event_id": 13,
+          "identity": "replay-worker",
+          "worker_version": null
+        }
+      }
+    },
+    {
+      "event_id": 15,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 15,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 16,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 16,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 15,
+          "identity": "replay-worker",
+          "request_id": "req-3",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 17,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 17,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 15,
+          "started_event_id": 16,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 18,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 10,
+      "version": 0,
+      "task_id": 18,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskScheduledEventAttributes": {
+          "activity_id": "3",
+          "activity_type": {
+            "name": "RefundActivities::execute_refund_payment"
+          },
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "header": null,
+          "input": null,
+          "schedule_to_close_timeout": null,
+          "schedule_to_start_timeout": null,
+          "start_to_close_timeout": "30.000000000s",
+          "heartbeat_timeout": null,
+          "workflow_task_completed_event_id": 17,
+          "retry_policy": null,
+          "use_workflow_build_id": false,
+          "priority": null,
+          "session_options": null
+        }
+      }
+    },
+    {
+      "event_id": 19,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 11,
+      "version": 0,
+      "task_id": 19,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskStartedEventAttributes": {
+          "scheduled_event_id": 18,
+          "identity": "replay-worker",
+          "request_id": "act-req-18",
+          "attempt": 1,
+          "last_failure": null,
+          "worker_version": null,
+          "build_id_redirect_counter": 0
+        }
+      }
+    },
+    {
+      "event_id": 20,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 12,
+      "version": 0,
+      "task_id": 20,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJUaW1lb3V0VW5rbm93biI6eyJ0eF9pZCI6IjAxOTQ5Y2Y4LTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAyMCIsInByb3ZpZGVyX2lkZW1wb3RlbmN5X2tleSI6InJlZnVuZC1jYXNlLTAxOTQ5Y2Y4LTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDAxMCJ9fQ=="
+              }
+            ]
+          },
+          "scheduled_event_id": 18,
+          "started_event_id": 19,
+          "identity": "replay-worker",
+          "worker_version": null
+        }
+      }
+    },
+    {
+      "event_id": 21,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 21,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 22,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 22,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 21,
+          "identity": "replay-worker",
+          "request_id": "req-4",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 23,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 23,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 21,
+          "started_event_id": 22,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 24,
+      "event_time": "2023-11-14T22:13:20Z",
+      "event_type": 17,
+      "version": 0,
+      "task_id": 24,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "TimerStartedEventAttributes": {
+          "timer_id": "1",
+          "start_to_fire_timeout": "1.000000000s",
+          "workflow_task_completed_event_id": 23
+        }
+      }
+    },
+    {
+      "event_id": 25,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 18,
+      "version": 0,
+      "task_id": 25,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "TimerFiredEventAttributes": {
+          "timer_id": "1",
+          "started_event_id": 24
+        }
+      }
+    },
+    {
+      "event_id": 26,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 26,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 27,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 27,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 26,
+          "identity": "replay-worker",
+          "request_id": "req-5",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 28,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 28,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 26,
+          "started_event_id": 27,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 29,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 10,
+      "version": 0,
+      "task_id": 29,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskScheduledEventAttributes": {
+          "activity_id": "4",
+          "activity_type": {
+            "name": "RefundActivities::reconcile_refund_payment"
+          },
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "header": null,
+          "input": null,
+          "schedule_to_close_timeout": null,
+          "schedule_to_start_timeout": null,
+          "start_to_close_timeout": "30.000000000s",
+          "heartbeat_timeout": null,
+          "workflow_task_completed_event_id": 28,
+          "retry_policy": null,
+          "use_workflow_build_id": false,
+          "priority": null,
+          "session_options": null
+        }
+      }
+    },
+    {
+      "event_id": 30,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 11,
+      "version": 0,
+      "task_id": 30,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskStartedEventAttributes": {
+          "scheduled_event_id": 29,
+          "identity": "replay-worker",
+          "request_id": "act-req-29",
+          "attempt": 1,
+          "last_failure": null,
+          "worker_version": null,
+          "build_id_redirect_counter": 0
+        }
+      }
+    },
+    {
+      "event_id": 31,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 12,
+      "version": 0,
+      "task_id": 31,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJDb25maXJtZWRTdWNjZWVkZWQiOnsicHJvdmlkZXJfdHhfaWQiOiJwZ3ctZ29sZGVuLXJlY29uY2lsZWQtMSJ9fQ=="
+              }
+            ]
+          },
+          "scheduled_event_id": 29,
+          "started_event_id": 30,
+          "identity": "replay-worker",
+          "worker_version": null
+        }
+      }
+    },
+    {
+      "event_id": 32,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 32,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 33,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 33,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 32,
+          "identity": "replay-worker",
+          "request_id": "req-6",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 34,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 34,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 32,
+          "started_event_id": 33,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 35,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 10,
+      "version": 0,
+      "task_id": 35,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskScheduledEventAttributes": {
+          "activity_id": "5",
+          "activity_type": {
+            "name": "RefundActivities::notify_line_customer"
+          },
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "header": null,
+          "input": null,
+          "schedule_to_close_timeout": null,
+          "schedule_to_start_timeout": null,
+          "start_to_close_timeout": "15.000000000s",
+          "heartbeat_timeout": null,
+          "workflow_task_completed_event_id": 34,
+          "retry_policy": null,
+          "use_workflow_build_id": false,
+          "priority": null,
+          "session_options": null
+        }
+      }
+    },
+    {
+      "event_id": 36,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 11,
+      "version": 0,
+      "task_id": 36,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskStartedEventAttributes": {
+          "scheduled_event_id": 35,
+          "identity": "replay-worker",
+          "request_id": "act-req-35",
+          "attempt": 1,
+          "last_failure": null,
+          "worker_version": null,
+          "build_id_redirect_counter": 0
+        }
+      }
+    },
+    {
+      "event_id": 37,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 12,
+      "version": 0,
+      "task_id": 37,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "ActivityTaskCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "bnVsbA=="
+              }
+            ]
+          },
+          "scheduled_event_id": 35,
+          "started_event_id": 36,
+          "identity": "replay-worker",
+          "worker_version": null
+        }
+      }
+    },
+    {
+      "event_id": 38,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 5,
+      "version": 0,
+      "task_id": 38,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskScheduledEventAttributes": {
+          "task_queue": {
+            "name": "ReplayTaskQueue",
+            "kind": 0,
+            "normal_name": ""
+          },
+          "start_to_close_timeout": "10.000000000s",
+          "attempt": 1
+        }
+      }
+    },
+    {
+      "event_id": 39,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 6,
+      "version": 0,
+      "task_id": 39,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskStartedEventAttributes": {
+          "scheduled_event_id": 38,
+          "identity": "replay-worker",
+          "request_id": "req-7",
+          "suggest_continue_as_new": false,
+          "suggest_continue_as_new_reasons": [],
+          "target_worker_deployment_version_changed": false,
+          "history_size_bytes": 0,
+          "worker_version": null,
+          "build_id_redirect_counter": 0,
+          "session_info": null
+        }
+      }
+    },
+    {
+      "event_id": 40,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 7,
+      "version": 0,
+      "task_id": 40,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowTaskCompletedEventAttributes": {
+          "scheduled_event_id": 38,
+          "started_event_id": 39,
+          "identity": "replay-worker",
+          "binary_checksum": "",
+          "worker_version": null,
+          "sdk_metadata": {
+            "coreUsedFlags": [
+              1,
+              2,
+              3
+            ]
+          },
+          "metering_metadata": null,
+          "deployment": null,
+          "versioning_behavior": 0,
+          "worker_deployment_version": "",
+          "worker_deployment_name": "",
+          "deployment_version": null
+        }
+      }
+    },
+    {
+      "event_id": 41,
+      "event_time": "2023-11-14T22:13:21Z",
+      "event_type": 2,
+      "version": 0,
+      "task_id": 41,
+      "worker_may_ignore": false,
+      "user_metadata": null,
+      "links": [],
+      "principal": null,
+      "event_group_markers": [],
+      "attributes": {
+        "WorkflowExecutionCompletedEventAttributes": {
+          "result": {
+            "payloads": [
+              {
+                "metadata": {
+                  "encoding": "anNvbi9wbGFpbg=="
+                },
+                "data": "eyJmaW5hbF9zdGF0dXMiOiJSRUZVTkRFRCIsImNhc2VfaWQiOiIwMTk0OWNmOC0wMDAwLTcwMDAtODAwMC0wMDAwMDAwMDAwMTAiLCJvcmRlcl9ubyI6Ik9SRC0yMDI2LTAwMiIsInByb3ZpZGVyX3R4X2lkIjoicGd3LWdvbGRlbi1yZWNvbmNpbGVkLTEiLCJzdW1tYXJ5IjoiY29uZmlybWVkIHN1Y2NlZWRlZCB2aWEgcmVjb25jaWxpYXRpb24ifQ=="
+              }
+            ]
+          },
+          "workflow_task_completed_event_id": 40,
+          "new_execution_run_id": ""
+        }
+      }
+    }
+  ]
+}

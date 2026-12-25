@@ -288,6 +288,33 @@ async fn line_webhook_routes_concurrent_orders_and_replays_exact_workflow_id() {
     assert_eq!(body_followup["deduplicated"], false);
 }
 
+fn minimal_png(idat_payload: &[u8]) -> Vec<u8> {
+    let mut out = b"\x89PNG\r\n\x1A\n".to_vec();
+    for (chunk_type, data) in [
+        (b"IHDR", &[0u8; 13][..]),
+        (b"IDAT", idat_payload),
+        (b"IEND", &[][..]),
+    ] {
+        let len = u32::try_from(data.len()).unwrap_or(0);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(chunk_type);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&[0u8; 4]);
+    }
+    out
+}
+
+fn jpeg_with_exif_gps() -> Vec<u8> {
+    let mut jpeg = vec![0xFF, 0xD8];
+    let exif = b"Exif\0\0GPS:25.0330,121.5654";
+    let len = u16::try_from(exif.len() + 2).unwrap_or(0);
+    jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    jpeg.extend_from_slice(&len.to_be_bytes());
+    jpeg.extend_from_slice(exif);
+    jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x04, 0x01, 0x02, 0xAA, 0xBB, 0xFF, 0xD9]);
+    jpeg
+}
+
 #[tokio::test]
 async fn line_image_evidence_webhook_stores_validates_and_serves_to_reviewers() {
     let (ctx, router) = setup_app(true).unwrap();
@@ -315,7 +342,7 @@ async fn line_image_evidence_webhook_stores_validates_and_serves_to_reviewers() 
         .await
         .unwrap();
 
-    let png_bytes = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    let png_bytes = minimal_png(&[1, 2, 3, 4]);
     let expected_sha = infrastructure::sha256_hex(&png_bytes);
     ctx.line_content_fetcher
         .insert_content("msg-img-001", "image/png", png_bytes.clone());
@@ -502,7 +529,7 @@ async fn line_simulator_image_endpoint_and_case_attachment_isolation() {
         .await
         .unwrap();
 
-    let png_b64 = BASE64_STANDARD.encode(b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01");
+    let png_b64 = BASE64_STANDARD.encode(minimal_png(&[1, 2, 3, 4]));
     let sim_body = json!({
         "customer_line_id": "U-DEMO-CUSTOMER",
         "content_type": "image/png",
@@ -624,8 +651,7 @@ async fn simulator_image_route_allows_large_png_while_text_route_keeps_256k_limi
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 
     let (_ctx, router) = setup_app(true).unwrap();
-    let mut large_png = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
-    large_png.resize(300 * 1024, 0u8);
+    let large_png = minimal_png(&vec![0u8; 300 * 1024]);
     let large_b64 = BASE64_STANDARD.encode(&large_png);
 
     let (img_st, img_body, _) = send_json(
@@ -843,4 +869,53 @@ async fn line_webhook_routes_fake_order_no_to_active_workflow_instead_of_spawnin
         ctx.workflow_dispatcher.line_messages()[0].workflow_id,
         "refund-U-ATTACKER-active"
     );
+}
+
+#[tokio::test]
+async fn simulator_image_upload_strips_jpeg_exif_before_storage_and_audits() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+    use domain::{AttachmentStorage, AuditLogRepository};
+
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let dirty_jpeg = jpeg_with_exif_gps();
+    assert!(dirty_jpeg.windows(3).any(|w| w == b"GPS"));
+    let dirty_b64 = BASE64_STANDARD.encode(&dirty_jpeg);
+
+    let (st, body, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send-image",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-DEMO-CUSTOMER",
+            "content_type": "image/jpeg",
+            "content_base64": dirty_b64,
+            "event_id": "evt-sim-exif-1",
+            "message_id": "msg-sim-exif-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(st, StatusCode::OK);
+    let att_id = uuid::Uuid::parse_str(body["attachment_id"].as_str().unwrap()).unwrap();
+    let att = ctx.attachments.find_by_id(att_id).await.unwrap().unwrap();
+    let stored = ctx
+        .attachment_storage
+        .get(&att.storage_key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!stored.windows(3).any(|w| w == b"GPS"));
+    assert!(stored.len() < dirty_jpeg.len());
+
+    let logs = ctx
+        .audit_logs
+        .list_by_entity("case_attachment", &att.id.to_string())
+        .await
+        .unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].payload_json["metadata_stripped"], true);
 }

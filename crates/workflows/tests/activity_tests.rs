@@ -1030,7 +1030,17 @@ async fn worker_reconcile_rejects_gateway_amount_mismatch() {
 #[tokio::test]
 async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
     let harness = common::setup_harness().await.unwrap();
-    let png_bytes = b"\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR\x00\x00\x00\x01".to_vec();
+    let mut png_bytes = b"\x89PNG\r\n\x1A\n".to_vec();
+    for (chunk_type, data) in [
+        (b"IHDR", &[0u8; 13][..]),
+        (b"IDAT", &[1u8, 2, 3, 4][..]),
+        (b"IEND", &[][..]),
+    ] {
+        png_bytes.extend_from_slice(&u32::try_from(data.len()).unwrap().to_be_bytes());
+        png_bytes.extend_from_slice(chunk_type);
+        png_bytes.extend_from_slice(data);
+        png_bytes.extend_from_slice(&[0u8; 4]);
+    }
     harness
         .line_content_fetcher
         .insert_content("msg-act-img-ok", "image/png", png_bytes.clone());

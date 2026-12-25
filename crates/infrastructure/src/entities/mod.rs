@@ -2,6 +2,7 @@
 
 pub mod approval_tasks;
 pub mod audit_logs;
+pub mod audit_verify_checkpoints;
 pub mod case_attachments;
 pub mod idempotency_keys;
 pub mod notification_outbox;
