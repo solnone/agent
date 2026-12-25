@@ -3,6 +3,11 @@ let currentUserRole = "";
 let activeObjectUrls = [];
 let activeInspectSeq = 0;
 let activeOrderLoadSeq = 0;
+let activeApprovalsSeq = 0;
+let activeCasesSeq = 0;
+let activeNotificationsSeq = 0;
+let activeUsersSeq = 0;
+let authGeneration = 0;
 let activeDetailTaskId = "";
 
 export const getJwtToken = () => jwtToken;
@@ -13,6 +18,18 @@ export const setJwtToken = (token) => {
 export const getCurrentUserRole = () => currentUserRole;
 export const setCurrentUserRole = (role) => {
   currentUserRole = role || "";
+};
+
+export const getAuthGeneration = () => authGeneration;
+export const bumpAuthGeneration = () => {
+  authGeneration += 1;
+  activeInspectSeq += 1;
+  activeOrderLoadSeq += 1;
+  activeApprovalsSeq += 1;
+  activeCasesSeq += 1;
+  activeNotificationsSeq += 1;
+  activeUsersSeq += 1;
+  return authGeneration;
 };
 
 export const nextInspectSeq = () => {
@@ -26,6 +43,30 @@ export const nextOrderLoadSeq = () => {
   return activeOrderLoadSeq;
 };
 export const isCurrentOrderLoadSeq = (seq) => seq === activeOrderLoadSeq;
+
+export const nextApprovalsSeq = () => {
+  activeApprovalsSeq += 1;
+  return activeApprovalsSeq;
+};
+export const isCurrentApprovalsSeq = (seq) => seq === activeApprovalsSeq;
+
+export const nextCasesSeq = () => {
+  activeCasesSeq += 1;
+  return activeCasesSeq;
+};
+export const isCurrentCasesSeq = (seq) => seq === activeCasesSeq;
+
+export const nextNotificationsSeq = () => {
+  activeNotificationsSeq += 1;
+  return activeNotificationsSeq;
+};
+export const isCurrentNotificationsSeq = (seq) => seq === activeNotificationsSeq;
+
+export const nextUsersSeq = () => {
+  activeUsersSeq += 1;
+  return activeUsersSeq;
+};
+export const isCurrentUsersSeq = (seq) => seq === activeUsersSeq;
 
 export const getActiveDetailTaskId = () => activeDetailTaskId;
 export const setActiveDetailTaskId = (taskId) => {
@@ -64,3 +105,14 @@ export const canReadApprovals = (role) =>
   role === "FINANCE_APPROVER" ||
   role === "AUDITOR" ||
   role === "ADMIN";
+
+export function canDecideTask(userRole, requiredRole) {
+  if (userRole === "ADMIN") return true;
+  if (userRole === "FINANCE_APPROVER") {
+    return requiredRole === "FINANCE_APPROVER" || requiredRole === "REFUND_REVIEWER";
+  }
+  if (userRole === "REFUND_REVIEWER") {
+    return requiredRole === "REFUND_REVIEWER";
+  }
+  return false;
+}

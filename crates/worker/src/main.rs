@@ -2,23 +2,26 @@
 
 mod probes;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
     AppConfig, AuditChainMonitor, CoreInfrastructure, NotificationOutboxService, connect_database,
-    init_telemetry, wait_for_shutdown_signal,
+    init_telemetry, install_prometheus_recorder, wait_for_shutdown_signal,
 };
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::PrometheusHandle;
 use migration::run_locked_migrations;
 use sea_orm::DatabaseConnection;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tokio::{net::TcpListener, sync::watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
 use probes::{PgReadinessProbe, WorkerProbeState, build_worker_probe_router};
@@ -34,11 +37,26 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("failed to initialize worker telemetry")?;
 
-    let metrics_handle = PrometheusBuilder::new()
-        .install_recorder()
+    let metrics_handle = install_prometheus_recorder()
         .context("failed to install worker Prometheus metrics recorder")?;
 
     let (db, activities) = init_activities(&config).await?;
+
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())
+        .context("failed to initialize Temporal worker runtime")?;
+    let client = connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
+        .await
+        .context("failed to connect worker to Temporal")?;
+
+    let worker_options = WorkerOptions::new(&config.temporal_task_queue)
+        .graceful_shutdown_period(Duration::from_secs(25))
+        .register_workflow::<RefundWorkflow>()
+        .context("failed to register RefundWorkflow")?
+        .register_activities(activities.clone())
+        .build();
+
+    let mut worker = Worker::new(&runtime, client, worker_options)
+        .context("failed to create Temporal Worker")?;
 
     let ready = Arc::new(AtomicBool::new(false));
     let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
@@ -53,21 +71,6 @@ async fn main() -> anyhow::Result<()> {
         probe_shutdown_rx,
     )
     .await?;
-
-    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())
-        .context("failed to initialize Temporal worker runtime")?;
-    let client = connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
-        .await
-        .context("failed to connect worker to Temporal")?;
-
-    let worker_options = WorkerOptions::new(&config.temporal_task_queue)
-        .register_workflow::<RefundWorkflow>()
-        .context("failed to register RefundWorkflow")?
-        .register_activities(activities)
-        .build();
-
-    let mut worker = Worker::new(&runtime, client, worker_options)
-        .context("failed to create Temporal Worker")?;
 
     let shutdown = worker.shutdown_handle();
     let ready_for_signal = Arc::clone(&ready);
@@ -105,14 +108,27 @@ async fn main() -> anyhow::Result<()> {
 
     ready.store(false, Ordering::Release);
     let _ = probe_shutdown_tx.send(true);
-    if let Some(handle) = relay_task {
-        let _ = handle.await;
+    let shutdown_timeout = Duration::from_secs(10);
+    if let Some(handle) = relay_task
+        && tokio::time::timeout(shutdown_timeout, handle)
+            .await
+            .is_err()
+    {
+        warn!("notification outbox relay task did not shut down within 10s");
     }
-    if let Some(handle) = audit_monitor_task {
-        let _ = handle.await;
+    if let Some(handle) = audit_monitor_task
+        && tokio::time::timeout(shutdown_timeout, handle)
+            .await
+            .is_err()
+    {
+        warn!("audit chain monitor task did not shut down within 10s");
     }
-    if let Some(handle) = probe_task {
-        let _ = handle.await;
+    if let Some(handle) = probe_task
+        && tokio::time::timeout(shutdown_timeout, handle)
+            .await
+            .is_err()
+    {
+        warn!("worker probe HTTP server task did not shut down within 10s");
     }
 
     run_res?;

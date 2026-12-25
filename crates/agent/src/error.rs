@@ -22,6 +22,13 @@ pub enum AgentError {
         detail: String,
     },
 
+    /// Upstream LLM provider rejected authentication or authorization (HTTP 401/403).
+    #[error("LLM authentication error ({provider}): {detail}")]
+    Authentication {
+        provider: &'static str,
+        detail: String,
+    },
+
     /// Read-only tool execution failed.
     #[error("tool execution error: {0}")]
     ToolExecution(String),

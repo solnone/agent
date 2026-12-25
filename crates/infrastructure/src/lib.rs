@@ -14,6 +14,7 @@ pub(crate) mod entities;
 pub mod idempotency;
 pub mod in_memory;
 pub mod line;
+pub mod metrics_exporter;
 pub mod notification_outbox;
 pub mod payment_gateway;
 pub mod rate_limit;
@@ -32,11 +33,12 @@ pub use attachment_ingestion::{
 };
 pub use audit::{
     AuditHashInput, AuditVerifyReport, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS,
-    MIN_AUDIT_HMAC_KEY_LEN, PgAuditLogRepository, canonicalize_json, compute_audit_shard_id,
-    compute_entry_hash, compute_entry_hash_for_shard, compute_entry_hash_for_shard_with_key,
-    redact_pii, verify_audit_chain, verify_audit_chain_from, verify_audit_chain_from_with_key,
-    verify_audit_chain_with_key, verify_audit_log_stream, verify_audit_log_stream_with_key,
-    verify_audit_log_window_with_key,
+    MIN_AUDIT_HMAC_KEY_LEN, PgAuditLogRepository, ShardVerifyState, canonicalize_json,
+    compute_audit_shard_id, compute_entry_hash, compute_entry_hash_for_shard,
+    compute_entry_hash_for_shard_with_key, redact_pii, verify_audit_chain, verify_audit_chain_from,
+    verify_audit_chain_from_with_key, verify_audit_chain_with_key, verify_audit_log_stream,
+    verify_audit_log_stream_with_key, verify_audit_log_window_with_key,
+    verify_audit_shards_incremental,
 };
 pub use audit_monitor::{AuditChainMonitor, AuditMonitorCycleOutcome};
 pub use audit_pii::redact_pii_string;
@@ -77,6 +79,10 @@ pub use line::{
     HttpLineContentFetcher, HttpLineNotifier, MockLineContentFetcher, MockLineNotifier,
     RecordedLineMessage, build_line_content_fetcher, build_line_notifier,
 };
+pub use metrics_exporter::{
+    DURATION_HISTOGRAM_BUCKETS, LLM_TOKEN_HISTOGRAM_BUCKETS, build_prometheus_builder,
+    install_prometheus_recorder,
+};
 pub use notification_outbox::{
     DeliveryAttemptResult, NotificationOutboxService, OutboxBatchSummary,
     compute_retry_backoff_secs, line_retry_key_for_notification,
@@ -87,8 +93,8 @@ pub use payment_gateway::{
 pub use rate_limit::{InMemoryRateLimitStore, PgRateLimitStore};
 pub use readiness::{PgReadinessProbe, ReadinessProbe, StubReadinessProbe};
 pub use refund_execution::{
-    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
-    RefundExecutionError, RefundExecutionService,
+    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileCaseLatestCommand, ReconcileRefundCommand,
+    ReconcileRefundOutcome, RefundExecutionError, RefundExecutionService,
 };
 pub use repositories::{
     PgApprovalTaskRepository, PgCaseAttachmentRepository, PgNotificationOutboxRepository,

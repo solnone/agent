@@ -27,8 +27,8 @@ use crate::{
         EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput,
         ExecuteRefundActivityOutput, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
         IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput, NotifyOutboxMeta,
-        ReconcileRefundActivityInput, ReconcileRefundActivityOutput, RefundWorkflowInput,
-        RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
+        ReconcileCasePaymentInput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+        RefundWorkflowInput, RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
     },
 };
 
@@ -43,6 +43,15 @@ const MAX_CONSECUTIVE_LLM_FAILURES: u32 = 3;
 const LLM_TEMPORARY_UNAVAILABLE_REPLY: &str = "目前 AI 客服系統較為忙碌，暫時無法處理您的訊息，請稍候片刻再重新傳送一次，我們將盡快為您協助。";
 const LLM_CONSECUTIVE_FAILURE_EXPIRE_REPLY: &str = "目前 AI 客服系統持續忙碌中，本次退款諮詢暫時關閉；請稍後重新傳送訊息發起新案件，或聯繫人工客服協助。";
 const MAX_PENDING_MESSAGES: usize = 32;
+const MAX_WORKFLOW_HISTORY_TURNS: usize = 40;
+
+fn push_history_turn(history: &mut Vec<ConversationTurn>, turn: ConversationTurn) {
+    history.push(turn);
+    if history.len() > MAX_WORKFLOW_HISTORY_TURNS {
+        let excess = history.len() - MAX_WORKFLOW_HISTORY_TURNS;
+        history.drain(0..excess);
+    }
+}
 
 /// Durable refund lifecycle workflow for one customer refund request.
 #[workflow]
@@ -273,19 +282,26 @@ async fn handle_human_review_step(
             ))
         }
         HumanStepOutcome::RequestInfo(note) => {
-            let prompt = note.unwrap_or_else(|| {
+            let raw_prompt = note.unwrap_or_else(|| {
                 "審核專員請您補充說明退款原因或商品狀況，請直接回覆訊息。".to_owned()
             });
+            let prompt = domain::redact_pii_string(&raw_prompt);
             let next_round = ctx.state_mut(|s| {
                 s.approval_task_id = None;
                 s.sla_escalated = false;
                 s.clarification_turns = 0;
                 s.consecutive_llm_failures = 0;
                 s.request_info_rounds += 1;
-                s.history.push(ConversationTurn {
-                    role: TurnRole::Assistant,
-                    text: prompt.clone(),
-                });
+                // Drop stale messages queued during human review so they cannot be treated
+                // as answers to the reviewer's prompt or prematurely exhaust clarification_turns.
+                s.pending_messages.clear();
+                push_history_turn(
+                    &mut s.history,
+                    ConversationTurn {
+                        role: TurnRole::Assistant,
+                        text: prompt.clone(),
+                    },
+                );
                 s.request_info_rounds
             });
             let _ = notify_case_milestone(
@@ -341,10 +357,13 @@ fn record_llm_analysis_failure(state: &mut RefundWorkflow) -> LlmFailureDisposit
         LlmFailureDisposition::ExpireSession
     } else {
         state.phase = RefundCaseStatus::WaitingCustomerInfo;
-        state.history.push(ConversationTurn {
-            role: TurnRole::Assistant,
-            text: LLM_TEMPORARY_UNAVAILABLE_REPLY.to_owned(),
-        });
+        push_history_turn(
+            &mut state.history,
+            ConversationTurn {
+                role: TurnRole::Assistant,
+                text: LLM_TEMPORARY_UNAVAILABLE_REPLY.to_owned(),
+            },
+        );
         LlmFailureDisposition::RetryLater
     }
 }
@@ -485,10 +504,13 @@ async fn collect_and_analyze_intent(
                 history: s.history.clone(),
                 latest_message: sanitized_text.clone(),
             };
-            s.history.push(ConversationTurn {
-                role: TurnRole::Customer,
-                text: sanitized_text,
-            });
+            push_history_turn(
+                &mut s.history,
+                ConversationTurn {
+                    role: TurnRole::Customer,
+                    text: sanitized_text,
+                },
+            );
             input
         });
 
@@ -520,10 +542,13 @@ async fn collect_and_analyze_intent(
             | RefundIntentDecision::OutOfScope { reply_text } => {
                 ctx.state_mut(|s| {
                     s.phase = RefundCaseStatus::WaitingCustomerInfo;
-                    s.history.push(ConversationTurn {
-                        role: TurnRole::Assistant,
-                        text: reply_text.clone(),
-                    });
+                    push_history_turn(
+                        &mut s.history,
+                        ConversationTurn {
+                            role: TurnRole::Assistant,
+                            text: reply_text.clone(),
+                        },
+                    );
                 });
                 let _ = notify_customer_best_effort(ctx, &reply_text).await?;
             }
@@ -566,10 +591,14 @@ async fn resolve_signal_message_text(
             );
             ctx.state_mut(|s| {
                 s.phase = RefundCaseStatus::WaitingCustomerInfo;
-                s.history.push(ConversationTurn {
-                    role: TurnRole::Assistant,
-                    text: reply.clone(),
-                });
+                s.clarification_turns = s.clarification_turns.saturating_add(1);
+                push_history_turn(
+                    &mut s.history,
+                    ConversationTurn {
+                        role: TurnRole::Assistant,
+                        text: reply.clone(),
+                    },
+                );
             });
             let _ = notify_customer_best_effort(ctx, &reply).await?;
             Ok(None)
@@ -617,6 +646,9 @@ async fn evaluate_case(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     ready: &ReadyIntent,
 ) -> WorkflowResult<EvaluateCaseOutput> {
+    let evaluated_at = ctx
+        .workflow_time()
+        .map(chrono::DateTime::<chrono::Utc>::from);
     let input = ctx.state(|s| EvaluateCaseInput {
         workflow_id: s.workflow_id.clone(),
         run_id: s.run_id.clone(),
@@ -628,6 +660,7 @@ async fn evaluate_case(
         reason: ready.reason.clone(),
         customer_summary: ready.customer_summary.clone(),
         approval_sla_secs: s.timings.approval_sla_secs,
+        evaluated_at,
     });
 
     let eval = ctx
@@ -698,7 +731,17 @@ async fn wait_and_apply_human_decision(
             })
             .await?;
         if !decided_after_escalation {
-            return Ok(HumanStepOutcome::EscalationTimedOut);
+            let timed_out = ctx.state_mut(|s| {
+                if s.pending_decision.is_some() {
+                    return false;
+                }
+                s.phase = RefundCaseStatus::FailedManualReview;
+                s.approval_task_id = None;
+                true
+            });
+            if timed_out {
+                return Ok(HumanStepOutcome::EscalationTimedOut);
+            }
         }
     }
 
@@ -759,7 +802,9 @@ async fn execute_and_reconcile_refund(
     let provider_idempotency_key = canonical_provider_idempotency_key(eval.case_id);
     let timings = ctx.state(|s| s.timings.clone());
 
-    for _attempt in 0..timings.max_payment_attempts.max(1) {
+    let max_attempts = timings.max_payment_attempts.max(1);
+    for attempt in 0..max_attempts {
+        let is_final_attempt = attempt + 1 >= max_attempts;
         let exec_res =
             match run_single_payment_attempt(ctx, eval, reason, &provider_idempotency_key).await {
                 Ok(res) => res,
@@ -769,11 +814,7 @@ async fn execute_and_reconcile_refund(
                 Err(err) => {
                     let failure_reason =
                         format!("refund payment activity failed after retries: {err}");
-                    let msg = notification_templates::refund_payment_retry_exhausted_message(
-                        &eval.order_no,
-                    );
-                    return escalate_refund_to_manual_review(ctx, eval, &failure_reason, &msg)
-                        .await;
+                    return reconcile_before_manual_review(ctx, eval, &failure_reason).await;
                 }
             };
 
@@ -813,7 +854,9 @@ async fn execute_and_reconcile_refund(
                 .await;
             }
             ExecuteRefundActivityOutput::TimeoutUnknown { tx_id, .. } => {
-                if let Some(done) = reconcile_after_timeout(ctx, eval, tx_id, &timings).await? {
+                if let Some(done) =
+                    reconcile_after_timeout(ctx, eval, tx_id, &timings, is_final_attempt).await?
+                {
                     return Ok(done);
                 }
             }
@@ -869,11 +912,81 @@ async fn escalate_refund_to_manual_review(
     .await
 }
 
+async fn reconcile_before_manual_review(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    eval: &EvaluateCaseOutput,
+    failure_reason: &str,
+) -> WorkflowResult<RefundWorkflowOutput> {
+    let rec_input = ctx.state(|s| ReconcileCasePaymentInput {
+        workflow_id: s.workflow_id.clone(),
+        trace_id: s.trace_id.clone(),
+        case_id: eval.case_id,
+        order_no: eval.order_no.clone(),
+    });
+    let rec_opt = match ctx
+        .execute_activity(
+            RefundActivities::reconcile_case_payment_on_exhaustion,
+            rec_input,
+            standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(err @ ActivityExecutionError::Cancelled(_)) => return Err(err.into()),
+        Err(_) => None,
+    };
+    if let Some(rec) = rec_opt {
+        match rec {
+            ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
+                let msg = notification_templates::refund_reconcile_succeeded_message(
+                    &eval.order_no,
+                    &provider_tx_id,
+                );
+                return finish_with_notification(
+                    ctx,
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::Refunded,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: Some(provider_tx_id),
+                        customer_message: &msg,
+                        summary: "confirmed succeeded via post-exhaustion reconciliation"
+                            .to_owned(),
+                    },
+                )
+                .await;
+            }
+            ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
+                let msg = notification_templates::refund_reconcile_failed_message(
+                    &eval.order_no,
+                    &reason,
+                );
+                return finish_with_notification(
+                    ctx,
+                    WorkflowCompletion {
+                        phase: RefundCaseStatus::FailedManualReview,
+                        case_id: Some(eval.case_id),
+                        order_no: Some(eval.order_no.clone()),
+                        provider_tx_id: None,
+                        customer_message: &msg,
+                        summary: reason,
+                    },
+                )
+                .await;
+            }
+            ReconcileRefundActivityOutput::NotFoundSafeToRetry => {}
+        }
+    }
+    let msg = notification_templates::refund_payment_retry_exhausted_message(&eval.order_no);
+    escalate_refund_to_manual_review(ctx, eval, failure_reason, &msg).await
+}
+
 async fn reconcile_after_timeout(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     eval: &EvaluateCaseOutput,
     tx_id: Uuid,
     timings: &RefundWorkflowTimings,
+    fail_on_not_found: bool,
 ) -> WorkflowResult<Option<RefundWorkflowOutput>> {
     let rec_input = ctx.state_mut(|s| {
         s.phase = RefundCaseStatus::Reconciling;
@@ -884,6 +997,7 @@ async fn reconcile_after_timeout(
             case_id: eval.case_id,
             order_no: eval.order_no.clone(),
             tx_id,
+            fail_on_not_found,
         }
     });
 

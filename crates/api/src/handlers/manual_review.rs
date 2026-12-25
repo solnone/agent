@@ -20,7 +20,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ErrorEnvelope},
     handlers::{
         cases_audit::RefundCaseDto,
         common::{MANUAL_RESOLUTION_ROLES, load_case},
@@ -141,15 +141,19 @@ fn format_resolution_message(
 #[utoipa::path(
     post,
     path = "/api/v1/cases/{case_id}/manual-resolution",
-    params(("case_id" = Uuid, Path, description = "Refund case ID")),
+    params(
+        ("case_id" = Uuid, Path, description = "Refund case ID"),
+        ("Idempotency-Key" = String, Header, description = "Client idempotency key"),
+    ),
     request_body = ManualResolveCaseRequest,
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Manual resolution applied", body = ManualResolveCaseResponse),
-        (status = 400, description = "Missing Idempotency-Key or invalid request"),
-        (status = 403, description = "Forbidden role or Maker-Checker violation"),
-        (status = 404, description = "Case not found"),
-        (status = 409, description = "Case not in FAILED_MANUAL_REVIEW, already settled, or has an unresolved/succeeded gateway transaction")
+        (status = 400, description = "Missing Idempotency-Key or invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden role or Maker-Checker violation", body = ErrorEnvelope),
+        (status = 404, description = "Case not found", body = ErrorEnvelope),
+        (status = 409, description = "Case not in FAILED_MANUAL_REVIEW, already settled, or has an unresolved/succeeded gateway transaction", body = ErrorEnvelope)
     )
 )]
 pub async fn resolve_manual_review_case(

@@ -12,6 +12,8 @@ import {
   canRetryNotifications,
   getCurrentUserRole,
   getJwtToken,
+  isCurrentNotificationsSeq,
+  nextNotificationsSeq,
 } from "./state.js";
 
 const notificationsPager = createPagerState();
@@ -85,9 +87,11 @@ export async function loadNotifications() {
   params.set("limit", String(fetchLimit));
   params.set("offset", String(offset));
 
+  const seq = nextNotificationsSeq();
   const { ok, data } = await fetchJson(`/api/v1/notifications?${params.toString()}`, {
     headers: authHeaders(),
   });
+  if (!isCurrentNotificationsSeq(seq)) return;
   if (!ok || !Array.isArray(data)) {
     out(data);
     currentPageNotifications = [];
@@ -190,6 +194,7 @@ export async function batchRetryVisibleNotifications() {
 
   try {
     for (const item of targets) {
+      if (!getJwtToken()) break;
       const { ok, status, data } = await fetchJson(
         `/api/v1/notifications/${encodeURIComponent(item.id)}/retry`,
         {

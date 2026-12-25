@@ -24,6 +24,7 @@ jobs:
   check-llm-models:
     name: Verify Configured LLM Models
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     env:
       LLM_PROVIDER: ${{ vars.LLM_PROVIDER }}
       LLM_FALLBACK_PROVIDER: ${{ vars.LLM_FALLBACK_PROVIDER }}

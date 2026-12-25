@@ -11,10 +11,10 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use domain::{
-    ApprovalTask, ApprovalTaskRepository, CaseAttachmentRepository, CreateRefundCase, Currency,
-    DomainError, GatewayRefundRequest, Money, OrderRepository, OrderStatus, PaymentGateway,
-    RefundCase, RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository,
-    RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
+    ApprovalTask, ApprovalTaskRepository, AuditLogRepository, CaseAttachmentRepository,
+    CreateRefundCase, Currency, DomainError, GatewayRefundRequest, Money, OrderRepository,
+    OrderStatus, PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus,
+    RefundTransactionRepository, RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
 };
 use infrastructure::{FaultMode, PasswordService, compute_line_signature, seed_demo_data};
 use secrecy::SecretString;
@@ -993,4 +993,96 @@ async fn manual_resolution_blocks_non_manual_status_succeeded_tx_and_checks_ui()
     assert!(html.contains("manualReviewCard"));
     assert!(html.contains("caseTransactions"));
     assert!(html.contains("caseNotifications"));
+}
+
+#[tokio::test]
+async fn admin_refund_execution_enforces_maker_checker_and_records_human_actor() {
+    let (ctx, router) = setup_app(true).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let admin_user = ctx
+        .users
+        .find_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    let order = ctx
+        .orders
+        .find_by_order_no("ORD-2026-002")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Case initiated by the same ADMIN must be rejected by Maker-Checker.
+    let self_case = ctx
+        .cases
+        .create(CreateRefundCase {
+            case_no: "CASE-SELF-1".to_owned(),
+            order_id: Some(order.id),
+            workflow_id: "wf-self-1".to_owned(),
+            customer_line_id: order.customer_line_id.clone(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("self test".to_owned()),
+            status: RefundCaseStatus::PendingHumanApproval,
+            risk_level: RiskLevel::High,
+            initiator_user_id: Some(admin_user.id),
+        })
+        .await
+        .unwrap();
+
+    let (mc_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&admin_tok),
+        &[("idempotency-key", "mc-block-1")],
+        Some(json!({
+            "case_id": self_case.id,
+            "order_no": "ORD-2026-002",
+            "amount_minor": 500,
+            "currency": "TWD",
+            "reason": "self test"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mc_st, StatusCode::FORBIDDEN);
+
+    // Case initiated by someone else succeeds and attributes the human ADMIN user ID in audit logs.
+    let other_case =
+        create_test_refund_case(&ctx, "CASE-ADMIN-OK", "wf-admin-ok", Some(order.id), 500)
+            .await
+            .unwrap();
+    let (ok_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&admin_tok),
+        &[("idempotency-key", "admin-exec-1")],
+        Some(json!({
+            "case_id": other_case.id,
+            "order_no": "ORD-2026-002",
+            "amount_minor": 500,
+            "currency": "TWD",
+            "reason": "admin approved"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ok_st, StatusCode::OK);
+
+    let logs = ctx
+        .audit_logs
+        .list_by_entity("refund_case", &other_case.id.to_string())
+        .await
+        .unwrap();
+    let exec_log = logs
+        .iter()
+        .find(|e| e.action == "REFUND_EXECUTED_SUCCEEDED")
+        .unwrap();
+    assert_eq!(exec_log.actor_type, domain::ActorType::Human);
+    assert_eq!(exec_log.actor_id, admin_user.id.to_string());
 }

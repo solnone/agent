@@ -79,6 +79,7 @@ impl AttachmentIngestionService {
             .put(&storage_key, canonical_mime, cmd.downloaded.bytes)
             .await?;
 
+        let storage_key_cleanup = storage_key.clone();
         let attachment = match self
             .attachments
             .create(CreateCaseAttachment {
@@ -95,6 +96,13 @@ impl AttachmentIngestionService {
         {
             Ok(created) => created,
             Err(DomainError::Conflict(_)) => {
+                if let Err(del_err) = self.storage.delete(&storage_key_cleanup).await {
+                    warn!(
+                        storage_key = %storage_key_cleanup,
+                        error = %del_err,
+                        "failed to clean up unreferenced duplicate attachment blob"
+                    );
+                }
                 if let Some(existing) = self
                     .attachments
                     .find_by_line_message_id(cmd.message_id)
@@ -107,7 +115,16 @@ impl AttachmentIngestionService {
                     cmd.message_id
                 )));
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                if let Err(del_err) = self.storage.delete(&storage_key_cleanup).await {
+                    warn!(
+                        storage_key = %storage_key_cleanup,
+                        error = %del_err,
+                        "failed to clean up attachment blob after metadata insert error"
+                    );
+                }
+                return Err(err);
+            }
         };
 
         if let Err(err) = self

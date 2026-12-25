@@ -46,9 +46,13 @@ struct LinePushRequest<'a> {
 /// Classifies non-success LINE Messaging API HTTP responses so permanent 4xx errors
 /// fail fast into dead-letter queues instead of burning retry budgets.
 fn classify_line_http_error(status: StatusCode, err_body: &str) -> DomainError {
-    if status == StatusCode::REQUEST_TIMEOUT
-        || status == StatusCode::TOO_MANY_REQUESTS
-        || status.is_server_error()
+    if matches!(
+        status,
+        StatusCode::REQUEST_TIMEOUT
+            | StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+    ) || status.is_server_error()
     {
         return DomainError::Infrastructure(format!("LINE API returned {status}: {err_body}"));
     }
@@ -72,7 +76,9 @@ impl HttpLineNotifier {
     /// Constructs a new LINE HTTP notifier with a 10-second request timeout.
     pub fn new(channel_access_token: SecretString) -> Result<Self, DomainError> {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 DomainError::Infrastructure(format!("failed to build LINE HTTP client: {err}"))
@@ -262,7 +268,9 @@ impl HttpLineContentFetcher {
     /// Constructs a content fetcher with a 15-second request timeout.
     pub fn new(channel_access_token: SecretString) -> Result<Self, DomainError> {
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| {
                 DomainError::Infrastructure(format!("failed to build LINE content client: {err}"))
@@ -438,6 +446,14 @@ pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, 
 pub fn build_line_content_fetcher(
     config: &AppConfig,
 ) -> Result<Arc<dyn LineContentFetcher>, DomainError> {
+    if config.app_env == AppEnvironment::Production && config.enable_line_simulator {
+        return Err(DomainError::Validation(
+            "LINE simulator must be disabled in production".to_owned(),
+        ));
+    }
+    if config.enable_line_simulator {
+        return Ok(Arc::new(MockLineContentFetcher::new()));
+    }
     if config
         .line_channel_access_token
         .expose_secret()
@@ -454,4 +470,24 @@ pub fn build_line_content_fetcher(
     Ok(Arc::new(HttpLineContentFetcher::new(
         config.line_channel_access_token.clone(),
     )?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_http_401_and_403_are_retryable_infrastructure_errors() {
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            let err = classify_line_http_error(status, "auth rotation");
+            assert!(
+                matches!(err, DomainError::Infrastructure(_)),
+                "expected retryable Infrastructure error for HTTP {status}, got {err:?}"
+            );
+        }
+        assert!(matches!(
+            classify_line_http_error(StatusCode::BAD_REQUEST, "invalid userId"),
+            DomainError::Validation(_)
+        ));
+    }
 }

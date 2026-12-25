@@ -1,9 +1,41 @@
 import { getJwtToken } from "./state.js";
 
+let unauthorizedHandler = null;
+
+export const setOnUnauthorized = (handler) => {
+  unauthorizedHandler = typeof handler === "function" ? handler : null;
+};
+
 export const authHeaders = (extra = {}) => ({
   Authorization: `Bearer ${getJwtToken()}`,
   ...extra,
 });
+
+export async function withButtonBusy(button, fn) {
+  if (button && button.disabled) return;
+  if (button) button.disabled = true;
+  try {
+    return await fn();
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+export function generateIdempotencyKey(prefix = "ops") {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `${prefix}-${crypto.randomUUID()}`;
+  }
+  return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+function hasAuthorizationHeader(options) {
+  const hdrs = options?.headers;
+  if (!hdrs) return false;
+  if (typeof hdrs.get === "function") {
+    return Boolean(hdrs.get("authorization"));
+  }
+  return Object.keys(hdrs).some((k) => k.toLowerCase() === "authorization");
+}
 
 export async function fetchJson(url, options = {}) {
   try {
@@ -16,6 +48,9 @@ export async function fetchJson(url, options = {}) {
       } catch {
         data = { status: res.status, message: rawText };
       }
+    }
+    if (res.status === 401 && hasAuthorizationHeader(options) && unauthorizedHandler) {
+      unauthorizedHandler();
     }
     return { ok: res.ok, status: res.status, data };
   } catch (err) {

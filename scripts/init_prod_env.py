@@ -149,11 +149,22 @@ def main() -> int:
     rendered, generated_keys = render_env_file(template_text, storage=args.storage)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(rendered, encoding="utf-8")
-
-    # Restrict file permissions to owner read/write on POSIX hosts.
     if os.name == "posix":
-        os.chmod(args.output, 0o600)
+        # Create atomically with mode 0600 on POSIX hosts so secrets are never world-readable.
+        flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if args.force else os.O_EXCL)
+        try:
+            fd = os.open(args.output, flags, 0o600)
+        except FileExistsError:
+            print(
+                f"Error: output file already exists: {args.output}\n"
+                "Refusing to overwrite. Pass --force to replace it.",
+                file=sys.stderr,
+            )
+            return 1
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(rendered)
+    else:
+        args.output.write_text(rendered, encoding="utf-8")
 
     print(f"Generated production env file: {args.output}")
     print(f"Attachment storage provider: {args.storage}")

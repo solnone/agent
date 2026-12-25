@@ -58,6 +58,13 @@ pub enum RefundIntentDecision {
     OutOfScope { reply_text: String },
 }
 
+/// Object-rooted wrapper schema required by strict OpenAI-compatible Structured Outputs
+/// (which reject root-level `anyOf` / `oneOf` enum schemas).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RefundIntentEnvelope {
+    pub decision: RefundIntentDecision,
+}
+
 /// Complete analysis result including executed tool traces and prompt-injection telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentAnalysisOutput {

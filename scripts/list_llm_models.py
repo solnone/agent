@@ -198,13 +198,17 @@ def fetch_openai_compatible_models(
     return sorted(models, key=lambda m: m["id"])
 
 
+MAX_GEMINI_PAGES = 50
+
+
 def fetch_gemini_models(
     base_url: str, api_key: str, timeout: int
 ) -> list[dict[str, Any]]:
     models: list[dict[str, Any]] = []
     page_token: str | None = None
+    seen_tokens: set[str] = set()
 
-    while True:
+    for _ in range(MAX_GEMINI_PAGES):
         query = {"pageSize": "1000"}
         if page_token:
             query["pageToken"] = page_token
@@ -227,9 +231,19 @@ def fetch_gemini_models(
                 entry["methods"] = methods
             models.append(entry)
 
-        page_token = payload.get("nextPageToken")
-        if not page_token:
+        next_token = payload.get("nextPageToken")
+        if not next_token:
             break
+        if next_token in seen_tokens:
+            raise RuntimeError(
+                f"Gemini models pagination loop detected (repeated pageToken: {next_token})"
+            )
+        seen_tokens.add(next_token)
+        page_token = next_token
+    else:
+        raise RuntimeError(
+            f"Gemini models pagination exceeded safety limit ({MAX_GEMINI_PAGES} pages)"
+        )
 
     return sorted(models, key=lambda m: m["id"])
 
@@ -357,6 +371,17 @@ def main() -> int:
             for name in ("openai", "gemini", "sidrune")
             if config["providers"][name]["api_key"]
         ]
+        if args.check:
+            for configured_provider in (
+                config["active_provider"],
+                config.get("fallback_provider"),
+            ):
+                if (
+                    configured_provider
+                    and configured_provider != "mock"
+                    and configured_provider not in targets
+                ):
+                    targets.append(configured_provider)
     elif args.provider:
         targets = [args.provider]
     else:
@@ -366,7 +391,7 @@ def main() -> int:
             targets.append(fallback)
 
     results: dict[str, Any] = {}
-    has_error = False
+    has_error = args.check and not targets
 
     if not args.config_only:
         filter_lower = args.filter.strip().lower()
@@ -383,7 +408,21 @@ def main() -> int:
                 all_models = fetch_provider_models(name, pcfg, args.timeout)
                 available_ids = [m["id"] for m in all_models]
                 configured = pcfg["model"]
-                model_available = configured in set(available_ids)
+                matched_model = next((m for m in all_models if m["id"] == configured), None)
+                model_available = matched_model is not None
+                unsupported_reason: str | None = None
+                if (
+                    args.check
+                    and name == "gemini"
+                    and matched_model is not None
+                    and matched_model.get("methods")
+                    and "generateContent" not in matched_model["methods"]
+                ):
+                    model_available = False
+                    supported = ", ".join(str(x) for x in matched_model["methods"])
+                    unsupported_reason = (
+                        f"model does not support generateContent (supported: {supported})"
+                    )
                 filtered_models = (
                     [m for m in all_models if filter_lower in m["id"].lower()]
                     if filter_lower
@@ -397,7 +436,10 @@ def main() -> int:
                 }
                 if args.check and not model_available:
                     has_error = True
-                    entry["suggestions"] = _suggest_alternatives(configured, available_ids)
+                    if unsupported_reason:
+                        entry["reason"] = unsupported_reason
+                    else:
+                        entry["suggestions"] = _suggest_alternatives(configured, available_ids)
                 results[name] = entry
             except Exception as exc:  # noqa: BLE001
                 has_error = True
@@ -435,6 +477,14 @@ def main() -> int:
         return 0
 
     if args.all and not targets:
+        if args.check:
+            print(
+                _color(
+                    "\n[ERROR]   No provider API keys are configured; model check failed.",
+                    "31",
+                )
+            )
+            return 1
         print(
             _color(
                 "\nNo provider API keys are configured; nothing to query.", "33"
@@ -452,6 +502,8 @@ def main() -> int:
             elif entry.get("model_available"):
                 total = entry.get("total_available", len(entry.get("models", [])))
                 print(_color(f"[OK]      {name}: {configured} (found among {total} models)", "32"))
+            elif entry.get("reason"):
+                print(_color(f"[MISSING] {name}: {configured} -> {entry['reason']}", "31"))
             else:
                 suggestions = entry.get("suggestions") or []
                 hint = f" | suggestions: {', '.join(suggestions)}" if suggestions else ""

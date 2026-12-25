@@ -182,8 +182,13 @@ impl NotificationOutboxService {
         self.deliver_claimed(claimed, reply_token).await
     }
 
-    /// Claims and processes one batch of due pending or lease-expired notifications.
+    /// Claims and processes one batch of due pending or lease-expired notifications
+    /// with bounded concurrency (`OUTBOX_DELIVERY_CONCURRENCY`).
     pub async fn process_due_batch(&self) -> Result<OutboxBatchSummary, DomainError> {
+        use futures::StreamExt as _;
+
+        const OUTBOX_DELIVERY_CONCURRENCY: usize = 8;
+
         let now = Utc::now();
         let batch = self
             .repo
@@ -200,8 +205,24 @@ impl NotificationOutboxService {
             ..OutboxBatchSummary::default()
         };
 
-        for entry in batch {
-            match self.deliver_claimed(entry, None).await {
+        let outcomes = futures::stream::iter(batch)
+            .map(|entry| async move {
+                if entry.locked_until.is_some_and(|until| until <= Utc::now()) {
+                    warn!(
+                        worker_id = %self.worker_id,
+                        outbox_id = %entry.id,
+                        "skipping notification outbox entry whose lease expired before delivery started"
+                    );
+                    return None;
+                }
+                Some(self.deliver_claimed(entry, None).await)
+            })
+            .buffer_unordered(OUTBOX_DELIVERY_CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
+        for result in outcomes.into_iter().flatten() {
+            match result {
                 Ok(DeliveryAttemptResult::Sent(_) | DeliveryAttemptResult::AlreadySent(_)) => {
                     summary.sent += 1;
                 }
@@ -247,6 +268,8 @@ impl NotificationOutboxService {
         self: Arc<Self>,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        const METRICS_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
         let poll_interval = std::time::Duration::from_secs(self.config.poll_interval_secs.max(1));
         let batch_size = usize::try_from(self.config.batch_size.max(1)).unwrap_or(usize::MAX);
 
@@ -255,6 +278,7 @@ impl NotificationOutboxService {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Skip immediate startup tick to let DB pools settle on boot.
             interval.tick().await;
+            let mut last_metrics_refresh: Option<std::time::Instant> = None;
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
@@ -285,12 +309,17 @@ impl NotificationOutboxService {
                                 }
                             }
                         }
-                        if let Err(err) = self.refresh_queue_metrics().await {
-                            warn!(
-                                worker_id = %self.worker_id,
-                                error = %err,
-                                "failed to refresh notification outbox metrics"
-                            );
+                        let should_refresh = last_metrics_refresh
+                            .is_none_or(|t| t.elapsed() >= METRICS_REFRESH_INTERVAL);
+                        if should_refresh {
+                            last_metrics_refresh = Some(std::time::Instant::now());
+                            if let Err(err) = self.refresh_queue_metrics().await {
+                                warn!(
+                                    worker_id = %self.worker_id,
+                                    error = %err,
+                                    "failed to refresh notification outbox metrics"
+                                );
+                            }
                         }
                     }
                     _ = shutdown_rx.changed() => {

@@ -37,6 +37,14 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         sla_due_at: DateTime<Utc>,
     ) -> Result<ApprovalTask, DomainError> {
         let mut guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        if guard
+            .values()
+            .any(|t| t.case_id == case_id && t.status.is_open())
+        {
+            return Err(DomainError::Conflict(format!(
+                "an open approval task already exists for case {case_id}"
+            )));
+        }
         let task = ApprovalTask {
             id: Uuid::now_v7(),
             case_id,
@@ -132,5 +140,17 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         task.decision_note = note;
         task.decided_at = Some(Utc::now());
         Ok(task.clone())
+    }
+
+    async fn expire_open_by_case_id(&self, case_id: Uuid) -> Result<u64, DomainError> {
+        let mut guard = self.tasks.lock().map_err(|e| lock_err(&e))?;
+        let mut expired = 0_u64;
+        for task in guard.values_mut() {
+            if task.case_id == case_id && task.status.is_open() {
+                task.status = ApprovalStatus::Expired;
+                expired = expired.saturating_add(1);
+            }
+        }
+        Ok(expired)
     }
 }

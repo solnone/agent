@@ -1,7 +1,7 @@
-//! Composite failover agent with cooldown circuit breaker across LLM providers.
+//! Composite failover agent with cooldown half-open circuit breaker across LLM providers.
 
 use std::{
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -19,14 +19,56 @@ const DEFAULT_FAILOVER_BREAKER_THRESHOLD: u32 = 3;
 const DEFAULT_FAILOVER_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
 const DEFAULT_MODEL_NOT_FOUND_COOLDOWN: Duration = Duration::from_secs(300);
 
-#[derive(Debug, Default)]
-struct CircuitBreakerState {
-    consecutive_failures: u32,
-    open_until: Option<Instant>,
+#[derive(Debug, Clone, Copy)]
+enum CircuitBreakerState {
+    Closed { consecutive_failures: u32 },
+    Open { open_until: Instant },
+    HalfOpen { probe_in_flight: bool },
+}
+
+impl Default for CircuitBreakerState {
+    fn default() -> Self {
+        Self::Closed {
+            consecutive_failures: 0,
+        }
+    }
+}
+
+/// RAII guard ensuring a cancelled/dropped half-open probe releases `probe_in_flight`.
+struct HalfOpenProbeGuard<'a> {
+    breaker: &'a Mutex<CircuitBreakerState>,
+    active: bool,
+}
+
+impl HalfOpenProbeGuard<'_> {
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for HalfOpenProbeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = self.breaker.lock()
+            && matches!(*guard, CircuitBreakerState::HalfOpen { .. })
+        {
+            *guard = CircuitBreakerState::HalfOpen {
+                probe_in_flight: false,
+            };
+        }
+    }
+}
+
+enum PermitOutcome<'a> {
+    Allow(Option<HalfOpenProbeGuard<'a>>),
+    Bypass,
 }
 
 /// Composite `RefundAgent` that fails over to a secondary provider on transient
-/// [`AgentError::Provider`] failures (timeouts, 5xx, rate limits) with a cooldown circuit breaker.
+/// [`AgentError::Provider`], [`AgentError::ModelNotFound`], and [`AgentError::Authentication`]
+/// failures with a single-probe half-open cooldown circuit breaker.
 pub struct FallbackRefundAgent {
     primary: Arc<dyn RefundAgent>,
     fallback: Arc<dyn RefundAgent>,
@@ -35,7 +77,7 @@ pub struct FallbackRefundAgent {
     breaker_threshold: u32,
     breaker_cooldown: Duration,
     model_not_found_cooldown: Duration,
-    breaker: std::sync::Mutex<CircuitBreakerState>,
+    breaker: Mutex<CircuitBreakerState>,
 }
 
 impl FallbackRefundAgent {
@@ -54,31 +96,66 @@ impl FallbackRefundAgent {
             breaker_threshold: DEFAULT_FAILOVER_BREAKER_THRESHOLD,
             breaker_cooldown: DEFAULT_FAILOVER_BREAKER_COOLDOWN,
             model_not_found_cooldown: DEFAULT_MODEL_NOT_FOUND_COOLDOWN,
-            breaker: std::sync::Mutex::new(CircuitBreakerState::default()),
+            breaker: Mutex::new(CircuitBreakerState::default()),
         }
     }
 
-    /// Overrides the consecutive provider-failure threshold and bypass cooldown duration.
+    /// Overrides the consecutive provider-failure threshold and transient bypass cooldown duration.
     #[must_use]
     pub fn with_circuit_breaker(mut self, failure_threshold: u32, cooldown: Duration) -> Self {
         self.breaker_threshold = failure_threshold.max(1);
         self.breaker_cooldown = cooldown;
+        self
+    }
+
+    /// Overrides the longer cooldown used when the primary model is missing or unauthenticated.
+    #[must_use]
+    pub fn with_model_not_found_cooldown(mut self, cooldown: Duration) -> Self {
         self.model_not_found_cooldown = cooldown;
         self
     }
 
-    fn is_circuit_open(&self) -> bool {
-        self.breaker
-            .lock()
-            .ok()
-            .and_then(|guard| guard.open_until)
-            .is_some_and(|until| Instant::now() < until)
+    fn try_acquire_primary(&self) -> PermitOutcome<'_> {
+        let Ok(mut guard) = self.breaker.lock() else {
+            return PermitOutcome::Allow(None);
+        };
+        let now = Instant::now();
+        match *guard {
+            CircuitBreakerState::Closed { .. } => PermitOutcome::Allow(None),
+            CircuitBreakerState::Open { open_until } => {
+                if now < open_until {
+                    PermitOutcome::Bypass
+                } else {
+                    *guard = CircuitBreakerState::HalfOpen {
+                        probe_in_flight: true,
+                    };
+                    PermitOutcome::Allow(Some(HalfOpenProbeGuard {
+                        breaker: &self.breaker,
+                        active: true,
+                    }))
+                }
+            }
+            CircuitBreakerState::HalfOpen { probe_in_flight } => {
+                if probe_in_flight {
+                    PermitOutcome::Bypass
+                } else {
+                    *guard = CircuitBreakerState::HalfOpen {
+                        probe_in_flight: true,
+                    };
+                    PermitOutcome::Allow(Some(HalfOpenProbeGuard {
+                        breaker: &self.breaker,
+                        active: true,
+                    }))
+                }
+            }
+        }
     }
 
     fn record_primary_success(&self) {
         if let Ok(mut guard) = self.breaker.lock() {
-            guard.consecutive_failures = 0;
-            guard.open_until = None;
+            *guard = CircuitBreakerState::Closed {
+                consecutive_failures: 0,
+            };
         }
     }
 
@@ -86,19 +163,38 @@ impl FallbackRefundAgent {
         let Ok(mut guard) = self.breaker.lock() else {
             return false;
         };
-        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
-        if guard.consecutive_failures >= self.breaker_threshold {
-            guard.open_until = Some(Instant::now() + self.breaker_cooldown);
-            true
-        } else {
-            false
+        match *guard {
+            CircuitBreakerState::Closed {
+                consecutive_failures,
+            } => {
+                let next = consecutive_failures.saturating_add(1);
+                if next >= self.breaker_threshold {
+                    *guard = CircuitBreakerState::Open {
+                        open_until: Instant::now() + self.breaker_cooldown,
+                    };
+                    true
+                } else {
+                    *guard = CircuitBreakerState::Closed {
+                        consecutive_failures: next,
+                    };
+                    false
+                }
+            }
+            CircuitBreakerState::HalfOpen { .. } => {
+                *guard = CircuitBreakerState::Open {
+                    open_until: Instant::now() + self.breaker_cooldown,
+                };
+                true
+            }
+            CircuitBreakerState::Open { .. } => false,
         }
     }
 
     fn trip_circuit_immediately(&self, cooldown: Duration) {
         if let Ok(mut guard) = self.breaker.lock() {
-            guard.consecutive_failures = self.breaker_threshold;
-            guard.open_until = Some(Instant::now() + cooldown);
+            *guard = CircuitBreakerState::Open {
+                open_until: Instant::now() + cooldown,
+            };
         }
     }
 
@@ -132,51 +228,70 @@ impl RefundAgent for FallbackRefundAgent {
         input: AgentAnalysisInput,
         on_progress: Option<AgentProgressCallback>,
     ) -> Result<AgentAnalysisOutput, AgentError> {
-        if self.is_circuit_open() {
-            warn!(
-                primary = self.primary_name,
-                fallback = self.fallback_name,
-                "primary LLM circuit breaker is open; routing directly to fallback provider"
-            );
-            metrics::counter!(
-                "llm_provider_circuit_bypass_total",
-                "primary" => self.primary_name,
-                "fallback" => self.fallback_name
-            )
-            .increment(1);
-            report_progress(on_progress.as_ref(), "fallback provider (circuit open)", 0);
-            return self
-                .fallback
-                .analyze_with_progress(input, on_progress)
-                .await;
-        }
+        let mut probe_guard = match self.try_acquire_primary() {
+            PermitOutcome::Allow(guard) => guard,
+            PermitOutcome::Bypass => {
+                warn!(
+                    primary = self.primary_name,
+                    fallback = self.fallback_name,
+                    "primary LLM circuit breaker is open or probing; routing directly to fallback provider"
+                );
+                metrics::counter!(
+                    "llm_provider_circuit_bypass_total",
+                    "primary" => self.primary_name,
+                    "fallback" => self.fallback_name
+                )
+                .increment(1);
+                report_progress(on_progress.as_ref(), "fallback provider (circuit open)", 0);
+                return self
+                    .fallback
+                    .analyze_with_progress(input, on_progress)
+                    .await;
+            }
+        };
 
-        match self
+        let result = self
             .primary
             .analyze_with_progress(input.clone(), on_progress.clone())
-            .await
-        {
+            .await;
+
+        if let Some(guard) = probe_guard.as_mut() {
+            guard.disarm();
+        }
+
+        match result {
             Ok(output) => {
                 self.record_primary_success();
                 Ok(output)
             }
-            Err(err @ AgentError::ModelNotFound { .. }) => {
+            Err(err @ (AgentError::ModelNotFound { .. } | AgentError::Authentication { .. })) => {
                 let cooldown = self.model_not_found_cooldown;
                 self.trip_circuit_immediately(cooldown);
-                error!(
-                    primary = self.primary_name,
-                    fallback = self.fallback_name,
-                    cooldown_secs = cooldown.as_secs_f64(),
-                    error = %err,
-                    "primary LLM model not found (404); tripping circuit breaker immediately and failing over"
-                );
+                let stage = if matches!(err, AgentError::Authentication { .. }) {
+                    error!(
+                        primary = self.primary_name,
+                        fallback = self.fallback_name,
+                        cooldown_secs = cooldown.as_secs_f64(),
+                        error = %err,
+                        "primary LLM authentication failed (401/403); tripping circuit breaker immediately and failing over"
+                    );
+                    "fallback provider (auth error)"
+                } else {
+                    error!(
+                        primary = self.primary_name,
+                        fallback = self.fallback_name,
+                        cooldown_secs = cooldown.as_secs_f64(),
+                        error = %err,
+                        "primary LLM model not found (404); tripping circuit breaker immediately and failing over"
+                    );
+                    "fallback provider (model not found)"
+                };
                 metrics::counter!(
                     "llm_provider_circuit_opened_total",
                     "primary" => self.primary_name
                 )
                 .increment(1);
-                self.failover_to_fallback(input, on_progress, "fallback provider (model not found)")
-                    .await
+                self.failover_to_fallback(input, on_progress, stage).await
             }
             Err(AgentError::Provider(err_msg)) => {
                 if self.record_primary_provider_failure() {
@@ -201,7 +316,13 @@ impl RefundAgent for FallbackRefundAgent {
                 self.failover_to_fallback(input, on_progress, "fallback provider")
                     .await
             }
-            Err(other) => Err(other),
+            Err(other) => {
+                // Non-provider errors leave breaker state closed on a successful half-open reach.
+                if probe_guard.is_some() {
+                    self.record_primary_success();
+                }
+                Err(other)
+            }
         }
     }
 }

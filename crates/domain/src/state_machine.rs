@@ -25,7 +25,10 @@ impl RefundCaseStatus {
             (self, target),
             (
                 Self::Analyzing,
-                Self::WaitingCustomerInfo | Self::EvaluatingEligibility | Self::AutoRejected
+                Self::WaitingCustomerInfo
+                    | Self::EvaluatingEligibility
+                    | Self::AutoRejected
+                    | Self::Expired
             ) | (Self::WaitingCustomerInfo, Self::Analyzing | Self::Expired)
                 | (
                     Self::EvaluatingEligibility,

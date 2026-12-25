@@ -184,6 +184,7 @@ pub trait RefundCaseRepository: Send + Sync {
         &self,
         customer_line_id: &str,
         since: DateTime<Utc>,
+        exclude_case_id: Option<Uuid>,
     ) -> Result<u32, DomainError>;
     /// Counts refund cases currently in the specified lifecycle `status`.
     async fn count_by_status(&self, status: RefundCaseStatus) -> Result<u64, DomainError>;
@@ -218,6 +219,8 @@ pub trait ApprovalTaskRepository: Send + Sync {
         decision: ApprovalDecisionKind,
         note: Option<String>,
     ) -> Result<ApprovalTask, DomainError>;
+    /// Transitions any open (`PENDING` / `ESCALATED`) approval tasks for `case_id` to `EXPIRED`.
+    async fn expire_open_by_case_id(&self, case_id: Uuid) -> Result<u64, DomainError>;
 }
 
 /// Persistence port for two-phase payment gateway refund transactions.
@@ -467,6 +470,21 @@ pub trait AuditLogRepository: Send + Sync {
         &self,
         up_to_id: i64,
     ) -> Result<std::collections::HashMap<i16, String>, DomainError>;
+    /// Lists distinct `shard_id` values currently present in the audit log, ordered ascending.
+    async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError>;
+    /// Lists up to `limit` audit entries matching any action in `actions`, ordered newest (`id DESC`) first.
+    async fn list_recent_by_actions(
+        &self,
+        actions: &[String],
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError>;
+    /// Lists up to `limit` audit entries on `shard_id` with `id > after_id` ordered by ascending `id`.
+    async fn list_shard_after_id(
+        &self,
+        shard_id: i16,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError>;
 }
 
 /// External payment gateway port supporting both execution and timeout reconciliation.

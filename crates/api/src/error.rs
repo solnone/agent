@@ -102,7 +102,9 @@ impl From<DomainError> for ApiError {
             DomainError::Validation(msg) | DomainError::InvalidMoney(msg) => {
                 Self::new(StatusCode::BAD_REQUEST, "BAD_REQUEST", msg)
             }
-            DomainError::Conflict(msg) => Self::new(StatusCode::CONFLICT, "CONFLICT", msg),
+            DomainError::Conflict(msg) | DomainError::OptimisticLockConflict(msg) => {
+                Self::new(StatusCode::CONFLICT, "CONFLICT", msg)
+            }
             DomainError::InvalidStateTransition { from, to } => Self::new(
                 StatusCode::CONFLICT,
                 "INVALID_STATE_TRANSITION",
@@ -170,6 +172,10 @@ impl IntoResponse for ApiError {
             },
         };
         let mut resp = (self.status, Json(envelope)).into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
         if let Some(secs) = self.retry_after_secs
             && let Ok(val) = HeaderValue::from_str(&secs.to_string())
         {

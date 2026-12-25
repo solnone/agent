@@ -41,10 +41,10 @@ const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
       </div>
     </div>"#;
 
-static OPS_HTML_WITH_SIM: OnceLock<String> = OnceLock::new();
-static OPS_HTML_NO_SIM: OnceLock<String> = OnceLock::new();
+const SWAGGER_LINK_HTML: &str =
+    r#" · <a href="/swagger-ui" class="accent-link">OpenAPI / Swagger UI</a>"#;
 
-fn render_ops_html(enable_simulator: bool) -> String {
+fn render_ops_html(enable_simulator: bool, enable_swagger_ui: bool) -> String {
     let (sim_section, sim_script_tag, default_email, default_password) = if enable_simulator {
         (
             SIMULATOR_CARD_HTML,
@@ -55,7 +55,13 @@ fn render_ops_html(enable_simulator: bool) -> String {
     } else {
         ("", "", "", "")
     };
+    let swagger_link = if enable_swagger_ui {
+        SWAGGER_LINK_HTML
+    } else {
+        ""
+    };
     OPS_HTML_TEMPLATE
+        .replace("__SWAGGER_LINK__", swagger_link)
         .replace("__SIMULATOR_SECTION__", sim_section)
         .replace("__SIMULATOR_SCRIPT_TAG__", sim_script_tag)
         .replace("__DEFAULT_EMAIL__", default_email)
@@ -74,13 +80,19 @@ fn static_asset_response(content_type: &'static str, body: &'static str) -> Resp
         .into_response()
 }
 
+static OPS_HTML_CACHE: [OnceLock<String>; 4] = [
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+    OnceLock::new(),
+];
+
 /// Serves the Operations & HITL Approval Dashboard HTML page.
 pub async fn ops_dashboard(State(state): State<AppState>) -> Html<String> {
-    let html = if state.enable_line_simulator {
-        OPS_HTML_WITH_SIM.get_or_init(|| render_ops_html(true))
-    } else {
-        OPS_HTML_NO_SIM.get_or_init(|| render_ops_html(false))
-    };
+    let sim = state.enable_line_simulator;
+    let swagger = state.operational_endpoints.swagger_ui;
+    let idx = (usize::from(sim) << 1) | usize::from(swagger);
+    let html = OPS_HTML_CACHE[idx].get_or_init(|| render_ops_html(sim, swagger));
     Html(html.clone())
 }
 

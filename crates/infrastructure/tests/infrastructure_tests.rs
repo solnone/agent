@@ -650,7 +650,7 @@ async fn in_memory_case_repo_enforces_optimistic_lock_and_queries() {
         cases
             .update_status_optimistic(c1.id, 99, RefundCaseStatus::PendingHumanApproval, None)
             .await,
-        Err(DomainError::Conflict(_))
+        Err(DomainError::OptimisticLockConflict(_))
     ));
     assert!(matches!(
         cases
@@ -690,14 +690,14 @@ async fn in_memory_case_repo_enforces_optimistic_lock_and_queries() {
     );
     assert_eq!(
         cases
-            .count_recent_by_customer("U-CUST-1", Utc::now() - Duration::minutes(1))
+            .count_recent_by_customer("U-CUST-1", Utc::now() - Duration::minutes(1), None)
             .await
             .unwrap(),
         2
     );
     assert_eq!(
         cases
-            .count_recent_by_customer("U-CUST-1", Utc::now() + Duration::minutes(1))
+            .count_recent_by_customer("U-CUST-1", Utc::now() + Duration::minutes(1), None)
             .await
             .unwrap(),
         0
@@ -1064,6 +1064,31 @@ async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
             up_to_id: i64,
         ) -> Result<std::collections::HashMap<i16, String>, DomainError> {
             self.inner.latest_hashes_up_to(up_to_id).await
+        }
+        async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+            self.inner.distinct_shard_ids().await
+        }
+        async fn list_shard_after_id(
+            &self,
+            shard_id: i16,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            let mut rows = self
+                .inner
+                .list_shard_after_id(shard_id, after_id, limit)
+                .await?;
+            if let Some(row) = rows.iter_mut().find(|r| r.id == 5) {
+                row.action = "TAMPERED".to_owned();
+            }
+            Ok(rows)
+        }
+        async fn list_recent_by_actions(
+            &self,
+            actions: &[String],
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_recent_by_actions(actions, limit).await
         }
     }
 

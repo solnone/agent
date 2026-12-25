@@ -165,4 +165,45 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
         }
         Ok(anchors)
     }
+
+    async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let shards: std::collections::BTreeSet<i16> = guard.iter().map(|e| e.shard_id).collect();
+        Ok(shards.into_iter().collect())
+    }
+
+    async fn list_shard_after_id(
+        &self,
+        shard_id: i16,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let max_len = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        Ok(guard
+            .iter()
+            .filter(|e| e.shard_id == shard_id && e.id > after_id)
+            .take(max_len)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_recent_by_actions(
+        &self,
+        actions: &[String],
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
+        let max_len = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        Ok(guard
+            .iter()
+            .rev()
+            .filter(|e| actions.iter().any(|a| a == &e.action))
+            .take(max_len)
+            .cloned()
+            .collect())
+    }
 }

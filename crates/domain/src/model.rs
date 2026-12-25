@@ -149,6 +149,11 @@ impl Order {
         refund_amount: Money,
         reserved_minor: i64,
     ) -> Result<(), DomainError> {
+        if reserved_minor < 0 {
+            return Err(DomainError::InvalidMoney(
+                "reserved refund amount must not be negative".to_owned(),
+            ));
+        }
         self.apply_refund(refund_amount)?;
         let available = self
             .remaining_refundable()?
@@ -330,6 +335,7 @@ pub enum ApprovalStatus {
     Rejected,
     InfoRequested,
     Escalated,
+    Expired,
 }
 
 impl_str_enum!(ApprovalStatus, "approval status", {
@@ -338,6 +344,7 @@ impl_str_enum!(ApprovalStatus, "approval status", {
     Rejected => "REJECTED",
     InfoRequested => "INFO_REQUESTED",
     Escalated => "ESCALATED",
+    Expired => "EXPIRED",
 });
 
 impl ApprovalStatus {

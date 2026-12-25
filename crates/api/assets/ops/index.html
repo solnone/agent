@@ -12,17 +12,17 @@
   <div class="container">
     <div class="card">
       <h1>LINE AI Refund Agent — Ops &amp; HITL 審核控制台</h1>
-      <p class="muted">Role 4 Human Reviewer &amp; Auditor Portal · <a href="/swagger-ui" class="accent-link">OpenAPI / Swagger UI</a></p>
-      <div class="row">
-        <input id="email" value="__DEFAULT_EMAIL__" placeholder="Email" aria-label="帳號 Email" />
-        <input id="password" type="password" value="__DEFAULT_PASSWORD__" placeholder="Password" aria-label="帳號密碼" />
-        <button id="loginBtn" type="button">登入取得 JWT</button>
+      <p class="muted">Role 4 Human Reviewer &amp; Auditor Portal__SWAGGER_LINK__</p>
+      <form id="loginForm" class="row" novalidate>
+        <input id="email" type="email" autocomplete="username" value="__DEFAULT_EMAIL__" placeholder="Email" aria-label="帳號 Email" />
+        <input id="password" type="password" autocomplete="current-password" value="__DEFAULT_PASSWORD__" placeholder="Password" aria-label="帳號密碼" />
+        <button id="loginBtn" type="submit">登入取得 JWT</button>
         <button id="logoutBtn" type="button" class="secondary hidden">登出</button>
         <span id="authStatus" class="muted" aria-live="polite">尚未登入</span>
-      </div>
+      </form>
     </div>
 
-    <div class="card">
+    <div class="card" id="approvalsCard">
       <div class="row space-between mb-10">
         <h2 id="approvalsHeading">待審核案件 (Pending Approvals)</h2>
         <div class="row">
@@ -197,7 +197,7 @@
           <button type="button" class="secondary" data-order-preset="reviewer">專員審核 (SHIPPING / TWD 3,500)</button>
           <button type="button" class="secondary" data-order-preset="finance">財務核准 (DELIVERED / TWD 25,000)</button>
         </div>
-        <div class="row">
+        <form id="createOrderForm" class="row" novalidate>
           <input id="orderNoInput" placeholder="訂單編號 (例如 ORD-2026-101)" aria-label="訂單編號" />
           <input id="orderAmountInput" type="number" min="1" step="1" value="1200" placeholder="金額 (整數)" aria-label="訂單金額" />
           <select id="orderCurrencySelect" aria-label="幣別">
@@ -213,8 +213,8 @@
             <option value="CANCELLED">CANCELLED</option>
           </select>
           <input id="orderShippedAtInput" type="datetime-local" title="出貨時間 (選填)" aria-label="出貨時間（選填）" />
-          <button id="createOrderBtn" type="button" class="approve">建立訂單</button>
-        </div>
+          <button id="createOrderBtn" type="submit" class="approve">建立訂單</button>
+        </form>
       </div>
       <div tabindex="0" role="region" aria-labelledby="ordersHeading" class="table-wrapper mt-10">
         <table>
@@ -240,9 +240,9 @@
         <button id="refreshUsersBtn" type="button" class="secondary">重新整理帳號</button>
       </div>
       <div class="order-create-box">
-        <div class="row">
-          <input id="newUserEmail" type="email" placeholder="新帳號 Email" aria-label="新帳號 Email" />
-          <input id="newUserPassword" type="password" placeholder="密碼 (至少 12 字元)" aria-label="新帳號密碼" />
+        <form id="createUserForm" class="row" novalidate>
+          <input id="newUserEmail" type="email" autocomplete="off" placeholder="新帳號 Email" aria-label="新帳號 Email" />
+          <input id="newUserPassword" type="password" autocomplete="new-password" placeholder="密碼 (至少 12 字元)" aria-label="新帳號密碼" />
           <select id="newUserRole" aria-label="新帳號角色">
             <option value="REFUND_REVIEWER" selected>REFUND_REVIEWER</option>
             <option value="FINANCE_APPROVER">FINANCE_APPROVER</option>
@@ -251,8 +251,8 @@
             <option value="ADMIN">ADMIN</option>
             <option value="SERVICE_ACCOUNT">SERVICE_ACCOUNT</option>
           </select>
-          <button id="createUserBtn" type="button" class="approve">建立帳號</button>
-        </div>
+          <button id="createUserBtn" type="submit" class="approve">建立帳號</button>
+        </form>
       </div>
       <div tabindex="0" role="region" aria-labelledby="usersHeading" class="table-wrapper mt-10">
         <table>
@@ -315,6 +315,46 @@
       <div class="row modal-actions">
         <button id="cancelResetPasswordBtn" type="button" class="secondary">取消</button>
         <button id="confirmResetPasswordBtn" type="submit" class="info">確認重設密碼</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="decisionDialog" class="modal-dialog" closedby="any" aria-labelledby="decisionDialogTitle">
+    <form id="decisionForm" method="dialog" novalidate>
+      <h1 id="decisionDialogTitle" class="modal-title">審核決策確認</h1>
+      <p class="muted">操作：<strong id="decisionDialogAction"></strong> · 任務：<code id="decisionDialogTaskId"></code></p>
+      <label class="modal-field" for="decisionNoteInput">
+        <span>決策備註（選填，最多 500 字元）</span>
+        <input id="decisionNoteInput" type="text" maxlength="500" placeholder="輸入審核備註或補件說明" />
+      </label>
+      <p id="decisionDialogError" class="modal-error" aria-live="polite"></p>
+      <div class="row modal-actions">
+        <button id="cancelDecisionBtn" type="button" class="secondary">取消</button>
+        <button id="confirmDecisionBtn" type="submit" class="info">確認送出決策</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="manualResolveDialog" class="modal-dialog" closedby="any" aria-labelledby="manualResolveTitle">
+    <form id="manualResolveForm" method="dialog" novalidate>
+      <h1 id="manualResolveTitle" class="modal-title">異常案件人工結案</h1>
+      <p class="muted">結案動作：<strong id="manualResolveAction"></strong> · 案件：<code id="manualResolveCaseId"></code></p>
+      <label class="modal-field" id="manualReferenceField" for="manualReferenceInput">
+        <span>線下退款／匯款憑證編號（MARK_REFUNDED 必填，最多 128 字元）</span>
+        <input id="manualReferenceInput" type="text" maxlength="128" placeholder="例如 WIRE-2026-0001" />
+      </label>
+      <label class="modal-field" for="manualNoteInput">
+        <span>結案備註／駁回原因（CLOSE_REJECTED 必填，最多 500 字元）</span>
+        <input id="manualNoteInput" type="text" maxlength="500" placeholder="輸入結案說明" />
+      </label>
+      <label class="row muted" for="manualNotifyCheckbox">
+        <input id="manualNotifyCheckbox" type="checkbox" checked />
+        <span>結案後透過 LINE 通知顧客</span>
+      </label>
+      <p id="manualResolveError" class="modal-error" aria-live="polite"></p>
+      <div class="row modal-actions">
+        <button id="cancelManualResolveBtn" type="button" class="secondary">取消</button>
+        <button id="confirmManualResolveBtn" type="submit" class="approve">確認人工結案</button>
       </div>
     </form>
   </dialog>

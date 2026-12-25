@@ -889,3 +889,92 @@ async fn password_reset_immediately_invalidates_existing_jwt() {
     .unwrap();
     assert_eq!(after_st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn login_rejects_oversized_email_and_password_with_400() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let long_email = format!("{}@example.com", "a".repeat(300));
+    let (email_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": long_email, "password": "ValidPassword123!" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(email_st, StatusCode::BAD_REQUEST);
+
+    let long_password = "p".repeat(200);
+    let (pw_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/login",
+        None,
+        &[],
+        Some(json!({ "email": "admin@example.com", "password": long_password })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pw_st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn deactivation_and_role_change_bump_token_version_preventing_jwt_resurrection() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let admin_tok = login_as(&router, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+    let reviewer = ctx
+        .users
+        .find_by_email("reviewer@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Disable and re-enable without resetting password -> old JWT stays revoked.
+    let (off_st, _, _) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", reviewer.id),
+        Some(&admin_tok),
+        &[],
+        Some(json!({ "is_active": false })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(off_st, StatusCode::OK);
+    let (on_st, _, _) = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/v1/users/{}", reviewer.id),
+        Some(&admin_tok),
+        &[],
+        Some(json!({ "is_active": true })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(on_st, StatusCode::OK);
+
+    let (resurrect_st, _, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(resurrect_st, StatusCode::UNAUTHORIZED);
+    let updated = ctx.users.find_by_id(reviewer.id).await.unwrap().unwrap();
+    assert!(updated.token_version >= 2);
+}

@@ -20,8 +20,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError, handlers::common::append_audit_logged, middleware::TraceId,
-    rate_limiters::RateLimitError, state::AppState,
+    error::{ApiError, ErrorEnvelope},
+    handlers::common::append_audit_logged,
+    middleware::TraceId,
+    rate_limiters::RateLimitError,
+    state::AppState,
 };
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
@@ -109,12 +112,13 @@ pub struct LineSimulatorImageResponse {
 #[utoipa::path(
     post,
     path = "/webhooks/line",
+    params(("X-Line-Signature" = String, Header, description = "Base64 HMAC-SHA256 webhook signature")),
     request_body(content = String, content_type = "application/json", description = "Raw LINE webhook JSON payload"),
     responses(
         (status = 200, description = "Webhook batch processed", body = LineWebhookResponse),
-        (status = 400, description = "Malformed payload"),
-        (status = 401, description = "Missing or invalid X-Line-Signature"),
-        (status = 503, description = "Event processing has not been confirmed; retry the batch")
+        (status = 400, description = "Malformed payload", body = ErrorEnvelope),
+        (status = 401, description = "Missing or invalid X-Line-Signature", body = ErrorEnvelope),
+        (status = 503, description = "Event processing has not been confirmed; retry the batch", body = ErrorEnvelope)
     )
 )]
 pub async fn line_webhook(

@@ -27,32 +27,17 @@ export function resetRecentLineUsersSelect() {
 
 async function fetchRecentLineCustomerMap() {
   const discovered = new Map();
-  let afterId = 0;
-  let truncated = false;
-  const pageLimit = 1000;
-  const maxPages = 5;
-
-  for (let page = 0; page < maxPages; page += 1) {
-    const { ok, data } = await fetchJson(
-      `/api/v1/audit-logs?after_id=${afterId}&limit=${pageLimit}`,
-      { headers: authHeaders() }
-    );
-    if (!ok) {
-      return { ok: false, discovered, truncated: false, errorData: data };
-    }
-    if (!Array.isArray(data) || data.length === 0) {
-      break;
-    }
+  const { ok, data } = await fetchJson(
+    "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED,LINE_USER_FOLLOWED&order=desc&limit=200",
+    { headers: authHeaders() }
+  );
+  if (!ok) {
+    return { ok: false, discovered, truncated: false, errorData: data };
+  }
+  if (Array.isArray(data)) {
     for (const entry of data) {
-      if (entry.id > afterId) {
-        afterId = entry.id;
-      }
-      const isLineEvent =
-        entry.action === "LINE_MESSAGE_RECEIVED" || entry.action === "LINE_USER_FOLLOWED";
       const actorId = String(entry.actor_id || "").trim();
-      if (!isLineEvent || !actorId) {
-        continue;
-      }
+      if (!actorId) continue;
       const prev = discovered.get(actorId);
       if (!prev || String(entry.created_at) >= String(prev.created_at)) {
         discovered.set(actorId, {
@@ -62,15 +47,8 @@ async function fetchRecentLineCustomerMap() {
         });
       }
     }
-    if (data.length < pageLimit) {
-      break;
-    }
-    if (page === maxPages - 1) {
-      truncated = true;
-    }
   }
-
-  return { ok: true, discovered, truncated, errorData: null };
+  return { ok: true, discovered, truncated: false, errorData: null };
 }
 
 function renderRecentLineUsersSelect(sortedUsers, discovered) {

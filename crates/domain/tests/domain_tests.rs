@@ -61,6 +61,25 @@ fn money_rejects_negative_and_overflow_and_currency_mismatch() {
 }
 
 #[test]
+fn order_ensure_refund_capacity_rejects_negative_reserved_minor() {
+    let order = sample_order(OrderStatus::Paid, 1_000, 1);
+    assert!(matches!(
+        order.ensure_refund_capacity(twd(100), -1),
+        Err(DomainError::InvalidMoney(_))
+    ));
+}
+
+#[test]
+fn approval_status_expired_parses_and_is_not_open() {
+    assert_eq!(ApprovalStatus::Expired.as_str(), "EXPIRED");
+    assert_eq!(
+        ApprovalStatus::from_str("expired").unwrap(),
+        ApprovalStatus::Expired
+    );
+    assert!(!ApprovalStatus::Expired.is_open());
+}
+
+#[test]
 fn state_machine_enforces_valid_and_rejects_illegal_transitions() {
     assert_eq!(
         RefundCaseStatus::Analyzing

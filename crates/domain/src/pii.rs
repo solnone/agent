@@ -113,12 +113,33 @@ fn has_right_boundary(bytes: &[u8], end: usize) -> bool {
     end == bytes.len() || !bytes[end].is_ascii_alphanumeric()
 }
 
-fn has_hyphen_word_neighbor(bytes: &[u8], start: usize, end: usize) -> bool {
-    let left_uuid =
-        start >= 2 && bytes[start - 1] == b'-' && bytes[start - 2].is_ascii_alphanumeric();
-    let right_uuid =
-        end + 1 < bytes.len() && bytes[end] == b'-' && bytes[end + 1].is_ascii_alphabetic();
-    left_uuid || right_uuid
+/// Returns `true` when `[start..end]` lies inside a canonical `8-4-4-4-12` hex UUID token.
+fn is_inside_uuid_token(bytes: &[u8], start: usize, end: usize) -> bool {
+    const UUID_LEN: usize = 36;
+    if bytes.len() < UUID_LEN {
+        return false;
+    }
+    let min_origin = end.saturating_sub(UUID_LEN);
+    let max_origin = start.min(bytes.len() - UUID_LEN);
+    for origin in min_origin..=max_origin {
+        if !has_left_boundary(bytes, origin) || !has_right_boundary(bytes, origin + UUID_LEN) {
+            continue;
+        }
+        let slice = &bytes[origin..origin + UUID_LEN];
+        let hyphens_ok =
+            slice[8] == b'-' && slice[13] == b'-' && slice[18] == b'-' && slice[23] == b'-';
+        if !hyphens_ok {
+            continue;
+        }
+        let hex_ok = slice
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+        if hex_ok {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_card_candidate(bytes: &[u8], start: usize) -> Option<usize> {
@@ -139,7 +160,7 @@ fn scan_card_candidate(bytes: &[u8], start: usize) -> Option<usize> {
     }
     ((13..=19).contains(&digits.len())
         && has_right_boundary(bytes, idx)
-        && !has_hyphen_word_neighbor(bytes, start, idx)
+        && !is_inside_uuid_token(bytes, start, idx)
         && passes_luhn(&digits))
     .then_some(idx)
 }
@@ -251,7 +272,7 @@ fn match_tw_national_id_at(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     let candidate = &bytes[start..end];
-    let valid = candidate[0].is_ascii_uppercase()
+    let valid = candidate[0].is_ascii_alphabetic()
         && matches!(candidate[1], b'1' | b'2' | b'8' | b'9')
         && candidate[2..].iter().all(u8::is_ascii_digit);
     valid.then_some(end)
@@ -264,7 +285,7 @@ fn redact_tw_national_ids(input: &str) -> String {
     let mut i = 0usize;
 
     while i < bytes.len() {
-        if bytes[i].is_ascii_uppercase()
+        if bytes[i].is_ascii_alphabetic()
             && let Some(end) = match_tw_national_id_at(bytes, i)
         {
             out.push_str(&input[cursor..i]);
@@ -302,6 +323,15 @@ mod tests {
         let raw = "Email: ops@zeamtechz.tw. Phone: +886 0911 222 333";
         let redacted = redact_pii_string(raw);
         assert_eq!(redacted, "Email: [REDACTED_EMAIL]. Phone: [REDACTED_PHONE]");
+    }
+
+    #[test]
+    fn redacts_lowercase_tw_ids_and_hyphen_adjacent_cards() {
+        let raw = "證號 a123456789 或 f223456789，card-4111-1111-1111-1111、CC-4111111111111111、4111111111111111-VISA";
+        assert_eq!(
+            redact_pii_string(raw),
+            "證號 [REDACTED_ID] 或 [REDACTED_ID]，card-[REDACTED_CARD]、CC-[REDACTED_CARD]、[REDACTED_CARD]-VISA"
+        );
     }
 
     #[test]

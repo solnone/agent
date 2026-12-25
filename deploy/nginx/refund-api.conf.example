@@ -2,7 +2,8 @@
 # Nginx TLS Reverse Proxy Reference Config for refund-api
 # Copy to /etc/nginx/sites-available/refund-api.conf and replace domain/cert paths.
 # Ensure TRUSTED_PROXY_CIDRS in .env.prod includes this proxy's IP/CIDR
-# (default: 127.0.0.1/32 when Nginx runs on the same host).
+# (when host Nginx proxies into Docker `edge-net`, include the bridge gateway:
+#  127.0.0.1/32,172.30.0.1/32).
 # ==============================================================================
 
 upstream refund_api_backend {
@@ -20,8 +21,10 @@ server {
 }
 
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_tokens off;
     server_name refund.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/refund.example.com/fullchain.pem;
@@ -31,6 +34,8 @@ server {
     ssl_session_cache   shared:SSL:10m;
     ssl_session_timeout 10m;
 
+    # Avoid emitting duplicate conflicting HSTS headers alongside refund-api.
+    proxy_hide_header Strict-Transport-Security;
     add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
 
     # API enforces a 256 KiB default body limit; leave modest headroom at the proxy.
@@ -50,7 +55,11 @@ server {
         access_log off;
     }
 
+    # Restrict /readyz to internal load balancers / monitoring CIDRs to avoid public DB/Temporal probes.
     location = /readyz {
+        # allow 10.0.0.0/8;
+        # allow 127.0.0.1;
+        # deny all;
         proxy_pass http://refund_api_backend;
         proxy_http_version 1.1;
         proxy_set_header Connection "";

@@ -539,7 +539,7 @@ async fn security_headers_include_hsts_and_path_appropriate_csp() {
             .headers()
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok()),
-        Some("default-src 'none'; frame-ancestors 'none'")
+        Some("default-src 'none'; base-uri 'none'; frame-ancestors 'none'")
     );
 
     let ops_resp = router

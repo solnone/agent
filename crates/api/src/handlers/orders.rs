@@ -57,6 +57,8 @@ pub struct CreateOrderRequest {
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct ListOrdersQuery {
     pub customer_line_id: String,
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
 }
 
 /// Request payload for deterministic refund eligibility check.
@@ -288,8 +290,14 @@ pub async fn list_orders(
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).min(100_000);
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let take = usize::try_from(limit).unwrap_or(usize::MAX);
     let dtos = orders
         .into_iter()
+        .skip(skip)
+        .take(take)
         .map(|order| order_to_dto(order, &trace_id))
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -347,7 +355,7 @@ pub async fn check_eligibility(
     let now = Utc::now();
     let recent_count = state
         .cases
-        .count_recent_by_customer(&order.customer_line_id, now - Duration::days(30))
+        .count_recent_by_customer(&order.customer_line_id, now - Duration::days(30), None)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 

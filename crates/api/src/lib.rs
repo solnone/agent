@@ -14,8 +14,9 @@ pub mod workflow_port;
 use axum::{
     Router,
     extract::DefaultBodyLimit,
-    http::{HeaderName, HeaderValue, Method, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::from_fn,
+    response::{IntoResponse, Response},
     routing::{get, patch, post},
 };
 use tower_http::{
@@ -28,6 +29,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::{
+    error::ApiError,
     handlers::{
         approvals, auth, cases_audit, health, manual_review, notifications, ops, orders, refunds,
         users, webhooks,
@@ -91,13 +93,14 @@ pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.cors_allowed_origins);
 
     router
+        .fallback(fallback_not_found)
+        .layer(CatchPanicLayer::custom(handle_panic_response))
+        .route_layer(from_fn(request_timeout))
         .route_layer(from_fn(record_http_metrics))
-        .layer(from_fn(request_timeout))
         .layer(from_fn(trace_and_security_headers))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(CompressionLayer::new())
         .layer(cors)
-        .layer(CatchPanicLayer::new())
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<_>| {
                 tracing::info_span!(
@@ -109,6 +112,21 @@ pub fn build_router(state: AppState) -> Router {
             }),
         )
         .with_state(state)
+}
+
+async fn fallback_not_found(trace: crate::middleware::TraceId) -> Response {
+    ApiError::not_found("route not found")
+        .with_trace_id(trace.0)
+        .into_response()
+}
+
+fn handle_panic_response(_err: Box<dyn std::any::Any + Send + 'static>) -> Response {
+    ApiError::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+        "internal server error",
+    )
+    .into_response()
 }
 
 fn build_core_routes() -> Router<AppState> {
@@ -201,7 +219,8 @@ fn build_cors_layer(allowed_origins: &[String]) -> CorsLayer {
             header::CONTENT_TYPE,
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("x-request-id"),
-        ]);
+        ])
+        .expose_headers([HeaderName::from_static("x-request-id"), header::RETRY_AFTER]);
 
     if parsed_origins.is_empty() {
         layer

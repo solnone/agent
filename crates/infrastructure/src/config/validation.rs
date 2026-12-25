@@ -30,6 +30,12 @@ impl AppConfig {
         validate_audit_monitor(&self.audit_monitor)?;
         validate_otel_config(&self.otel)?;
         self.validate_llm_config()?;
+        if self.api_bind_addr.parse::<SocketAddr>().is_err() {
+            return Err(ConfigError::InvalidValue {
+                key: "API_BIND_ADDR",
+                reason: format!("invalid socket address '{}'", self.api_bind_addr),
+            });
+        }
         if let Some(addr) = self.worker_metrics_bind_addr.as_deref()
             && addr.parse::<SocketAddr>().is_err()
         {
@@ -167,6 +173,11 @@ impl AppConfig {
                 reason: "must differ from LLM_PROVIDER".to_owned(),
             });
         }
+        if self.llm_provider == LlmProviderKind::Sidrune
+            || self.llm_fallback_provider == Some(LlmProviderKind::Sidrune)
+        {
+            self.validate_service_url("SIDRUNE_BASE_URL", Some(&self.sidrune_base_url))?;
+        }
         Ok(())
     }
 
@@ -290,10 +301,25 @@ impl AppConfig {
         {
             return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
         }
-        if self.operational_endpoints.metrics && self.metrics_bearer_token.is_none() {
+        if self.database_url.expose_secret()
+            == "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent"
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "DATABASE_URL",
+                reason: "default development DATABASE_URL is forbidden in production".to_owned(),
+            });
+        }
+        let non_loopback_worker_metrics = self
+            .worker_metrics_bind_addr
+            .as_deref()
+            .and_then(|addr| addr.parse::<SocketAddr>().ok())
+            .is_some_and(|addr| !addr.ip().is_loopback());
+        if (self.operational_endpoints.metrics || non_loopback_worker_metrics)
+            && self.metrics_bearer_token.is_none()
+        {
             return Err(ConfigError::InsecureConfig {
                 key: "METRICS_BEARER_TOKEN",
-                reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true in production".to_owned(),
+                reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true or WORKER_METRICS_BIND_ADDR is non-loopback in production".to_owned(),
             });
         }
         self.validate_production_llm_credentials()
@@ -481,10 +507,10 @@ fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), Co
             reason: "must be between 1 and 500".to_owned(),
         });
     }
-    if !(5..=3_600).contains(&cfg.lease_secs) {
+    if !(15..=3_600).contains(&cfg.lease_secs) {
         return Err(ConfigError::InvalidValue {
             key: "NOTIFICATION_OUTBOX_LEASE_SECS",
-            reason: "must be between 5 and 3600".to_owned(),
+            reason: "must be between 15 and 3600".to_owned(),
         });
     }
     if !(1..=3_600).contains(&cfg.base_backoff_secs) {

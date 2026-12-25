@@ -7,6 +7,9 @@ fn default_test_config() -> AppConfig {
 fn production_lookup(key: &str) -> Option<String> {
     match key {
         "APP_ENV" => Some("production".to_owned()),
+        "DATABASE_URL" => {
+            Some("postgres://prod_user:strong_prod_pw@db:5432/refund_prod".to_owned())
+        }
         "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
         "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
         "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
@@ -38,6 +41,9 @@ fn default_config_loads_without_missing_env() {
 fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
     let prod_cfg = AppConfig::from_lookup(|key| match key {
         "APP_ENV" => Some(" production ".to_owned()),
+        "DATABASE_URL" => {
+            Some("postgres://prod_user:strong_prod_pw@db:5432/refund_prod".to_owned())
+        }
         "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
         "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
         "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
@@ -123,6 +129,16 @@ fn production_config_rejects_default_secrets_and_simulator() {
     ));
 
     cfg.line_channel_access_token = SecretString::from("real-line-access-token");
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "DATABASE_URL",
+            ..
+        })
+    ));
+
+    cfg.database_url =
+        SecretString::from("postgres://prod_user:strong-secret@db.internal:5432/refund_prod");
     assert!(matches!(
         cfg.validate(),
         Err(ConfigError::InsecureConfig {
@@ -290,6 +306,8 @@ fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() 
     ));
 
     cfg.app_env = AppEnvironment::Production;
+    cfg.database_url =
+        SecretString::from("postgres://prod_user:strong-secret@db.internal:5432/refund_prod");
     cfg.temporal_enabled = true;
     cfg.payment_gateway_provider = PaymentGatewayKind::Http;
     cfg.payment_gateway_base_url = Some("https://psp.example.com".to_owned());
@@ -473,6 +491,9 @@ fn production_requires_https_gateway_and_empty_default_cors() {
         let allow = allow_mocks.map(str::to_owned);
         AppConfig::from_lookup(move |key| match key {
             "APP_ENV" => Some("production".to_owned()),
+            "DATABASE_URL" => {
+                Some("postgres://prod_user:strong-secret@db.internal:5432/refund_prod".to_owned())
+            }
             "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
             "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
             "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
@@ -670,6 +691,9 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
 
     let prod_missing = AppConfig::from_lookup(|key| match key {
         "APP_ENV" => Some("production".to_owned()),
+        "DATABASE_URL" => {
+            Some("postgres://prod_user:strong-secret@db.internal:5432/refund_prod".to_owned())
+        }
         "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
         "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
         "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
@@ -691,6 +715,9 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
 
     let prod_ok = AppConfig::from_lookup(|key| match key {
         "APP_ENV" => Some("production".to_owned()),
+        "DATABASE_URL" => {
+            Some("postgres://prod_user:strong-secret@db.internal:5432/refund_prod".to_owned())
+        }
         "JWT_SECRET" => Some("prod-strong-jwt-secret-key-with-more-than-32-bytes".to_owned()),
         "LINE_CHANNEL_SECRET" => Some("real-line-channel-secret".to_owned()),
         "LINE_CHANNEL_ACCESS_TOKEN" => Some("real-line-access-token".to_owned()),
@@ -955,6 +982,8 @@ fn llm_fallback_provider_validates_distinct_and_production_invariants() {
 
     let mut prod_cfg = default_test_config();
     prod_cfg.app_env = AppEnvironment::Production;
+    prod_cfg.database_url =
+        SecretString::from("postgres://prod_user:strong_prod_pw@db:5432/refund_prod".to_owned());
     prod_cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
     prod_cfg.line_channel_secret = SecretString::from("real-line-channel-secret");
     prod_cfg.line_channel_access_token = SecretString::from("real-line-access-token");
@@ -1091,7 +1120,7 @@ fn notification_outbox_config_rejects_out_of_range_values() {
     for (key, bad) in [
         ("NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS", "0"),
         ("NOTIFICATION_OUTBOX_BATCH_SIZE", "501"),
-        ("NOTIFICATION_OUTBOX_LEASE_SECS", "4"),
+        ("NOTIFICATION_OUTBOX_LEASE_SECS", "14"),
         ("NOTIFICATION_OUTBOX_MAX_ATTEMPTS", "0"),
         ("NOTIFICATION_OUTBOX_RETENTION_DAYS", "0"),
         ("ORPHAN_ATTACHMENT_RETENTION_DAYS", "366"),
@@ -1253,4 +1282,59 @@ fn otel_config_defaults_overrides_and_validation() {
             "expected InvalidValue for {key}={bad}, got {err:?}"
         );
     }
+}
+
+#[test]
+fn production_config_rejects_default_db_non_loopback_worker_metrics_and_http_sidrune() {
+    let mut cfg = production_test_config();
+    cfg.metrics_bearer_token = Some(SecretString::from(
+        "prod-metrics-bearer-token-at-least-32-bytes",
+    ));
+    assert!(cfg.validate().is_ok());
+
+    let mut default_db = cfg.clone();
+    default_db.database_url = SecretString::from(
+        "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent".to_owned(),
+    );
+    assert!(matches!(
+        default_db.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "DATABASE_URL",
+            ..
+        })
+    ));
+
+    let mut open_worker_metrics = cfg.clone();
+    open_worker_metrics.operational_endpoints.metrics = false;
+    open_worker_metrics.worker_metrics_bind_addr = Some("0.0.0.0:9091".to_owned());
+    open_worker_metrics.metrics_bearer_token = None;
+    assert!(matches!(
+        open_worker_metrics.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "METRICS_BEARER_TOKEN",
+            ..
+        })
+    ));
+
+    let mut bad_sidrune = cfg.clone();
+    bad_sidrune.llm_provider = LlmProviderKind::Sidrune;
+    bad_sidrune.sidrune_api_key = Some(SecretString::from("sk-sidrune"));
+    bad_sidrune.sidrune_base_url = "http://insecure.example.com/v1".to_owned();
+    assert!(matches!(
+        bad_sidrune.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "SIDRUNE_BASE_URL",
+            ..
+        })
+    ));
+
+    let mut bad_bind = cfg;
+    bad_bind.api_bind_addr = "not-a-socket".to_owned();
+    assert!(matches!(
+        bad_bind.validate(),
+        Err(ConfigError::InvalidValue {
+            key: "API_BIND_ADDR",
+            ..
+        })
+    ));
 }

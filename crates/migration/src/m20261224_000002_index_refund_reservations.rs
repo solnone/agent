@@ -12,8 +12,8 @@ impl MigrationTrait for Migration {
         manager
             .get_connection()
             .execute_unprepared(
-                "CREATE INDEX idx_refund_cases_order_id ON refund_cases (order_id); \
-                 CREATE INDEX idx_refund_tx_case_status ON refund_transactions (case_id, status);",
+                "CREATE INDEX IF NOT EXISTS idx_refund_cases_order_id ON refund_cases (order_id); \
+                 CREATE INDEX IF NOT EXISTS idx_refund_tx_case_status ON refund_transactions (case_id, status);",
             )
             .await?;
         Ok(())
@@ -23,7 +23,7 @@ impl MigrationTrait for Migration {
         manager
             .get_connection()
             .execute_unprepared(
-                "DROP INDEX idx_refund_tx_case_status; DROP INDEX idx_refund_cases_order_id;",
+                "DROP INDEX IF EXISTS idx_refund_tx_case_status; DROP INDEX IF EXISTS idx_refund_cases_order_id;",
             )
             .await?;
         Ok(())

@@ -1,17 +1,28 @@
-import { authHeaders, fetchJson, generateOrderNo, out } from "./modules/api.js";
 import {
-  decide,
+  authHeaders,
+  fetchJson,
+  generateOrderNo,
+  out,
+  setOnUnauthorized,
+  withButtonBusy,
+} from "./modules/api.js";
+import {
+  closeDecisionDialog,
   initApprovalsPagination,
+  initDecisionDialog,
   loadApprovals,
+  openDecisionDialog,
   resetApprovalsPager,
   verifyAudit,
 } from "./modules/approvals.js";
 import { closeCaseDetail, inspectCase, retryNotification } from "./modules/case_detail.js";
 import {
+  closeManualResolveDialog,
   initCasesPagination,
+  initManualResolveDialog,
   loadCases,
-  manualResolveCase,
   onCaseStatusFilterChange,
+  openManualResolveDialog,
   resetCasesPager,
 } from "./modules/cases.js";
 import {
@@ -30,16 +41,17 @@ import {
   resetRecentLineUsersSelect,
 } from "./modules/orders.js";
 import {
+  bumpAuthGeneration,
   canCreateOrders,
   canManageUsers,
   canReadApprovals,
   canReadAuditLogs,
   getJwtToken,
-  nextOrderLoadSeq,
   setCurrentUserRole,
   setJwtToken,
 } from "./modules/state.js";
 import {
+  closeResetPasswordDialog,
   createUser,
   initResetPasswordDialog,
   initUsersPagination,
@@ -58,25 +70,24 @@ function updateAuthUi(roleLabel) {
   const logoutBtn = document.getElementById("logoutBtn");
   const createSection = document.getElementById("createOrderSection");
   const userOpsCard = document.getElementById("userOpsCard");
+  const approvalsCard = document.getElementById("approvalsCard");
   const manualReviewCard = document.getElementById("manualReviewCard");
   const notificationsCard = document.getElementById("notificationsCard");
+  const verifyAuditBtn = document.getElementById("verifyAuditBtn");
+  const refreshLineUsersBtn = document.getElementById("refreshLineUsersBtn");
   const roleHint = document.getElementById("orderRoleHint");
 
   if (currentUserRole) {
     statusEl.textContent = `已登入 (${currentUserRole})`;
     logoutBtn.classList.remove("hidden");
-    if (canManageUsers(currentUserRole)) {
-      userOpsCard?.classList.remove("hidden");
-    } else {
-      userOpsCard?.classList.add("hidden");
-    }
-    if (canReadApprovals(currentUserRole)) {
-      manualReviewCard?.classList.remove("hidden");
-      notificationsCard?.classList.remove("hidden");
-    } else {
-      manualReviewCard?.classList.add("hidden");
-      notificationsCard?.classList.add("hidden");
-    }
+    userOpsCard?.classList.toggle("hidden", !canManageUsers(currentUserRole));
+    const showApprovals = canReadApprovals(currentUserRole);
+    approvalsCard?.classList.toggle("hidden", !showApprovals);
+    manualReviewCard?.classList.toggle("hidden", !showApprovals);
+    notificationsCard?.classList.toggle("hidden", !showApprovals);
+    const showAudit = canReadAuditLogs(currentUserRole);
+    verifyAuditBtn?.classList.toggle("hidden", !showAudit);
+    refreshLineUsersBtn?.classList.toggle("hidden", !showAudit);
     if (canCreateOrders(currentUserRole)) {
       createSection?.classList.remove("hidden");
       if (roleHint) {
@@ -85,7 +96,7 @@ function updateAuthUi(roleLabel) {
     } else {
       createSection?.classList.add("hidden");
       if (roleHint) {
-        roleHint.textContent = canReadAuditLogs(currentUserRole)
+        roleHint.textContent = showAudit
           ? `目前角色 (${currentUserRole}) 可查詢訂單與載入最近 LINE 用戶；建立訂單需 ADMIN 角色。`
           : `目前角色 (${currentUserRole}) 可查詢訂單；自動帶入 LINE 用戶需 ADMIN/AUDITOR/FINANCE_APPROVER，建立訂單需 ADMIN 角色。`;
       }
@@ -95,25 +106,76 @@ function updateAuthUi(roleLabel) {
     logoutBtn.classList.add("hidden");
     createSection?.classList.add("hidden");
     userOpsCard?.classList.add("hidden");
+    approvalsCard?.classList.remove("hidden");
     manualReviewCard?.classList.add("hidden");
     notificationsCard?.classList.add("hidden");
+    verifyAuditBtn?.classList.add("hidden");
+    refreshLineUsersBtn?.classList.add("hidden");
     if (roleHint) {
       roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
     }
   }
 }
 
+function clearSessionUi(statusMessage = null) {
+  setJwtToken("");
+  bumpAuthGeneration();
+  closeCaseDetail();
+  closeResetPasswordDialog();
+  closeDecisionDialog();
+  closeManualResolveDialog();
+  updateAuthUi(null);
+  if (statusMessage) {
+    const statusEl = document.getElementById("authStatus");
+    if (statusEl) statusEl.textContent = statusMessage;
+  }
+  resetRecentLineUsersSelect();
+  resetApprovalsPager();
+  resetNotificationsView();
+  resetCasesPager();
+  resetUsersPager();
+  for (const id of ["password", "orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  document.getElementById("approvalRows").innerHTML =
+    '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
+  const orderRows = document.getElementById("customerOrderRows");
+  if (orderRows) {
+    orderRows.innerHTML =
+      '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
+  }
+  const userRows = document.getElementById("userRows");
+  if (userRows) {
+    userRows.innerHTML =
+      '<tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
+  }
+  const manualRows = document.getElementById("manualReviewRows");
+  if (manualRows) {
+    manualRows.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
+  }
+}
+
 async function login() {
-  const email = document.getElementById("email").value;
-  const password = document.getElementById("password").value;
+  const emailEl = document.getElementById("email");
+  const passwordEl = document.getElementById("password");
+  const email = emailEl.value;
+  const password = passwordEl.value;
   const { ok, data } = await fetchJson("/api/v1/auth/login", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ email, password }),
   });
-  out(data);
+  if (data && typeof data === "object" && "access_token" in data) {
+    const { access_token: _redacted, ...safe } = data;
+    out(safe);
+  } else {
+    out(data);
+  }
   if (!ok || !data) return;
 
+  passwordEl.value = "";
+  bumpAuthGeneration();
   setJwtToken(data.access_token);
   updateAuthUi(data.role);
   if (canCreateOrders(data.role)) {
@@ -137,55 +199,51 @@ async function login() {
 
 async function logout() {
   if (!getJwtToken()) {
-    updateAuthUi(null);
+    clearSessionUi();
     return;
   }
   const { status, data } = await fetchJson("/api/v1/auth/logout", {
     method: "POST",
     headers: authHeaders(),
   });
-  setJwtToken("");
-  nextOrderLoadSeq();
-  closeCaseDetail();
-  updateAuthUi(null);
-  resetRecentLineUsersSelect();
-  resetApprovalsPager();
-  resetNotificationsView();
-  resetCasesPager();
-  resetUsersPager();
-  for (const id of ["orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
-    const el = document.getElementById(id);
-    if (el) el.value = "";
-  }
-  document.getElementById("approvalRows").innerHTML =
-    '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
-  const orderRows = document.getElementById("customerOrderRows");
-  if (orderRows) {
-    orderRows.innerHTML =
-      '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
-  }
-  const userRows = document.getElementById("userRows");
-  if (userRows) {
-    userRows.innerHTML =
-      '<tr><td colspan="5" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
-  }
-  const manualRows = document.getElementById("manualReviewRows");
-  if (manualRows) {
-    manualRows.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
-  }
+  clearSessionUi();
   out(data ?? { status });
 }
 
 document.addEventListener("DOMContentLoaded", () => {
+  setOnUnauthorized(() => {
+    if (getJwtToken()) {
+      clearSessionUi("連線已過期，請重新登入");
+      out("JWT 已過期或失效，請重新登入");
+    }
+  });
   initResetPasswordDialog();
+  initDecisionDialog();
+  initManualResolveDialog();
   initApprovalsPagination();
   initNotificationsPagination();
   initCasesPagination();
   initUsersPagination();
-  document.getElementById("loginBtn")?.addEventListener("click", login);
-  document.getElementById("logoutBtn")?.addEventListener("click", logout);
+  updateAuthUi(null);
+  document.getElementById("loginForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    withButtonBusy(document.getElementById("loginBtn"), login);
+  });
+  document.getElementById("logoutBtn")?.addEventListener("click", (event) => {
+    withButtonBusy(event.currentTarget, logout);
+  });
+  document.getElementById("createOrderForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    withButtonBusy(document.getElementById("createOrderBtn"), createOrder);
+  });
+  document.getElementById("createUserForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    withButtonBusy(document.getElementById("createUserBtn"), createUser);
+  });
   document.getElementById("refreshBtn")?.addEventListener("click", loadApprovals);
-  document.getElementById("verifyAuditBtn")?.addEventListener("click", verifyAudit);
+  document.getElementById("verifyAuditBtn")?.addEventListener("click", (event) => {
+    withButtonBusy(event.currentTarget, verifyAudit);
+  });
   document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
   document
     .getElementById("refreshNotificationsBtn")
@@ -202,9 +260,7 @@ document.addEventListener("DOMContentLoaded", () => {
   document
     .getElementById("loadCustomerOrdersBtn")
     ?.addEventListener("click", loadCustomerOrders);
-  document.getElementById("createOrderBtn")?.addEventListener("click", createOrder);
   document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
-  document.getElementById("createUserBtn")?.addEventListener("click", createUser);
   document.getElementById("refreshCasesBtn")?.addEventListener("click", loadCases);
   document.getElementById("caseStatusFilter")?.addEventListener("change", onCaseStatusFilterChange);
   document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
@@ -228,31 +284,35 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!target) return;
     const action = target.dataset.action;
     if (action === "inspect" && target.dataset.caseId && target.dataset.taskId) {
-      inspectCase(target.dataset.caseId, target.dataset.taskId);
+      inspectCase(target.dataset.caseId, target.dataset.taskId, target.dataset.requiredRole || "");
     } else if (action === "inspect-case" && target.dataset.caseId) {
-      inspectCase(target.dataset.caseId, "");
+      inspectCase(target.dataset.caseId, "", "");
     } else if (action === "retry-notification" && target.dataset.notificationId) {
-      retryNotification(target.dataset.notificationId, target.dataset.caseId || "");
+      withButtonBusy(target, () =>
+        retryNotification(target.dataset.notificationId, target.dataset.caseId || "")
+      );
     } else if (action === "retry-queue-notification" && target.dataset.notificationId) {
-      retrySingleNotification(target.dataset.notificationId);
+      withButtonBusy(target, () => retrySingleNotification(target.dataset.notificationId));
     } else if (
       action === "manual-resolve" &&
       target.dataset.caseId &&
       target.dataset.resolution
     ) {
-      manualResolveCase(target.dataset.caseId, target.dataset.resolution);
+      openManualResolveDialog(target.dataset.caseId, target.dataset.resolution);
     } else if (action === "decide" && target.dataset.taskId && target.dataset.decision) {
-      decide(target.dataset.taskId, target.dataset.decision);
+      openDecisionDialog(target.dataset.taskId, target.dataset.decision);
     } else if (action === "update-user-role" && target.dataset.userId) {
       const userId = target.dataset.userId;
       const select = Array.from(document.querySelectorAll("select[data-user-role-select]")).find(
         (el) => el.dataset.userRoleSelect === userId
       );
       if (select) {
-        patchUser(userId, { role: select.value });
+        withButtonBusy(target, () => patchUser(userId, { role: select.value }));
       }
     } else if (action === "toggle-user-active" && target.dataset.userId) {
-      patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" });
+      withButtonBusy(target, () =>
+        patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" })
+      );
     } else if (action === "reset-user-password" && target.dataset.userId) {
       openResetPasswordDialog(target.dataset.userId, target.dataset.userEmail || "");
     }

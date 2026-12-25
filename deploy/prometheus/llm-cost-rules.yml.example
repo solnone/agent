@@ -86,7 +86,11 @@ groups:
       - record: refund_agent:llm_estimated_cost_usd:increase1h
         expr: |
           (
-            sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[1h])) / 1e6
+            clamp_min(
+              sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[1h]))
+              - (sum by (provider, model) (increase(llm_tokens_total{token_type="cached_input"}[1h])) or (0 * sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[1h])))),
+              0
+            ) / 1e6
             * on(provider, model) group_left() llm_model_input_price_per_1m_usd
           )
           +
@@ -103,7 +107,11 @@ groups:
       - record: refund_agent:llm_estimated_cost_usd:increase24h
         expr: |
           (
-            sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[24h])) / 1e6
+            clamp_min(
+              sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[24h]))
+              - (sum by (provider, model) (increase(llm_tokens_total{token_type="cached_input"}[24h])) or (0 * sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[24h])))),
+              0
+            ) / 1e6
             * on(provider, model) group_left() llm_model_input_price_per_1m_usd
           )
           +
@@ -128,6 +136,17 @@ groups:
 
   - name: refund_agent_llm_cost_alerts
     rules:
+      - alert: LlmUnpricedModelTraffic
+        expr: |
+          sum by (provider, model) (increase(llm_tokens_total{token_type="input"}[1h])) > 0
+          unless on(provider, model) llm_model_input_price_per_1m_usd
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM traffic detected for a model without pricing rules"
+          description: "Provider={{ $labels.provider }} model={{ $labels.model }} emitted token metrics but has no matching entry in llm_model_input_price_per_1m_usd."
+
       - alert: LlmDailyEstimatedCostHigh
         expr: refund_agent:llm_estimated_cost_usd_total:increase24h > 50
         for: 10m

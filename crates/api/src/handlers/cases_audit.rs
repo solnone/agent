@@ -19,7 +19,7 @@ use uuid::Uuid;
 use workflows::WorkflowStatusSnapshot;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ErrorEnvelope},
     handlers::common::{APPROVAL_QUEUE_ROLES, AUDIT_READ_ROLES, ORDER_READ_ROLES, load_case},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -159,8 +159,12 @@ impl From<AuditLogEntry> for AuditLogDto {
 pub struct AuditLogQuery {
     pub entity_type: Option<String>,
     pub entity_id: Option<String>,
+    /// Comma-separated action names to return most recent first (e.g. `LINE_MESSAGE_RECEIVED,LINE_USER_FOLLOWED`).
+    pub actions: Option<String>,
     pub after_id: Option<i64>,
     pub limit: Option<u64>,
+    /// Optional sort direction (`asc` default; `desc` when filtering by `actions`).
+    pub order: Option<String>,
 }
 
 /// Query parameters for windowed audit hash-chain verification.
@@ -380,28 +384,51 @@ pub async fn list_audit_logs(
         .unwrap_or(DEFAULT_AUDIT_LIST_LIMIT)
         .clamp(1, MAX_AUDIT_LIST_LIMIT);
 
-    let entries = match (query.entity_type.as_deref(), query.entity_id.as_deref()) {
-        (Some(etype), Some(eid)) => {
-            let etype = etype.trim();
-            let eid = eid.trim();
-            if etype.is_empty() || eid.is_empty() {
-                return Err(ApiError::bad_request(
-                    "entity_type and entity_id must not be empty when filtering",
-                )
-                .with_trace_id(&trace_id));
-            }
-            state
-                .audit_logs
-                .list_by_entity_after_id(etype, eid, after_id, limit)
-                .await
-        }
-        (Some(_), None) | (None, Some(_)) => {
+    let entries = if let Some(raw_actions) = query.actions.as_deref() {
+        let actions: Vec<String> = raw_actions
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if actions.is_empty() {
             return Err(ApiError::bad_request(
-                "entity_type and entity_id must both be provided when filtering",
+                "actions must include at least one non-empty action name",
             )
             .with_trace_id(&trace_id));
         }
-        (None, None) => state.audit_logs.list_after_id(after_id, limit).await,
+        let _desc = query
+            .order
+            .as_deref()
+            .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+        state
+            .audit_logs
+            .list_recent_by_actions(&actions, limit)
+            .await
+    } else {
+        match (query.entity_type.as_deref(), query.entity_id.as_deref()) {
+            (Some(etype), Some(eid)) => {
+                let etype = etype.trim();
+                let eid = eid.trim();
+                if etype.is_empty() || eid.is_empty() {
+                    return Err(ApiError::bad_request(
+                        "entity_type and entity_id must not be empty when filtering",
+                    )
+                    .with_trace_id(&trace_id));
+                }
+                state
+                    .audit_logs
+                    .list_by_entity_after_id(etype, eid, after_id, limit)
+                    .await
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ApiError::bad_request(
+                    "entity_type and entity_id must both be provided when filtering",
+                )
+                .with_trace_id(&trace_id));
+            }
+            (None, None) => state.audit_logs.list_after_id(after_id, limit).await,
+        }
     }
     .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
@@ -511,9 +538,13 @@ pub(crate) async fn collect_case_attachments(
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
     let mut seen: HashSet<Uuid> = combined.iter().map(|a| a.id).collect();
+    let include_unlinked = !case.status.is_terminal();
     for att in wf_attachments {
-        // Include unlinked workflow attachments without leaking files explicitly bound to other cases.
-        if (att.case_id.is_none() || att.case_id == Some(case.id)) && seen.insert(att.id) {
+        // Include unlinked workflow attachments only while the case is active so closed
+        // cases sharing a reused workflow_id do not inherit later unlinked uploads.
+        let matches_case =
+            att.case_id == Some(case.id) || (include_unlinked && att.case_id.is_none());
+        if matches_case && seen.insert(att.id) {
             combined.push(att);
         }
     }
@@ -555,9 +586,10 @@ pub async fn list_case_attachments(
     params(("attachment_id" = Uuid, Path, description = "Attachment ID")),
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Attachment binary content", content_type = "application/octet-stream"),
-        (status = 403, description = "Forbidden role"),
-        (status = 404, description = "Attachment not found")
+        (status = 200, description = "Attachment binary content (image/jpeg, image/png, image/webp, image/gif)", content_type = "image/*"),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden role", body = ErrorEnvelope),
+        (status = 404, description = "Attachment not found", body = ErrorEnvelope)
     )
 )]
 pub async fn get_attachment_content(

@@ -36,6 +36,7 @@ fn eval_input(tag: &str, order_no: &str, requested_minor: i64) -> EvaluateCaseIn
         reason: format!("{tag} reason"),
         customer_summary: format!("{tag} summary"),
         approval_sla_secs: 60,
+        evaluated_at: None,
     }
 }
 
@@ -62,6 +63,7 @@ fn reconcile_input(
         case_id: eval.case_id,
         order_no: eval.order_no.clone(),
         tx_id,
+        fail_on_not_found: false,
     }
 }
 
@@ -106,6 +108,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 reason: "買錯商品".to_owned(),
                 customer_summary: "auto approve test".to_owned(),
                 approval_sla_secs: 60,
+                evaluated_at: None,
             },
         )
         .await
@@ -141,6 +144,7 @@ async fn execute_after_commit_timeout_reconciles_without_double_refund() {
                 case_id: eval.case_id,
                 order_no: "ORD-2026-002".to_owned(),
                 tx_id,
+                fail_on_not_found: false,
             },
         )
         .await
@@ -189,6 +193,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
                 reason: "買錯商品".to_owned(),
                 customer_summary: "auto approve retry test".to_owned(),
                 approval_sla_secs: 60,
+                evaluated_at: None,
             },
         )
         .await
@@ -222,6 +227,7 @@ async fn execute_before_commit_timeout_reconciles_safe_retry_once() {
                 case_id: eval.case_id,
                 order_no: "ORD-2026-002".to_owned(),
                 tx_id,
+                fail_on_not_found: false,
             },
         )
         .await
@@ -257,6 +263,7 @@ async fn evaluate_case_retry_is_idempotent_and_avoids_duplicate_approval_tasks()
         reason: "已經出貨想取消".to_owned(),
         customer_summary: "retry idempotency".to_owned(),
         approval_sla_secs: 60,
+        evaluated_at: None,
     };
 
     let first = env
@@ -300,6 +307,7 @@ async fn escalate_approval_task_marks_both_task_and_case_escalated() {
                 reason: "SLA 測試".to_owned(),
                 customer_summary: "sla test".to_owned(),
                 approval_sla_secs: 60,
+                evaluated_at: None,
             },
         )
         .await
@@ -885,11 +893,11 @@ async fn notify_line_customer_with_outbox_persists_failure_and_dedupes_sent() {
         }),
     };
 
-    assert!(
-        env.run(RefundActivities::notify_line_customer, input.clone())
-            .await
-            .is_err()
-    );
+    // First attempt fails transiently at LINE, persists the row in PENDING with backoff,
+    // and returns Ok(()) so Temporal does not immediately double-retry against the outbox.
+    env.run(RefundActivities::notify_line_customer, input.clone())
+        .await
+        .unwrap();
     let failed = outbox
         .find_by_dedupe_key(&dedupe_key)
         .await

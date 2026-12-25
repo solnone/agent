@@ -4,7 +4,7 @@ groups:
   - name: refund_agent_llm
     rules:
       - alert: LlmCallTimeoutSpike
-        expr: increase(llm_calls_total{outcome="timeout"}[5m]) > 0
+        expr: sum by (stage) (increase(llm_calls_total{outcome="timeout"}[5m])) > 0
         for: 1m
         labels:
           severity: warning
@@ -92,13 +92,22 @@ groups:
           description: "Circuit breaker opened for primary provider={{ $labels.primary }}; traffic is bypassing to fallback during cooldown."
 
       - alert: LlmWorkflowGracefulFallbackTriggered
-        expr: increase(llm_workflow_fallback_total[5m]) > 0
+        expr: sum(increase(llm_workflow_fallback_total[5m])) > 0
         for: 0m
         labels:
           severity: critical
         annotations:
           summary: "Workflow LLM graceful fallback triggered after retry exhaustion"
           description: "{{ $value }} customer message(s) fell back to a temporary busy reply after exhausting all Temporal retries."
+
+      - alert: LlmPromptInjectionSpike
+        expr: sum(increase(llm_prompt_injection_blocked_total[5m])) >= 5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated prompt-injection attempts blocked"
+          description: "{{ $value }} customer message(s) triggered prompt-injection guardrails over the last 5 minutes."
 
       - alert: LlmTokenBurnRateHigh
         expr: |

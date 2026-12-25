@@ -11,6 +11,7 @@ use crate::error::ApiError;
 
 const DEFAULT_LOGIN_MAX_ATTEMPTS: u32 = 30;
 const DEFAULT_LOGIN_WINDOW_SECS: u64 = 60;
+const ACCOUNT_RATE_LIMIT_MULTIPLIER: u32 = 2;
 const IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
 
 const DEFAULT_WEBHOOK_MAX_EVENTS: u32 = 20;
@@ -142,8 +143,9 @@ impl LoginRateLimiter {
         .await
     }
 
-    /// Applies composite rate limiting on both `(client_ip, email)` and `client_ip`
-    /// (`3 * max_attempts`) without incrementing either bucket when a request is rejected.
+    /// Applies composite rate limiting on `(client_ip, email_hash)`, `email_hash`
+    /// (`2 * max_attempts`), and `client_ip` (`3 * max_attempts`) without incrementing
+    /// any bucket when a request is rejected.
     pub async fn check_and_record_login(
         &self,
         client_ip: &str,
@@ -151,13 +153,22 @@ impl LoginRateLimiter {
     ) -> Result<(), RateLimitError> {
         let ip = client_ip.trim();
         let normalized_email = email.trim().to_ascii_lowercase();
-        let pair_key = format!("pair:{ip}:{normalized_email}");
+        let email_hash = infrastructure::sha256_hex(normalized_email.as_bytes());
+        let pair_key = format!("pair:{ip}:{email_hash}");
+        let acct_key = format!("acct:{email_hash}");
         let ip_key = format!("ip:{ip}");
+        let acct_limit = self
+            .max_attempts
+            .saturating_mul(ACCOUNT_RATE_LIMIT_MULTIPLIER);
         let ip_limit = self.max_attempts.saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
 
         evaluate_buckets(
             self.store.as_ref(),
-            &[(&pair_key, self.max_attempts), (&ip_key, ip_limit)],
+            &[
+                (&pair_key, self.max_attempts),
+                (&acct_key, acct_limit),
+                (&ip_key, ip_limit),
+            ],
             self.window_secs,
         )
         .await
@@ -324,6 +335,26 @@ mod tests {
         assert!(matches!(
             limiter
                 .check_and_record_login("10.0.0.3", "u4@example.com")
+                .await,
+            Err(RateLimitError::Limited { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn login_rate_limiter_blocks_distributed_multi_ip_account_attack() {
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60));
+        // Account limit is 2 * 2 = 4 across distinct IPs.
+        for ip in ["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4"] {
+            assert!(
+                limiter
+                    .check_and_record_login(ip, "victim@example.com")
+                    .await
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            limiter
+                .check_and_record_login("10.1.0.5", "victim@example.com")
                 .await,
             Err(RateLimitError::Limited { .. })
         ));

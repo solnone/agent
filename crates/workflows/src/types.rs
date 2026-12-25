@@ -126,6 +126,9 @@ pub struct EvaluateCaseInput {
     pub reason: String,
     pub customer_summary: String,
     pub approval_sla_secs: u64,
+    /// Deterministic workflow timestamp captured when scheduling evaluation.
+    #[serde(default)]
+    pub evaluated_at: Option<DateTime<Utc>>,
 }
 
 /// Output from `RefundActivities::evaluate_eligibility_and_prepare_case`.
@@ -198,6 +201,19 @@ pub struct ReconcileRefundActivityInput {
     pub case_id: Uuid,
     pub order_no: String,
     pub tx_id: Uuid,
+    /// Marks `NotFound` transactions `Failed` and moves the case to `FailedManualReview`
+    /// on the final workflow payment attempt so reserved balance is released cleanly.
+    #[serde(default)]
+    pub fail_on_not_found: bool,
+}
+
+/// Input for `RefundActivities::reconcile_case_payment_on_exhaustion`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileCasePaymentInput {
+    pub workflow_id: String,
+    pub trace_id: String,
+    pub case_id: Uuid,
+    pub order_no: String,
 }
 
 /// Outcome from querying the payment gateway by `provider_idempotency_key`.

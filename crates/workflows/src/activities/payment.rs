@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use domain::ActorType;
 use infrastructure::{
-    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
-    RefundExecutionService,
+    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileCaseLatestCommand, ReconcileRefundCommand,
+    ReconcileRefundOutcome, RefundExecutionService,
 };
 use temporalio_sdk::activities::ActivityError;
 
 use crate::types::{
-    ExecuteRefundActivityInput, ExecuteRefundActivityOutput, ReconcileRefundActivityInput,
-    ReconcileRefundActivityOutput,
+    ExecuteRefundActivityInput, ExecuteRefundActivityOutput, ReconcileCasePaymentInput,
+    ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
 };
 
 use super::{RefundActivities, errors::map_refund_execution_error};
@@ -82,24 +82,48 @@ pub(super) async fn run_reconcile_refund_payment(
             order_no: Some(input.order_no.clone()),
             actor_type: ActorType::Workflow,
             actor_id: "temporal-refund-worker".to_owned(),
+            fail_on_not_found: input.fail_on_not_found,
         })
         .await
         .map_err(map_refund_execution_error)?;
 
+    Ok(map_reconcile_outcome(outcome))
+}
+
+pub(super) async fn run_reconcile_case_payment_on_exhaustion(
+    act: &RefundActivities,
+    input: &ReconcileCasePaymentInput,
+) -> Result<Option<ReconcileRefundActivityOutput>, ActivityError> {
+    let outcome = build_executor(act)
+        .reconcile_latest_open_for_case(ReconcileCaseLatestCommand {
+            trace_id: input.trace_id.clone(),
+            case_id: input.case_id,
+            order_no: Some(input.order_no.clone()),
+            actor_type: ActorType::Workflow,
+            actor_id: "temporal-refund-worker".to_owned(),
+            fail_on_not_found: true,
+        })
+        .await
+        .map_err(map_refund_execution_error)?;
+
+    Ok(outcome.map(map_reconcile_outcome))
+}
+
+fn map_reconcile_outcome(outcome: ReconcileRefundOutcome) -> ReconcileRefundActivityOutput {
     match outcome {
         ReconcileRefundOutcome::AlreadySucceeded { tx, .. } => {
-            Ok(ReconcileRefundActivityOutput::ConfirmedSucceeded {
+            ReconcileRefundActivityOutput::ConfirmedSucceeded {
                 provider_tx_id: tx.provider_tx_id.unwrap_or_default(),
-            })
+            }
         }
         ReconcileRefundOutcome::ConfirmedSucceeded { provider_tx_id, .. } => {
-            Ok(ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id })
+            ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id }
         }
         ReconcileRefundOutcome::NotFoundSafeToRetry { .. } => {
-            Ok(ReconcileRefundActivityOutput::NotFoundSafeToRetry)
+            ReconcileRefundActivityOutput::NotFoundSafeToRetry
         }
         ReconcileRefundOutcome::ConfirmedFailed { reason, .. } => {
-            Ok(ReconcileRefundActivityOutput::ConfirmedFailed { reason })
+            ReconcileRefundActivityOutput::ConfirmedFailed { reason }
         }
     }
 }

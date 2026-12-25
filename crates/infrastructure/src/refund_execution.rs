@@ -64,6 +64,20 @@ pub struct ReconcileRefundCommand {
     pub order_no: Option<String>,
     pub actor_type: ActorType,
     pub actor_id: String,
+    /// When `true`, marks a `NotFound` transaction `Failed` and moves the case to `FailedManualReview`
+    /// instead of leaving it `Pending` (used on the final workflow retry attempt or exhaustion).
+    pub fail_on_not_found: bool,
+}
+
+/// Command to reconcile the latest open (balance-holding) refund transaction for a case.
+#[derive(Debug, Clone)]
+pub struct ReconcileCaseLatestCommand {
+    pub trace_id: String,
+    pub case_id: Uuid,
+    pub order_no: Option<String>,
+    pub actor_type: ActorType,
+    pub actor_id: String,
+    pub fail_on_not_found: bool,
 }
 
 /// Outcome of reconciling an uncertain refund transaction.
@@ -260,6 +274,33 @@ impl RefundExecutionService {
         let result = self.reconcile_refund_inner(cmd).await;
         record_reconcile_metrics(&result);
         result
+    }
+
+    /// Reconciles the latest balance-holding (`PENDING` / `UNKNOWN_TIMEOUT`) transaction for `cmd.case_id`.
+    /// Returns `Ok(None)` when no unresolved transaction exists for the case.
+    pub async fn reconcile_latest_open_for_case(
+        &self,
+        cmd: ReconcileCaseLatestCommand,
+    ) -> Result<Option<ReconcileRefundOutcome>, RefundExecutionError> {
+        let txs = self.refund_txs.list_by_case(cmd.case_id).await?;
+        let Some(open_tx) = txs
+            .into_iter()
+            .rev()
+            .find(|tx| tx.status.holds_refund_balance())
+        else {
+            return Ok(None);
+        };
+        self.reconcile_refund(ReconcileRefundCommand {
+            trace_id: cmd.trace_id,
+            tx_id: open_tx.id,
+            expected_case_id: Some(cmd.case_id),
+            order_no: cmd.order_no,
+            actor_type: cmd.actor_type,
+            actor_id: cmd.actor_id,
+            fail_on_not_found: cmd.fail_on_not_found,
+        })
+        .await
+        .map(Some)
     }
 
     async fn reconcile_refund_inner(
@@ -586,7 +627,7 @@ impl RefundExecutionService {
         case: &RefundCase,
         tx: &RefundTransaction,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
-        if case.status == RefundCaseStatus::FailedManualReview {
+        if case.status == RefundCaseStatus::FailedManualReview || cmd.fail_on_not_found {
             let reason =
                 "gateway reports no record for idempotency key; no refund was disbursed".to_owned();
             let updated_tx = self

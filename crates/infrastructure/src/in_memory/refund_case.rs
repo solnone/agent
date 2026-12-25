@@ -142,7 +142,7 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
         if case.version != expected_version {
-            return Err(DomainError::Conflict(format!(
+            return Err(DomainError::OptimisticLockConflict(format!(
                 "optimistic lock failure updating refund case {id}: expected version {expected_version}, actual {}",
                 case.version
             )));
@@ -178,6 +178,10 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         case.order_id = order_id;
         case.requested_amount = requested_amount;
         case.reason = reason;
+        case.version = case
+            .version
+            .checked_add(1)
+            .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
         case.updated_at = Utc::now();
         Ok(case.clone())
     }
@@ -186,11 +190,22 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         &self,
         customer_line_id: &str,
         since: DateTime<Utc>,
+        exclude_case_id: Option<Uuid>,
     ) -> Result<u32, DomainError> {
         let guard = self.cases.lock().map_err(|e| lock_err(&e))?;
         let count = guard
             .values()
-            .filter(|c| c.customer_line_id == customer_line_id && c.created_at >= since)
+            .filter(|c| {
+                c.customer_line_id == customer_line_id
+                    && c.created_at >= since
+                    && Some(c.id) != exclude_case_id
+                    && !matches!(
+                        c.status,
+                        RefundCaseStatus::AutoRejected
+                            | RefundCaseStatus::HumanRejected
+                            | RefundCaseStatus::Expired
+                    )
+            })
             .count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))
     }

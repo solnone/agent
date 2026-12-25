@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import init_prod_env  # noqa: E402
 import list_llm_models as llm_models  # noqa: E402
 
 
@@ -188,6 +189,153 @@ class ListLlmModelsCheckTests(unittest.TestCase):
 
         self.assertEqual(conflict_code, 1)
         self.assertIn("cannot be used together", stderr.getvalue())
+
+    def test_all_check_exits_nonzero_when_no_provider_keys_configured(self) -> None:
+        env_path = self._write_env("LLM_PROVIDER=mock\n")
+        stdout = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["list_llm_models.py", "--env-file", str(env_path), "--all", "--check"],
+            ),
+            redirect_stdout(stdout),
+        ):
+            code = llm_models.main()
+
+        self.assertEqual(code, 1)
+        self.assertIn("No provider API keys are configured", stdout.getvalue())
+
+        stdout_json = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "list_llm_models.py",
+                    "--env-file",
+                    str(env_path),
+                    "--all",
+                    "--check",
+                    "--json",
+                ],
+            ),
+            redirect_stdout(stdout_json),
+        ):
+            json_code = llm_models.main()
+
+        self.assertEqual(json_code, 1)
+        payload = json.loads(stdout_json.getvalue())
+        self.assertFalse(payload["check_passed"])
+
+    def test_all_check_includes_configured_provider_with_missing_key(self) -> None:
+        env_path = self._write_env(
+            "LLM_PROVIDER=openai\n"
+            "GEMINI_API_KEY=gemini-key-12345678\n"
+            "GEMINI_MODEL=gemini-3.5-flash-lite\n"
+        )
+        stdout = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                llm_models,
+                "fetch_provider_models",
+                side_effect=lambda provider, cfg, timeout: (
+                    [{"id": "gemini-3.5-flash-lite"}]
+                    if provider == "gemini"
+                    else (_ for _ in ()).throw(RuntimeError("OPENAI_API_KEY is not set"))
+                ),
+            ),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["list_llm_models.py", "--env-file", str(env_path), "--all", "--check"],
+            ),
+            redirect_stdout(stdout),
+        ):
+            code = llm_models.main()
+
+        self.assertEqual(code, 1)
+        self.assertIn("[OK]      gemini", stdout.getvalue())
+        self.assertIn("OPENAI_API_KEY is not set", stdout.getvalue())
+
+    def test_check_mode_rejects_gemini_model_without_generate_content(self) -> None:
+        env_path = self._write_env(
+            "LLM_PROVIDER=gemini\n"
+            "GEMINI_API_KEY=gemini-key-12345678\n"
+            "GEMINI_MODEL=text-embedding-004\n"
+        )
+        stdout = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                llm_models,
+                "fetch_provider_models",
+                return_value=[{"id": "text-embedding-004", "methods": ["embedContent"]}],
+            ),
+            mock.patch.object(
+                sys,
+                "argv",
+                ["list_llm_models.py", "--env-file", str(env_path), "--check"],
+            ),
+            redirect_stdout(stdout),
+        ):
+            code = llm_models.main()
+
+        self.assertEqual(code, 1)
+        self.assertIn("[MISSING]", stdout.getvalue())
+        self.assertIn("generateContent", stdout.getvalue())
+
+    def test_fetch_gemini_models_guards_repeated_page_token(self) -> None:
+        with mock.patch.object(
+            llm_models,
+            "_http_get_json",
+            return_value={
+                "models": [{"name": "models/gemini-3.5-flash-lite"}],
+                "nextPageToken": "loop-token",
+            },
+        ):
+            with self.assertRaisesRegex(RuntimeError, "pagination loop"):
+                llm_models.fetch_gemini_models(
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "fake-key",
+                    5,
+                )
+
+
+class InitProdEnvTests(unittest.TestCase):
+    def test_render_env_file_generates_secrets_and_sets_storage(self) -> None:
+        template = (
+            "# comment\n"
+            "POSTGRES_PASSWORD=\n"
+            "JWT_SECRET=\n"
+            "AUDIT_HMAC_KEY=\n"
+            "METRICS_BEARER_TOKEN=\n"
+            "ATTACHMENT_STORAGE_PROVIDER=s3\n"
+            "CUSTOM_KEY=keep-me\n"
+        )
+        rendered, generated = init_prod_env.render_env_file(template, storage="local")
+        self.assertEqual(
+            generated,
+            ["POSTGRES_PASSWORD", "JWT_SECRET", "AUDIT_HMAC_KEY", "METRICS_BEARER_TOKEN"],
+        )
+        self.assertIn("ATTACHMENT_STORAGE_PROVIDER=local\n", rendered)
+        self.assertIn("CUSTOM_KEY=keep-me\n", rendered)
+        parsed = {}
+        for line in rendered.splitlines():
+            if line and not line.startswith("#") and "=" in line:
+                k, _, v = line.partition("=")
+                parsed[k] = v
+        self.assertEqual(len(parsed["POSTGRES_PASSWORD"]), 48)
+        self.assertEqual(len(parsed["JWT_SECRET"]), 64)
+        self.assertEqual(len(parsed["AUDIT_HMAC_KEY"]), 64)
+        self.assertEqual(len(parsed["METRICS_BEARER_TOKEN"]), 64)
+
+    def test_render_env_file_rejects_invalid_storage(self) -> None:
+        with self.assertRaisesRegex(ValueError, "Unsupported storage provider"):
+            init_prod_env.render_env_file("JWT_SECRET=\n", storage="ftp")
 
 
 if __name__ == "__main__":

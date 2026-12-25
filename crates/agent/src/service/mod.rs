@@ -24,7 +24,7 @@ use rig_core::{
     driver::DynModel,
     operation::Completion,
     providers::{gemini, openai},
-    tool::{Tool, ToolContext, tool_definition},
+    tool::{Tool, tool_definition},
 };
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{error, info, warn};
@@ -37,7 +37,7 @@ use crate::{
     },
     intent::{
         AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
-        RefundIntentDecision,
+        RefundIntentDecision, RefundIntentEnvelope,
     },
     tools::{CheckRefundPolicyTool, LookupOrderTool},
 };
@@ -56,6 +56,7 @@ use usage::{
 };
 
 const MAX_TOOL_TURNS: usize = 4;
+const MAX_TOTAL_ANALYSIS_BUDGET_SECS: u64 = 150;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
 
 struct ModelMetadata {
@@ -109,6 +110,11 @@ fn format_timeout(timeout: Duration) -> String {
 
 fn is_slow_call(elapsed: Duration, timeout: Duration) -> bool {
     timeout >= Duration::from_secs(2) && elapsed.saturating_mul(2) >= timeout
+}
+
+fn is_auth_error(err: &rig_core::error::ProviderError) -> bool {
+    let report = err.report();
+    matches!(report.http_status, Some(401 | 403))
 }
 
 fn is_model_not_found_error(err: &rig_core::error::ProviderError) -> bool {
@@ -319,7 +325,27 @@ impl RefundAgent for RigRefundAgent {
                 on_progress.as_ref(),
             )
             .await?;
-        let decision = sanitize_agent_decision(raw_decision);
+        let mut decision = sanitize_agent_decision(raw_decision);
+        if let RefundIntentDecision::ReadyForEvaluation { ref order_no, .. } = decision {
+            let owned = self
+                .orders
+                .find_by_order_no_for_customer(order_no, &input.customer_line_id)
+                .await
+                .map_err(AgentError::Domain)?;
+            if owned.is_none() {
+                warn!(
+                    customer_line_id = %input.customer_line_id,
+                    order_no = %order_no,
+                    "downgrading ReadyForEvaluation with unowned or unknown order_no to NeedClarification"
+                );
+                decision = RefundIntentDecision::NeedClarification {
+                    missing_fields: vec!["order_no".to_owned()],
+                    reply_text: format!(
+                        "查無屬於您帳號的訂單編號「{order_no}」，請確認訂單編號是否正確，或直接回覆「查詢現有訂單」。"
+                    ),
+                };
+            }
+        }
 
         Ok(finalize_analysis(
             audit_ctx,
@@ -341,6 +367,31 @@ impl RigRefundAgent {
     ) -> (&'static str, AgentError) {
         let message_count = log_ctx.messages.len();
         let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
+        if is_auth_error(err) {
+            error!(
+                provider = self.meta.provider,
+                model = %self.meta.model_name,
+                stage = log_ctx.stage,
+                turn = log_ctx.turn,
+                elapsed_ms,
+                error = %err,
+                "LLM provider rejected credentials or authorization (HTTP 401/403)"
+            );
+            metrics::counter!(
+                "llm_provider_auth_errors_total",
+                "provider" => self.meta.provider,
+                "model" => self.meta.model_name.clone()
+            )
+            .increment(1);
+            return (
+                "auth_error",
+                AgentError::Authentication {
+                    provider: self.meta.provider,
+                    detail: format!("{} failed: {err}", log_ctx.stage),
+                },
+            );
+        }
+
         if is_model_not_found_error(err) {
             error!(
                 provider = self.meta.provider,
@@ -386,13 +437,32 @@ impl RigRefundAgent {
         )
     }
 
+    fn remaining_call_timeout(
+        &self,
+        deadline: Option<Instant>,
+        stage: &'static str,
+    ) -> Result<Duration, AgentError> {
+        let Some(dl) = deadline else {
+            return Ok(self.meta.call_timeout);
+        };
+        let remaining = dl.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(AgentError::Provider(format!(
+                "{stage} skipped: analysis deadline budget exhausted"
+            )));
+        }
+        Ok(self.meta.call_timeout.min(remaining))
+    }
+
     async fn call_model_with_timeout(
         &self,
         request: CompletionRequest,
         log_ctx: CallLogContext<'_>,
+        deadline: Option<Instant>,
     ) -> Result<rig_core::completion::CompletionResponse, AgentError> {
+        let effective_timeout = self.remaining_call_timeout(deadline, log_ctx.stage)?;
         let started = Instant::now();
-        let outcome = tokio::time::timeout(self.meta.call_timeout, self.model.call(request)).await;
+        let outcome = tokio::time::timeout(effective_timeout, self.model.call(request)).await;
         let elapsed = started.elapsed();
         let duration_secs = elapsed.as_secs_f64();
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -482,6 +552,89 @@ impl RigRefundAgent {
         result
     }
 
+    async fn finalize_structured_decision(
+        &self,
+        messages: &[Message],
+        schema: schemars::Schema,
+        turn: usize,
+        deadline: Instant,
+        on_progress: Option<&AgentProgressCallback>,
+        usage: &mut LlmUsageAccumulator,
+    ) -> Result<RefundIntentDecision, AgentError> {
+        let finalize_request = CompletionRequest::new(Message::user(
+            "Convert the conversation and tool findings into a JSON object matching {\"decision\": <RefundIntentDecision>}.",
+        ))
+        .preamble("Return ONLY valid JSON matching the provided schema.")
+        .messages(messages.to_vec())
+        .output_schema(schema)
+        .max_tokens(self.meta.max_tokens)
+        .temperature(0.0);
+
+        report_progress(on_progress, "rig structured finalization", turn);
+        let finalize_response = self
+            .call_model_with_timeout(
+                finalize_request,
+                CallLogContext {
+                    stage: "rig structured finalization",
+                    turn,
+                    messages,
+                },
+                Some(deadline),
+            )
+            .await?;
+        usage.record(&finalize_response.usage);
+        Ok(parse_decision_or_clarify(&finalize_response.text()))
+    }
+
+    async fn handle_tool_loop_exhaustion(
+        &self,
+        messages: &[Message],
+        schema: schemars::Schema,
+        deadline: Instant,
+        on_progress: Option<&AgentProgressCallback>,
+        usage: &mut LlmUsageAccumulator,
+    ) -> RefundIntentDecision {
+        if deadline > Instant::now() {
+            match self
+                .finalize_structured_decision(
+                    messages,
+                    schema,
+                    MAX_TOOL_TURNS,
+                    deadline,
+                    on_progress,
+                    usage,
+                )
+                .await
+            {
+                Ok(decision) => return decision,
+                Err(err) => {
+                    warn!(
+                        provider = self.meta.provider,
+                        model = %self.meta.model_name,
+                        error = %err,
+                        "tool-loop exhaustion finalization failed"
+                    );
+                }
+            }
+        }
+
+        warn!(
+            provider = self.meta.provider,
+            model = %self.meta.model_name,
+            max_turns = MAX_TOOL_TURNS,
+            "LLM tool loop exhausted without final decision"
+        );
+        metrics::counter!(
+            "llm_tool_loop_exhausted_total",
+            "provider" => self.meta.provider
+        )
+        .increment(1);
+        RefundIntentDecision::NeedClarification {
+            missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
+            reply_text: "請提供您的訂單編號與退款原因，我們將盡快為您協助處理。".to_owned(),
+        }
+    }
+
     async fn run_tool_loop(
         &self,
         lookup_tool: &LookupOrderTool,
@@ -493,8 +646,14 @@ impl RigRefundAgent {
             Arc::new(tool_definition(lookup_tool)),
             Arc::new(tool_definition(policy_tool)),
         ];
-        let schema = schemars::schema_for!(RefundIntentDecision);
+        let schema = schemars::schema_for!(RefundIntentEnvelope);
         let mut usage = LlmUsageAccumulator::new(self.meta.provider, self.meta.model_name.clone());
+        let total_budget = self
+            .meta
+            .call_timeout
+            .saturating_mul(3)
+            .min(Duration::from_secs(MAX_TOTAL_ANALYSIS_BUDGET_SECS));
+        let deadline = Instant::now() + total_budget;
 
         for turn in 0..MAX_TOOL_TURNS {
             let (last, earlier) = messages
@@ -516,6 +675,7 @@ impl RigRefundAgent {
                         turn,
                         messages,
                     },
+                    Some(deadline),
                 )
                 .await?;
             usage.record(&response.usage);
@@ -526,39 +686,20 @@ impl RigRefundAgent {
             }
 
             if calls.is_empty() {
-                let raw_text = response.text();
-                if let Some(decision) = try_parse_decision(&raw_text) {
+                if let Some(decision) = try_parse_decision(&response.text()) {
                     return Ok((decision, usage.finish()));
                 }
-
-                // Providers such as Gemini reject `output_schema` (`response_mime_type`)
-                // when combined with `tools`; issue a tool-free structured pass if needed.
-                let finalize_request = CompletionRequest::new(Message::user(
-                    "Convert your previous response into a valid RefundIntentDecision JSON object.",
-                ))
-                .preamble(SYSTEM_PREAMBLE)
-                .messages(messages.clone())
-                .output_schema(schema)
-                .max_tokens(self.meta.max_tokens)
-                .temperature(0.0);
-
-                report_progress(on_progress, "rig structured finalization", turn);
-                let finalize_response = self
-                    .call_model_with_timeout(
-                        finalize_request,
-                        CallLogContext {
-                            stage: "rig structured finalization",
-                            turn,
-                            messages,
-                        },
+                let decision = self
+                    .finalize_structured_decision(
+                        messages,
+                        schema,
+                        turn,
+                        deadline,
+                        on_progress,
+                        &mut usage,
                     )
                     .await?;
-                usage.record(&finalize_response.usage);
-
-                return Ok((
-                    parse_decision_or_clarify(&finalize_response.text()),
-                    usage.finish(),
-                ));
+                return Ok((decision, usage.finish()));
             }
 
             report_progress(on_progress, "tool execution", turn);
@@ -568,35 +709,11 @@ impl RigRefundAgent {
             });
         }
 
-        Ok((
-            RefundIntentDecision::NeedClarification {
-                missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-                reply_text: "請提供您的訂單編號與退款原因，我們將盡快為您協助處理。".to_owned(),
-            },
-            usage.finish(),
-        ))
+        let decision = self
+            .handle_tool_loop_exhaustion(messages, schema, deadline, on_progress, &mut usage)
+            .await;
+        Ok((decision, usage.finish()))
     }
-}
-
-async fn invoke_read_only_tool<T>(
-    tool: &T,
-    ctx: &mut ToolContext,
-    args_val: serde_json::Value,
-) -> Result<serde_json::Value, AgentError>
-where
-    T: Tool,
-    T::Args: serde::de::DeserializeOwned,
-    T::Output: serde::Serialize,
-{
-    let args: T::Args = serde_json::from_value(args_val)
-        .map_err(|err| AgentError::ToolExecution(format!("invalid {} args: {err}", T::NAME)))?;
-    let out = tool
-        .call(ctx, args)
-        .await
-        .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
-    serde_json::to_value(out).map_err(|err| {
-        AgentError::ToolExecution(format!("failed to serialize {} output: {err}", T::NAME))
-    })
 }
 
 async fn execute_read_only_calls(
@@ -605,14 +722,11 @@ async fn execute_read_only_calls(
     calls: &[ToolCall],
 ) -> Result<Vec<UserContent>, AgentError> {
     let futures = calls.iter().map(|call| async move {
-        let mut ctx = ToolContext::default();
         let name = call.function.name.as_str();
         let args_val = call.function.arguments_value();
         let payload = match name {
-            LookupOrderTool::NAME => invoke_read_only_tool(lookup_tool, &mut ctx, args_val).await?,
-            CheckRefundPolicyTool::NAME => {
-                invoke_read_only_tool(policy_tool, &mut ctx, args_val).await?
-            }
+            LookupOrderTool::NAME => lookup_tool.execute_checked(args_val).await?,
+            CheckRefundPolicyTool::NAME => policy_tool.execute_checked(args_val).await?,
             unknown => {
                 serde_json::json!({ "error": format!("tool '{unknown}' is not permitted") })
             }
@@ -628,16 +742,54 @@ async fn execute_read_only_calls(
     futures::future::try_join_all(futures).await
 }
 
+fn parse_decision_slice(slice: &str) -> Option<RefundIntentDecision> {
+    if let Ok(env) = serde_json::from_str::<RefundIntentEnvelope>(slice) {
+        return Some(env.decision);
+    }
+    serde_json::from_str::<RefundIntentDecision>(slice).ok()
+}
+
 fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
     let trimmed = raw_text.trim();
-    if let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(trimmed) {
+    if let Some(parsed) = parse_decision_slice(trimmed) {
         return Some(parsed);
     }
-    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
-        && start < end
-        && let Ok(parsed) = serde_json::from_str::<RefundIntentDecision>(&trimmed[start..=end])
-    {
-        return Some(parsed);
+    // Scan balanced JSON objects so prose containing unrelated braces does not defeat extraction.
+    let bytes = trimmed.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = trimmed[start..].find('{') {
+        let obj_start = start + rel;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escape = false;
+        for (idx, &b) in bytes[obj_start..].iter().enumerate() {
+            if in_string {
+                if escape {
+                    escape = false;
+                } else if b == b'\\' {
+                    escape = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let candidate = &trimmed[obj_start..=obj_start + idx];
+                        if let Some(parsed) = parse_decision_slice(candidate) {
+                            return Some(parsed);
+                        }
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        start = obj_start + 1;
     }
     None
 }

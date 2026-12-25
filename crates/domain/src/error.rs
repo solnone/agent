@@ -21,6 +21,10 @@ pub enum DomainError {
     #[error("resource not found: {0}")]
     NotFound(String),
 
+    /// Optimistic lock version mismatch (safe to reload and retry).
+    #[error("optimistic lock conflict: {0}")]
+    OptimisticLockConflict(String),
+
     /// Optimistic lock, uniqueness, or state conflict.
     #[error("conflict: {0}")]
     Conflict(String),

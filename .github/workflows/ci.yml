@@ -6,6 +6,13 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -122,6 +129,8 @@ jobs:
           node-version: "22"
       - name: Run Python script unit tests
         run: python -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Byte-compile Python scripts
+        run: python -m py_compile scripts/init_prod_env.py scripts/list_llm_models.py scripts/test_list_llm_models.py scripts/demo_e2e.py
       - name: Syntax-check Ops dashboard JS assets
         run: |
           for f in crates/api/assets/ops/*.js crates/api/assets/ops/modules/*.js; do
@@ -144,4 +153,4 @@ jobs:
           file: ./Dockerfile
           push: false
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'type=gha,mode=max' || '' }}

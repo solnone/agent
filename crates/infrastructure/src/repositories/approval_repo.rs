@@ -10,7 +10,7 @@ use domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
-    QuerySelect, Set, TransactionTrait,
+    QuerySelect, Set, TransactionTrait, sea_query::Expr,
 };
 use uuid::Uuid;
 
@@ -219,6 +219,22 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         })?;
 
         model_to_domain(updated)
+    }
+
+    async fn expire_open_by_case_id(&self, case_id: Uuid) -> Result<u64, DomainError> {
+        let res = approval_tasks::Entity::update_many()
+            .col_expr(
+                approval_tasks::Column::Status,
+                Expr::value(ApprovalStatus::Expired.as_str()),
+            )
+            .filter(approval_tasks::Column::CaseId.eq(case_id))
+            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .exec(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("approval task expire failed: {err}"))
+            })?;
+        Ok(res.rows_affected)
     }
 }
 

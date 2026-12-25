@@ -84,12 +84,13 @@ impl AttachmentStorage for LocalFileAttachmentStorage {
             })?;
         }
         let tmp_path = path.with_extension(format!("tmp-{}", Uuid::now_v7()));
-        fs::write(&tmp_path, bytes).await.map_err(|err| {
-            DomainError::Infrastructure(format!(
+        if let Err(err) = fs::write(&tmp_path, bytes).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(DomainError::Infrastructure(format!(
                 "failed to write temp attachment '{}': {err}",
                 tmp_path.display()
-            ))
-        })?;
+            )));
+        }
         if let Err(err) = fs::rename(&tmp_path, &path).await {
             let _ = fs::remove_file(&tmp_path).await;
             return Err(DomainError::Infrastructure(format!(
@@ -336,7 +337,9 @@ impl S3CompatibleAttachmentStorage {
             });
         }
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(S3_REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| ConfigError::InvalidValue {
                 key: "ATTACHMENT_S3_ENDPOINT",

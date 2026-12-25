@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::intent::ToolCallAuditRecord;
+use crate::{error::AgentError, intent::ToolCallAuditRecord};
 
 /// Shared per-request recorder capturing executed tool calls for audit trails.
 pub type ToolTraceRecorder = Arc<Mutex<Vec<ToolCallAuditRecord>>>;
@@ -86,36 +86,37 @@ impl LookupOrderTool {
             trace,
         }
     }
-}
 
-impl Tool for LookupOrderTool {
-    const NAME: &'static str = "lookup_order";
-    type Args = LookupOrderArgs;
-    type Output = LookupOrderOutput;
-    type Error = ToolExecutionError;
-
-    fn description(&self) -> String {
-        "Read-only lookup of the current customer's orders by order_no or recent list.".to_owned()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        args_schema::<LookupOrderArgs>()
-    }
-
-    fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_title("Lookup Customer Order")
-            .with_read_only(true)
-            .with_destructive(false)
-            .with_idempotent(true)
-            .with_open_world(false)
-    }
-
-    async fn call(
+    pub(crate) async fn execute_checked(
         &self,
-        _context: &mut ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
+        args_val: serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        let args: LookupOrderArgs = match serde_json::from_value(args_val) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let msg = format!("invalid {} args: {err}", Self::NAME);
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({"error": &msg}),
+                    false,
+                );
+                return Ok(serde_json::json!({ "error": msg }));
+            }
+        };
+        match self.lookup_inner(&args).await {
+            Ok(out) => serde_json::to_value(out).map_err(|err| {
+                AgentError::ToolExecution(format!(
+                    "failed to serialize {} output: {err}",
+                    Self::NAME
+                ))
+            }),
+            Err(err @ DomainError::Infrastructure(_)) => Err(AgentError::Domain(err)),
+            Err(err) => Ok(serde_json::json!({ "error": err.to_string() })),
+        }
+    }
+
+    async fn lookup_inner(&self, args: &LookupOrderArgs) -> Result<LookupOrderOutput, DomainError> {
         let trimmed = args
             .order_no
             .as_deref()
@@ -168,9 +169,41 @@ impl Tool for LookupOrderTool {
                     serde_json::json!({ "order_no": trimmed }),
                     false,
                 );
-                Err(domain_to_tool_err(err))
+                Err(err)
             }
         }
+    }
+}
+
+impl Tool for LookupOrderTool {
+    const NAME: &'static str = "lookup_order";
+    type Args = LookupOrderArgs;
+    type Output = LookupOrderOutput;
+    type Error = ToolExecutionError;
+
+    fn description(&self) -> String {
+        "Read-only lookup of the current customer's orders by order_no or recent list.".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        args_schema::<LookupOrderArgs>()
+    }
+
+    fn annotations(&self) -> ToolAnnotations {
+        ToolAnnotations::default()
+            .with_title("Lookup Customer Order")
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_open_world(false)
+    }
+
+    async fn call(
+        &self,
+        _context: &mut ToolContext,
+        args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        self.lookup_inner(&args).await.map_err(domain_to_tool_err)
     }
 }
 
@@ -263,23 +296,71 @@ impl Tool for CheckRefundPolicyTool {
                     serde_json::json!({ "order_no": order_no }),
                     false,
                 );
-                Err(err)
+                Err(domain_to_tool_err(err))
             }
         }
     }
 }
 
 impl CheckRefundPolicyTool {
+    pub(crate) async fn execute_checked(
+        &self,
+        args_val: serde_json::Value,
+    ) -> Result<serde_json::Value, AgentError> {
+        let args: CheckRefundPolicyArgs = match serde_json::from_value(args_val) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                let msg = format!("invalid {} args: {err}", Self::NAME);
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({"error": &msg}),
+                    false,
+                );
+                return Ok(serde_json::json!({ "error": msg }));
+            }
+        };
+        let order_no = args.order_no.trim().to_owned();
+        match self.evaluate_preview(&order_no, args.requested_minor).await {
+            Ok((preview, args_summary)) => {
+                record_tool_call(&self.trace, Self::NAME, args_summary, true);
+                serde_json::to_value(preview).map_err(|err| {
+                    AgentError::ToolExecution(format!(
+                        "failed to serialize {} output: {err}",
+                        Self::NAME
+                    ))
+                })
+            }
+            Err(err @ DomainError::Infrastructure(_)) => {
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({ "order_no": order_no }),
+                    false,
+                );
+                Err(AgentError::Domain(err))
+            }
+            Err(err) => {
+                record_tool_call(
+                    &self.trace,
+                    Self::NAME,
+                    serde_json::json!({ "order_no": order_no, "error": err.to_string() }),
+                    false,
+                );
+                Ok(serde_json::json!({ "error": err.to_string() }))
+            }
+        }
+    }
+
     async fn evaluate_preview(
         &self,
         order_no: &str,
         requested_minor: Option<i64>,
-    ) -> Result<(PolicyPreviewOutput, serde_json::Value), ToolExecutionError> {
+    ) -> Result<(PolicyPreviewOutput, serde_json::Value), DomainError> {
         let maybe_order = self
             .orders
             .find_by_order_no_for_customer(order_no, &self.customer_line_id)
-            .await
-            .map_err(domain_to_tool_err)?;
+            .await?;
 
         let Some(order) = maybe_order else {
             return Ok((
@@ -294,21 +375,18 @@ impl CheckRefundPolicyTool {
             ));
         };
 
-        let remaining = order.remaining_refundable().map_err(domain_to_tool_err)?;
+        let remaining = order.remaining_refundable()?;
         let requested_minor = requested_minor.unwrap_or_else(|| remaining.minor());
-        let requested =
-            Money::new(requested_minor, order.currency()).map_err(domain_to_tool_err)?;
+        let requested = Money::new(requested_minor, order.currency())?;
 
         let now = Utc::now();
         let recent_count = self
             .cases
-            .count_recent_by_customer(&self.customer_line_id, now - Duration::days(30))
-            .await
-            .map_err(domain_to_tool_err)?;
+            .count_recent_by_customer(&self.customer_line_id, now - Duration::days(30), None)
+            .await?;
 
         let outcome =
-            evaluate_refund_eligibility(&self.policy, &order, requested, now, recent_count)
-                .map_err(domain_to_tool_err)?;
+            evaluate_refund_eligibility(&self.policy, &order, requested, now, recent_count)?;
 
         let preview = match outcome {
             EligibilityOutcome::EligibleAutoApprove {

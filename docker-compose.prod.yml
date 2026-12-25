@@ -50,6 +50,8 @@ services:
   postgres:
     image: postgres:${POSTGRES_VERSION:-19-alpine}
     restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
     environment:
@@ -75,6 +77,8 @@ services:
   temporal-postgres:
     image: postgres:${POSTGRES_VERSION:-19-alpine}
     restart: unless-stopped
+    init: true
+    stop_grace_period: 30s
     security_opt:
       - no-new-privileges:true
     environment:
@@ -100,6 +104,7 @@ services:
   temporal:
     image: temporalio/auto-setup:${TEMPORAL_VERSION:-1.29.7}
     restart: unless-stopped
+    init: true
     security_opt:
       - no-new-privileges:true
     depends_on:
@@ -215,6 +220,9 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    tmpfs:
+      - /home/ui-server/config:rw,noexec,nosuid,size=16m
+      - /tmp:rw,noexec,nosuid,size=16m
     depends_on:
       temporal:
         condition: service_healthy
@@ -224,6 +232,9 @@ services:
       TEMPORAL_CORS_ORIGINS: ${TEMPORAL_UI_CORS_ORIGINS:-http://127.0.0.1:8080}
     ports:
       - "${TEMPORAL_UI_LISTEN_HOST:-127.0.0.1}:${TEMPORAL_UI_PORT:-8080}:8080"
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 128
     networks:
       - internal-net
       - edge-net
@@ -240,3 +251,7 @@ networks:
     internal: true
   edge-net:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${EDGE_NET_SUBNET:-172.30.0.0/24}
+          gateway: ${EDGE_NET_GATEWAY:-172.30.0.1}

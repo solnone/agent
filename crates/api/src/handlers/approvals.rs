@@ -19,7 +19,7 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ErrorEnvelope},
     handlers::common::{
         APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case,
     },
@@ -235,14 +235,18 @@ fn enrich_approval_dto(
 #[utoipa::path(
     post,
     path = "/api/v1/approvals/{task_id}/decision",
-    params(("task_id" = Uuid, Path, description = "Approval task ID")),
+    params(
+        ("task_id" = Uuid, Path, description = "Approval task ID"),
+        ("Idempotency-Key" = Option<String>, Header, description = "Optional client idempotency key"),
+    ),
     request_body = ApprovalDecisionRequest,
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Decision recorded", body = ApprovalTaskDto),
-        (status = 403, description = "Insufficient role or Maker-Checker violation"),
-        (status = 404, description = "Task not found"),
-        (status = 409, description = "Task already decided or idempotency conflict")
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Insufficient role or Maker-Checker violation", body = ErrorEnvelope),
+        (status = 404, description = "Task not found", body = ErrorEnvelope),
+        (status = 409, description = "Task already decided or idempotency conflict", body = ErrorEnvelope)
     )
 )]
 pub async fn submit_approval_decision(

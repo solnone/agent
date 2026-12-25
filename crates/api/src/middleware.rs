@@ -27,7 +27,12 @@ fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
         .get(&X_REQUEST_ID)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= MAX_TRACE_ID_LEN)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= MAX_TRACE_ID_LEN
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+        })
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned)
 }
 
@@ -244,12 +249,12 @@ pub async fn record_http_metrics(req: Request, next: Next) -> Response {
 const HSTS_HEADER_VALUE: HeaderValue =
     HeaderValue::from_static("max-age=31536000; includeSubDomains");
 const STRICT_CSP_HEADER_VALUE: HeaderValue =
-    HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'");
+    HeaderValue::from_static("default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
 const OPS_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; base-uri 'none'; form-action 'self'; object-src 'none'; frame-ancestors 'none'",
 );
 const SWAGGER_CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static(
-    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'",
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; base-uri 'none'; frame-ancestors 'none'",
 );
 
 /// Middleware attaching `x-request-id`, recording `trace_id` on the request span,
@@ -259,7 +264,10 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
     tracing::Span::current().record("trace_id", trace_id.as_str());
 
     let raw_path = req.uri().path();
-    let is_sensitive_path = raw_path.starts_with("/api/") || raw_path.starts_with("/webhooks/");
+    let is_sensitive_path = raw_path.starts_with("/api/")
+        || raw_path.starts_with("/webhooks/")
+        || raw_path == "/ops"
+        || raw_path == "/metrics";
     let is_ops_path = raw_path == "/ops" || raw_path.starts_with("/ops/assets/");
     let is_swagger_path = raw_path.starts_with("/swagger-ui");
     req.extensions_mut().insert(TraceId(trace_id.clone()));
@@ -307,8 +315,8 @@ pub async fn request_timeout(req: Request, next: Next) -> Response {
     match tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), next.run(req)).await {
         Ok(resp) => resp,
         Err(_) => ApiError::new(
-            StatusCode::REQUEST_TIMEOUT,
-            "REQUEST_TIMEOUT",
+            StatusCode::GATEWAY_TIMEOUT,
+            "GATEWAY_TIMEOUT",
             "request timed out",
         )
         .with_trace_id(trace_id)

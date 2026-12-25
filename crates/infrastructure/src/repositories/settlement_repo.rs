@@ -10,7 +10,7 @@ use domain::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-    DbBackend, EntityTrait, QueryFilter, QuerySelect, Set, Statement, TransactionTrait,
+    DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use secrecy::SecretString;
 use uuid::Uuid;
@@ -24,7 +24,8 @@ use crate::{
     },
 };
 
-/// `SeaORM`-backed atomic settlement repository locking tx, case, order, and audit chain in one DB transaction.
+/// `SeaORM`-backed atomic settlement repository locking `refund_cases`, `refund_transactions`,
+/// `orders`, `notification_outbox`, and audit chain in strict parent-first order in one DB transaction.
 #[derive(Clone)]
 pub struct PgRefundSettlementRepository {
     db: DatabaseConnection,
@@ -76,6 +77,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 refund_transactions::Column::ProviderIdempotencyKey
                     .eq(&cmd.provider_idempotency_key),
             )
+            .lock_exclusive()
             .one(&db_tx)
             .await
             .map_err(|err| {
@@ -98,21 +100,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 cmd.amount,
                 reserved_refund_minor(&db_tx, order.id, None).await?,
             )?;
-            let case =
-                update_case_status_in_tx(&db_tx, case, RefundCaseStatus::RefundExecuting).await?;
-            if case.order_id.is_none() {
-                refund_cases::ActiveModel {
-                    id: Set(case.id),
-                    order_id: Set(Some(order.id)),
-                    updated_at: Set(Utc::now().fixed_offset()),
-                    ..Default::default()
-                }
-                .update(&db_tx)
-                .await
-                .map_err(|err| {
-                    DomainError::Infrastructure(format!("refund order binding failed: {err}"))
-                })?;
-            }
+            persist_case_reservation_in_tx(&db_tx, case, order.id).await?;
             refund_tx_repo::insert_pending(
                 &db_tx,
                 cmd.case_id,
@@ -183,7 +171,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         // Enqueue durable notification inside the same DB transaction strictly BEFORE
         // acquiring the audit advisory lock to preserve global lock ordering:
-        // refund_transactions -> refund_cases -> orders -> notification_outbox -> audit lock.
+        // refund_cases -> refund_transactions -> orders -> notification_outbox -> audit lock.
         let outbox_notification = match cmd.outbox_notification {
             Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
             None => None,
@@ -268,12 +256,14 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
             DomainError::Infrastructure(format!("manual resolve tx begin failed: {err}"))
         })?;
 
-        // The case lock serializes this read with reservations and settlement. This
-        // path never updates transaction rows and must not lock them after the case.
+        // Global parent-first lock order: refund_cases -> refund_transactions -> orders
+        // -> notification_outbox -> audit lock.
         let domain_case = lock_case(&db_tx, cmd.case_id).await?;
         let next_status = domain_case.status.resolve_manually(cmd.resolution)?;
         let tx_models = refund_transactions::Entity::find()
             .filter(refund_transactions::Column::CaseId.eq(cmd.case_id))
+            .order_by_asc(refund_transactions::Column::Id)
+            .lock_exclusive()
             .all(&db_tx)
             .await
             .map_err(|err| {
@@ -341,6 +331,9 @@ async fn lock_tx_and_case(
     tx_id: Uuid,
     case_id: Uuid,
 ) -> Result<(domain::RefundTransaction, RefundCase), DomainError> {
+    // Always lock parent refund_cases before child refund_transactions to match
+    // reserve_refund and resolve_manual_review and prevent lock-order inversion deadlocks.
+    let domain_case = lock_case(db_tx, case_id).await?;
     let tx_model = refund_transactions::Entity::find_by_id(tx_id)
         .lock_exclusive()
         .one(db_tx)
@@ -356,7 +349,6 @@ async fn lock_tx_and_case(
         )));
     }
 
-    let domain_case = lock_case(db_tx, case_id).await?;
     Ok((domain_tx, domain_case))
 }
 
@@ -516,6 +508,42 @@ async fn mark_tx_succeeded_in_tx(
         .await
         .map_err(|err| DomainError::Infrastructure(format!("refund tx update failed: {err}")))?;
     refund_tx_repo::model_to_domain(updated)
+}
+
+async fn persist_case_reservation_in_tx(
+    db_tx: &DatabaseTransaction,
+    case: RefundCase,
+    order_id: Uuid,
+) -> Result<RefundCase, DomainError> {
+    let needs_status = case.status != RefundCaseStatus::RefundExecuting;
+    let needs_order = case.order_id.is_none();
+    if !needs_status && !needs_order {
+        return Ok(case);
+    }
+    let validated_status = if needs_status {
+        case.status
+            .transition_to(RefundCaseStatus::RefundExecuting)?
+    } else {
+        case.status
+    };
+    let next_version = case
+        .version
+        .checked_add(1)
+        .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+    let mut active = refund_cases::ActiveModel {
+        id: Set(case.id),
+        status: Set(validated_status.as_str().to_owned()),
+        version: Set(next_version),
+        updated_at: Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    };
+    if needs_order {
+        active.order_id = Set(Some(order_id));
+    }
+    let updated = active.update(db_tx).await.map_err(|err| {
+        DomainError::Infrastructure(format!("refund case reservation update failed: {err}"))
+    })?;
+    refund_case_repo::model_to_domain(updated)
 }
 
 async fn update_case_status_in_tx(

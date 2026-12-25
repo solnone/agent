@@ -1,18 +1,19 @@
 //! Operator and service-account authentication endpoint.
 
-use std::{fmt, net::SocketAddr, sync::OnceLock};
+use std::{fmt, net::SocketAddr, sync::Arc, sync::OnceLock};
 
 use axum::{
     Extension, Json,
     extract::{ConnectInfo, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
 };
 use chrono::{DateTime, Duration, Utc};
 use domain::NewAuditLog;
-use infrastructure::PasswordService;
+use infrastructure::{MAX_USER_EMAIL_LEN, MAX_USER_PASSWORD_LEN, PasswordService};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -52,6 +53,37 @@ pub struct LoginResponse {
 }
 
 static DUMMY_ARGON2_HASH: OnceLock<String> = OnceLock::new();
+static ARGON2_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn argon2_semaphore() -> &'static Arc<Semaphore> {
+    ARGON2_SEMAPHORE.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map_or(4, |n| n.get().saturating_mul(2))
+            .clamp(4, 32);
+        Arc::new(Semaphore::new(permits))
+    })
+}
+
+fn acquire_argon2_permit(trace_id: &str) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+    Arc::clone(argon2_semaphore())
+        .try_acquire_owned()
+        .map_err(|_| {
+            metrics::counter!("auth_login_failures_total", "reason" => "argon2_saturated")
+                .increment(1);
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "AUTH_BUSY",
+                "authentication service busy; please retry shortly",
+            )
+            .with_trace_id(trace_id)
+            .with_retry_after(1)
+        })
+}
+
+fn record_login_failure(reason: &'static str, client_ip: &str, trace_id: &str) {
+    metrics::counter!("auth_login_failures_total", "reason" => reason).increment(1);
+    tracing::warn!(reason, client_ip, trace_id, "operator login rejected");
+}
 
 fn dummy_password_hash() -> &'static str {
     DUMMY_ARGON2_HASH
@@ -64,6 +96,46 @@ fn dummy_password_hash() -> &'static str {
             })
         })
         .as_str()
+}
+
+fn validate_login_input(req: &LoginRequest, trace_id: &str) -> Result<String, ApiError> {
+    let normalized_email = req.email.trim().to_ascii_lowercase();
+    if normalized_email.is_empty() || normalized_email.chars().count() > MAX_USER_EMAIL_LEN {
+        return Err(ApiError::bad_request(format!(
+            "email must be between 1 and {MAX_USER_EMAIL_LEN} characters"
+        ))
+        .with_trace_id(trace_id));
+    }
+    if req.password.chars().count() > MAX_USER_PASSWORD_LEN {
+        return Err(ApiError::bad_request(format!(
+            "password must not exceed {MAX_USER_PASSWORD_LEN} characters"
+        ))
+        .with_trace_id(trace_id));
+    }
+    Ok(normalized_email)
+}
+
+async fn audit_login_event(
+    state: &AppState,
+    trace_id: &str,
+    user: &domain::User,
+    action: &'static str,
+    payload_json: serde_json::Value,
+) {
+    append_audit_logged(
+        state,
+        NewAuditLog {
+            trace_id: trace_id.to_owned(),
+            workflow_id: None,
+            entity_type: "user".to_owned(),
+            entity_id: user.id.to_string(),
+            actor_type: actor_type_for_role(user.role),
+            actor_id: user.id.to_string(),
+            action: action.to_owned(),
+            payload_json,
+        },
+    )
+    .await;
 }
 
 /// Authenticates an internal operator or service account and issues an HS256 JWT.
@@ -85,7 +157,7 @@ pub async fn login(
     connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    let normalized_email = req.email.trim().to_ascii_lowercase();
+    let normalized_email = validate_login_input(&req, &trace_id)?;
     let client_ip = extract_client_ip(
         &headers,
         connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
@@ -96,6 +168,7 @@ pub async fn login(
         .check_and_record_login(&client_ip, &normalized_email)
         .await
     {
+        record_login_failure("rate_limited", &client_ip, &trace_id);
         return Err(rate_err.into_api_error(&trace_id));
     }
 
@@ -106,12 +179,14 @@ pub async fn login(
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     let password_secret = SecretString::from(req.password);
+    let _permit = acquire_argon2_permit(&trace_id)?;
     let Some(user) = maybe_user else {
         // Equalize Argon2id CPU work off the async executor even when the email does not exist.
         let _ = tokio::task::spawn_blocking(move || {
             PasswordService::verify_password(&password_secret, dummy_password_hash())
         })
         .await;
+        record_login_failure("invalid_credentials", &client_ip, &trace_id);
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
     };
 
@@ -129,10 +204,28 @@ pub async fn login(
     .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
     if !valid {
+        record_login_failure("invalid_credentials", &client_ip, &trace_id);
+        audit_login_event(
+            &state,
+            &trace_id,
+            &user,
+            "USER_LOGIN_FAILED",
+            json!({ "client_ip": client_ip }),
+        )
+        .await;
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
     }
 
     if !user.is_active {
+        record_login_failure("account_disabled", &client_ip, &trace_id);
+        audit_login_event(
+            &state,
+            &trace_id,
+            &user,
+            "USER_LOGIN_DISABLED",
+            json!({ "client_ip": client_ip }),
+        )
+        .await;
         return Err(ApiError::forbidden("account is disabled").with_trace_id(&trace_id));
     }
 
@@ -141,18 +234,12 @@ pub async fn login(
         .issue_token_for_user(&user, TOKEN_TTL_SECS)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    append_audit_logged(
+    audit_login_event(
         &state,
-        NewAuditLog {
-            trace_id: trace_id.clone(),
-            workflow_id: None,
-            entity_type: "user".to_owned(),
-            entity_id: user.id.to_string(),
-            actor_type: actor_type_for_role(user.role),
-            actor_id: user.id.to_string(),
-            action: "USER_LOGIN".to_owned(),
-            payload_json: json!({ "role": user.role.as_str() }),
-        },
+        &trace_id,
+        &user,
+        "USER_LOGIN",
+        json!({ "role": user.role.as_str() }),
     )
     .await;
 

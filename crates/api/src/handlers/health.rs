@@ -51,7 +51,12 @@ pub async fn readyz(
     State(state): State<AppState>,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<ReadyResponse>, ApiError> {
-    if let Err(err) = state.db_readiness.check().await {
+    let (db_res, wf_res) = tokio::join!(
+        state.db_readiness.check(),
+        state.workflow_dispatcher.check_health(),
+    );
+
+    if let Err(err) = db_res {
         tracing::error!(%trace_id, error = %err, "readiness probe database check failed");
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -61,7 +66,7 @@ pub async fn readyz(
         .with_trace_id(&trace_id));
     }
 
-    if let Err(err) = state.workflow_dispatcher.check_health().await {
+    if let Err(err) = wf_res {
         tracing::error!(%trace_id, error = %err, "readiness probe workflow engine check failed");
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

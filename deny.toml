@@ -3,6 +3,7 @@ all-features = true
 
 [advisories]
 version = 2
+yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is required by sea-orm with-chrono and utoipa chrono features; informational unmaintained notice only" },
 ]

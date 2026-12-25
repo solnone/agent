@@ -1,6 +1,7 @@
 import { authHeaders, escapeHtml, fetchJson, formatBytes, formatMoney, out, riskBadge } from "./api.js";
 import { loadNotifications } from "./notifications.js";
 import {
+  canDecideTask,
   canRetryNotifications,
   getActiveDetailTaskId,
   getCurrentUserRole,
@@ -11,6 +12,13 @@ import {
   setActiveDetailTaskId,
   trackObjectUrl,
 } from "./state.js";
+
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
 
 export function closeCaseDetail() {
   nextInspectSeq();
@@ -43,19 +51,19 @@ function renderCaseTransactions(el, txResOk, txs) {
     )
     .join("");
   el.innerHTML = `
-    <table>
+    <div class="table-wrapper"><table>
       <thead>
         <tr>
-          <th>Idempotency Key</th>
-          <th>狀態</th>
-          <th>金額</th>
-          <th>Provider TX</th>
-          <th>嘗試次數</th>
-          <th>失敗原因</th>
+          <th scope="col">Idempotency Key</th>
+          <th scope="col">狀態</th>
+          <th scope="col">金額</th>
+          <th scope="col">Provider TX</th>
+          <th scope="col">嘗試次數</th>
+          <th scope="col">失敗原因</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
-    </table>`;
+    </table></div>`;
 }
 
 function renderCaseNotifications(el, caseId, notifResOk, items) {
@@ -87,19 +95,19 @@ function renderCaseNotifications(el, caseId, notifResOk, items) {
     })
     .join("");
   el.innerHTML = `
-    <table>
+    <div class="table-wrapper"><table>
       <thead>
         <tr>
-          <th>事件類型</th>
-          <th>狀態</th>
-          <th>嘗試次數</th>
-          <th>送達方式</th>
-          <th>最後錯誤</th>
-          <th>操作</th>
+          <th scope="col">事件類型</th>
+          <th scope="col">狀態</th>
+          <th scope="col">嘗試次數</th>
+          <th scope="col">送達方式</th>
+          <th scope="col">最後錯誤</th>
+          <th scope="col">操作</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
-    </table>`;
+    </table></div>`;
 }
 
 export async function retryNotification(notificationId, caseId) {
@@ -123,7 +131,7 @@ export async function retryNotification(notificationId, caseId) {
   }
 }
 
-export async function inspectCase(caseId, taskId = "") {
+export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   const seq = nextInspectSeq();
   setActiveDetailTaskId(taskId);
   revokePreviewUrls();
@@ -139,7 +147,7 @@ export async function inspectCase(caseId, taskId = "") {
   if (txEl) txEl.innerHTML = '<span class="muted">載入金流交易紀錄中...</span>';
   if (notifEl) notifEl.innerHTML = '<span class="muted">載入顧客通知紀錄中...</span>';
   const activeTaskId = getActiveDetailTaskId();
-  if (activeTaskId) {
+  if (activeTaskId && canDecideTask(getCurrentUserRole(), requiredRole || "ADMIN")) {
     const safeTask = escapeHtml(activeTaskId);
     quickEl.innerHTML = `
       <button type="button" class="approve" data-action="decide" data-task-id="${safeTask}" data-decision="APPROVE">核准</button>
@@ -188,17 +196,30 @@ export async function inspectCase(caseId, taskId = "") {
   }
 
   attEl.innerHTML = "";
-  for (const att of attachments) {
-    const wrapper = document.createElement("div");
-    wrapper.className = "evidence-card";
-    try {
+  const results = await Promise.allSettled(
+    attachments.map(async (att) => {
       const contentRes = await fetch(`/api/v1/attachments/${encodeURIComponent(att.id)}/content`, {
         headers,
       });
-      if (!isCurrentInspectSeq(seq)) return;
-      if (contentRes.ok) {
-        const blob = await contentRes.blob();
-        if (!isCurrentInspectSeq(seq)) return;
+      if (!contentRes.ok) {
+        return { att, ok: false, status: contentRes.status };
+      }
+      const blob = await contentRes.blob();
+      const mime = String(blob.type || "").split(";")[0].trim().toLowerCase();
+      if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+        return { att, ok: false, status: `unsupported mime: ${mime || "unknown"}` };
+      }
+      return { att, ok: true, blob };
+    })
+  );
+  if (!isCurrentInspectSeq(seq)) return;
+
+  for (const settled of results) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "evidence-card";
+    if (settled.status === "fulfilled") {
+      const { att, ok, blob, status } = settled.value;
+      if (ok && blob) {
         const objUrl = URL.createObjectURL(blob);
         trackObjectUrl(objUrl);
         wrapper.innerHTML = `
@@ -207,12 +228,11 @@ export async function inspectCase(caseId, taskId = "") {
           <div class="muted">SHA-256: <code>${escapeHtml(String(att.sha256 || "").slice(0, 16))}…</code></div>
           <a href="${objUrl}" target="_blank" rel="noopener noreferrer" class="evidence-link">開新分頁檢視原圖</a>`;
       } else {
-        wrapper.innerHTML = `<div class="muted">附件 ${escapeHtml(att.id)} 載入失敗 (${escapeHtml(contentRes.status)})</div>`;
+        wrapper.innerHTML = `<div class="muted">附件 ${escapeHtml(att.id)} 載入失敗 (${escapeHtml(status)})</div>`;
       }
-    } catch (err) {
-      if (!isCurrentInspectSeq(seq)) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      wrapper.innerHTML = `<div class="muted">附件 ${escapeHtml(att.id)} 載入失敗 (${escapeHtml(msg)})</div>`;
+    } else {
+      const msg = settled.reason instanceof Error ? settled.reason.message : String(settled.reason);
+      wrapper.innerHTML = `<div class="muted">附件載入失敗 (${escapeHtml(msg)})</div>`;
     }
     attEl.appendChild(wrapper);
   }

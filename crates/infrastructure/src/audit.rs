@@ -353,6 +353,84 @@ pub async fn verify_audit_log_stream(
     verify_audit_log_stream_with_key(repo, batch_size, None).await
 }
 
+/// Per-shard incremental verification anchor preserving strict commit-order continuity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardVerifyState {
+    pub last_id: i64,
+    pub last_hash: String,
+}
+
+impl Default for ShardVerifyState {
+    fn default() -> Self {
+        Self {
+            last_id: 0,
+            last_hash: GENESIS_HASH.to_owned(),
+        }
+    }
+}
+
+/// Incrementally verifies every active shard independently using per-shard `(last_id, last_hash)`
+/// cursors so cross-shard out-of-order `BIGSERIAL` commits can never skip entries or cause false alarms.
+pub async fn verify_audit_shards_incremental<S: std::hash::BuildHasher + Send>(
+    repo: &dyn AuditLogRepository,
+    shard_states: &mut HashMap<i16, ShardVerifyState, S>,
+    max_entries: u64,
+    batch_size: u64,
+    hmac_key: Option<&SecretString>,
+) -> Result<AuditVerifyReport, DomainError> {
+    let cap = max_entries.max(1);
+    let page_size = batch_size.max(1);
+    let shard_ids = repo.distinct_shard_ids().await?;
+
+    let mut total_checked = 0usize;
+    let mut has_more = false;
+
+    for shard_id in shard_ids {
+        let mut state = shard_states.get(&shard_id).cloned().unwrap_or_default();
+        loop {
+            let checked_u64 = u64::try_from(total_checked).unwrap_or(u64::MAX);
+            let remaining = cap.saturating_sub(checked_u64);
+            if remaining == 0 {
+                if !repo
+                    .list_shard_after_id(shard_id, state.last_id, 1)
+                    .await?
+                    .is_empty()
+                {
+                    has_more = true;
+                }
+                break;
+            }
+            let fetch_limit = remaining.min(page_size);
+            let batch = repo
+                .list_shard_after_id(shard_id, state.last_id, fetch_limit)
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            verify_audit_chain_from_with_key(&batch, &state.last_hash, hmac_key)?;
+            total_checked += batch.len();
+            if let Some(last) = batch.last() {
+                state.last_id = last.id;
+                state.last_hash.clone_from(&last.entry_hash);
+            }
+            shard_states.insert(shard_id, state.clone());
+            if (batch.len() as u64) < fetch_limit {
+                break;
+            }
+        }
+        if has_more {
+            break;
+        }
+    }
+
+    let last_checked_id = shard_states.values().map(|s| s.last_id).max();
+    Ok(AuditVerifyReport {
+        checked_entries: total_checked,
+        last_checked_id: last_checked_id.filter(|&id| id > 0),
+        has_more,
+    })
+}
+
 /// Summary returned by windowed cryptographic audit chain verification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuditVerifyReport {
@@ -607,10 +685,15 @@ impl AuditLogRepository for PgAuditLogRepository {
             .db
             .query_all_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT DISTINCT ON (shard_id) shard_id, entry_hash \
-                 FROM audit_logs \
-                 WHERE id <= $1 \
-                 ORDER BY shard_id ASC, id DESC",
+                "SELECT s.shard_id::smallint AS shard_id, latest.entry_hash \
+                 FROM generate_series(0, 63) AS s(shard_id) \
+                 CROSS JOIN LATERAL ( \
+                     SELECT entry_hash \
+                     FROM audit_logs \
+                     WHERE shard_id = s.shard_id::smallint AND id <= $1 \
+                     ORDER BY id DESC \
+                     LIMIT 1 \
+                 ) AS latest",
                 [up_to_id.into()],
             ))
             .await
@@ -629,6 +712,75 @@ impl AuditLogRepository for PgAuditLogRepository {
             anchors.insert(shard_id, entry_hash);
         }
         Ok(anchors)
+    }
+
+    async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+        let rows = self
+            .db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT s.shard_id::smallint AS shard_id \
+                 FROM generate_series(0, 63) AS s(shard_id) \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM audit_logs WHERE shard_id = s.shard_id::smallint \
+                 ) \
+                 ORDER BY s.shard_id ASC",
+                [],
+            ))
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit distinct shards query failed: {err}"))
+            })?;
+
+        let mut shards = Vec::with_capacity(rows.len());
+        for row in rows {
+            let shard_id: i16 = row.try_get("", "shard_id").map_err(|err| {
+                DomainError::Infrastructure(format!("audit shard_id decode failed: {err}"))
+            })?;
+            shards.push(shard_id);
+        }
+        Ok(shards)
+    }
+
+    async fn list_shard_after_id(
+        &self,
+        shard_id: i16,
+        after_id: i64,
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        let rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ShardId.eq(shard_id))
+            .filter(audit_logs::Column::Id.gt(after_id))
+            .order_by_asc(audit_logs::Column::Id)
+            .limit(limit.max(1))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit shard cursor list failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn list_recent_by_actions(
+        &self,
+        actions: &[String],
+        limit: u64,
+    ) -> Result<Vec<AuditLogEntry>, DomainError> {
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::Action.is_in(actions.iter().cloned()))
+            .order_by_desc(audit_logs::Column::Id)
+            .limit(limit.max(1))
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("audit recent actions query failed: {err}"))
+            })?;
+
+        rows.into_iter().map(model_to_domain).collect()
     }
 }
 

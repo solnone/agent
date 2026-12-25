@@ -28,7 +28,7 @@ use crate::types::{
     AnalyzeMessageInput, AnalyzeMessageOutput, ApplyHumanDecisionInput, EscalateApprovalInput,
     EvaluateCaseInput, EvaluateCaseOutput, ExecuteRefundActivityInput, ExecuteRefundActivityOutput,
     IngestLineImageInput, IngestLineImageOutput, MarkCaseTerminalInput, NotifyCustomerInput,
-    ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
+    ReconcileCasePaymentInput, ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
 };
 
 use errors::{map_agent_error, map_domain_error, non_retryable};
@@ -276,6 +276,25 @@ impl RefundActivities {
             .await
     }
 
+    /// Reconciles the latest balance-holding transaction for a case after payment retries exhaust.
+    #[activity]
+    pub async fn reconcile_case_payment_on_exhaustion(
+        self: Arc<Self>,
+        _ctx: ActivityContext,
+        input: ReconcileCasePaymentInput,
+    ) -> Result<Option<ReconcileRefundActivityOutput>, ActivityError> {
+        let span = info_span!(
+            "activity.reconcile_case_payment_on_exhaustion",
+            workflow_id = %input.workflow_id,
+            trace_id = %input.trace_id,
+            case_id = %input.case_id,
+            order_no = %input.order_no,
+        );
+        payment::run_reconcile_case_payment_on_exhaustion(&self, &input)
+            .instrument(span)
+            .await
+    }
+
     /// Sends a `LINE` reply (or falls back to push notification) to the customer.
     ///
     /// When `input.outbox` is present, routes through the persistent `notification_outbox`
@@ -331,9 +350,13 @@ impl RefundActivities {
                 DeliveryAttemptResult::Sent(_)
                 | DeliveryAttemptResult::AlreadySent(_)
                 | DeliveryAttemptResult::Deferred(_) => Ok(()),
-                DeliveryAttemptResult::FailedRetryable { error, .. } => Err(ActivityError::from(
-                    anyhow::anyhow!("durable LINE notification failed transiently: {error}"),
-                )),
+                DeliveryAttemptResult::FailedRetryable { error, .. } => {
+                    // Row is already persisted in notification_outbox with exponential backoff
+                    // (`next_attempt_at`); returning Ok prevents Temporal from immediately
+                    // burning retry attempts against the already-persisted outbox row.
+                    warn!(error = %error, "durable LINE notification failed transiently; left in notification_outbox for async relay");
+                    Ok(())
+                }
                 DeliveryAttemptResult::DeadLettered { error, .. } => Err(non_retryable(format!(
                     "durable LINE notification dead-lettered: {error}"
                 ))),
@@ -358,17 +381,27 @@ impl RefundActivities {
         );
         async move {
             let case = load_case(&self.cases, input.case_id).await?;
-            if case.status == input.target_status {
+            if input.target_status.is_terminal()
+                && let Err(err) = self.approvals.expire_open_by_case_id(case.id).await
+            {
+                warn!(case_id = %case.id, error = %err, "failed to expire open approval tasks for terminal case");
+            }
+            if case.status == input.target_status || case.status.is_terminal() {
+                if case.status != input.target_status {
+                    warn!(
+                        case_id = %case.id,
+                        from = %case.status,
+                        to = %input.target_status,
+                        "case already in terminal state; skipping transition"
+                    );
+                }
                 return Ok(());
             }
             if !case.status.can_transition_to(input.target_status) {
-                warn!(
-                    case_id = %case.id,
-                    from = %case.status,
-                    to = %input.target_status,
-                    "skipping disallowed terminal case transition"
-                );
-                return Ok(());
+                return Err(non_retryable(format!(
+                    "cannot transition non-terminal case {} from {} to {}",
+                    case.id, case.status, input.target_status
+                )));
             }
             let updated = self
                 .cases

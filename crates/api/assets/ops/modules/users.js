@@ -7,7 +7,14 @@ import {
   slicePageResult,
   updatePagerControls,
 } from "./pagination.js";
-import { USER_ROLES, canManageUsers, getCurrentUserRole, getJwtToken } from "./state.js";
+import {
+  USER_ROLES,
+  canManageUsers,
+  getCurrentUserRole,
+  getJwtToken,
+  isCurrentUsersSeq,
+  nextUsersSeq,
+} from "./state.js";
 
 const usersPager = createPagerState();
 
@@ -22,10 +29,12 @@ export function resetUsersPager() {
 export async function loadUsers() {
   const tbody = document.getElementById("userRows");
   if (!tbody || !getJwtToken() || !canManageUsers(getCurrentUserRole())) return;
+  const seq = nextUsersSeq();
   const { fetchLimit, offset } = buildPageParams(usersPager);
   const { ok, data } = await fetchJson(`/api/v1/users?limit=${fetchLimit}&offset=${offset}`, {
     headers: authHeaders(),
   });
+  if (!isCurrentUsersSeq(seq)) return;
   if (!ok || !Array.isArray(data)) {
     out(data);
     tbody.innerHTML = '<tr><td colspan="5" class="muted">載入帳號失敗</td></tr>';
@@ -59,7 +68,7 @@ export async function loadUsers() {
       <tr>
         <td><strong>${escapeHtml(u.email)}</strong></td>
         <td class="row">
-          <select data-user-role-select="${id}">${options}</select>
+          <select data-user-role-select="${id}" aria-label="變更 ${escapeHtml(u.email)} 角色">${options}</select>
           <button type="button" class="secondary" data-action="update-user-role" data-user-id="${id}">儲存角色</button>
         </td>
         <td>${statusBadge}</td>
@@ -209,6 +218,14 @@ export function initResetPasswordDialog() {
         dialog.close("backdrop");
       }
     });
+  }
+}
+
+export function closeResetPasswordDialog() {
+  const { dialog } = getResetPasswordElements();
+  clearResetPasswordDialogState();
+  if (dialog && dialog.open) {
+    dialog.close("cancel");
   }
 }
 

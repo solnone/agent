@@ -20,6 +20,7 @@ hex.workspace = true
 hmac.workspace = true
 jsonwebtoken.workspace = true
 metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
@@ -40,7 +41,6 @@ uuid.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-metrics-exporter-prometheus.workspace = true
 migration.workspace = true
 
 [[bench]]

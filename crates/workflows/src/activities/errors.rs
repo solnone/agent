@@ -16,7 +16,9 @@ pub(super) fn map_agent_error(err: AgentError) -> ActivityError {
         AgentError::Provider(msg) => {
             ActivityError::from(anyhow::anyhow!("transient LLM provider error: {msg}"))
         }
-        AgentError::ModelNotFound { .. } => non_retryable(err.to_string()),
+        AgentError::ModelNotFound { .. } | AgentError::Authentication { .. } => {
+            non_retryable(err.to_string())
+        }
         AgentError::Configuration(msg)
         | AgentError::ToolExecution(msg)
         | AgentError::InvalidOutput(msg) => non_retryable(msg),
@@ -35,7 +37,9 @@ pub(super) fn map_gateway_query_error(err: GatewayError) -> ActivityError {
 
 pub(super) fn map_domain_error(err: DomainError) -> ActivityError {
     match err {
-        DomainError::Infrastructure(msg) | DomainError::IdempotencyInProgress { key: msg, .. } => {
+        DomainError::Infrastructure(msg)
+        | DomainError::OptimisticLockConflict(msg)
+        | DomainError::IdempotencyInProgress { key: msg, .. } => {
             ActivityError::from(anyhow::anyhow!("transient infrastructure error: {msg}"))
         }
         other => non_retryable(other.to_string()),
@@ -71,6 +75,13 @@ mod tests {
                 provider: "openai",
                 model: "retired-model".to_owned(),
                 detail: "HTTP 404".to_owned(),
+            }),
+            true,
+        );
+        assert_non_retryable(
+            map_agent_error(AgentError::Authentication {
+                provider: "openai",
+                detail: "HTTP 401".to_owned(),
             }),
             true,
         );
@@ -120,6 +131,12 @@ mod tests {
     fn map_domain_error_classifies_retryable_vs_non_retryable() {
         assert_non_retryable(
             map_domain_error(DomainError::Infrastructure("connection reset".to_owned())),
+            false,
+        );
+        assert_non_retryable(
+            map_domain_error(DomainError::OptimisticLockConflict(
+                "stale version".to_owned(),
+            )),
             false,
         );
         assert_non_retryable(

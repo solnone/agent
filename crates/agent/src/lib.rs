@@ -17,7 +17,7 @@ pub use guardrails::{
 };
 pub use intent::{
     AgentAnalysisInput, AgentAnalysisOutput, AgentAnalysisProgress, AgentProgressCallback,
-    ConversationTurn, RefundIntentDecision, ToolCallAuditRecord, TurnRole,
+    ConversationTurn, RefundIntentDecision, RefundIntentEnvelope, ToolCallAuditRecord, TurnRole,
 };
 pub use service::{
     FallbackRefundAgent, LlmUsageSummary, MockRefundAgent, RefundAgent, RigRefundAgent,

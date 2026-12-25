@@ -85,7 +85,7 @@ groups:
           description: "{{ $value }} refund case(s) have been awaiting manual finance/admin resolution for over 15 minutes."
 
       - alert: ApprovalSlaEscalationTriggered
-        expr: increase(approval_sla_escalations_total[15m]) > 0
+        expr: sum(increase(approval_sla_escalations_total[15m])) > 0
         for: 0m
         labels:
           severity: warning
@@ -103,7 +103,7 @@ groups:
           description: "Periodic audit chain monitor reported status=0. Freeze mutations and investigate audit_logs immediately."
 
       - alert: AuditChainVerifierErrors
-        expr: increase(audit_chain_verify_errors_total{kind="transient"}[15m]) >= 3
+        expr: sum(increase(audit_chain_verify_errors_total{kind="transient"}[15m])) >= 3
         for: 5m
         labels:
           severity: warning
@@ -114,8 +114,8 @@ groups:
       - alert: LineWebhookAbuseSpike
         expr: |
           (
-            increase(line_webhook_rate_limited_total[5m])
-            + increase(line_webhook_session_capped_total[5m])
+            (sum(increase(line_webhook_rate_limited_total[5m])) or vector(0))
+            + (sum(increase(line_webhook_session_capped_total[5m])) or vector(0))
           ) >= 10
         for: 1m
         labels:

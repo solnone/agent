@@ -117,6 +117,11 @@ impl UserRepository for InMemoryUserRepository {
             }
         }
 
+        let bump_token_version = crate::repositories::user_repo::should_bump_token_version(
+            existing_role,
+            existing_active,
+            &patch,
+        );
         let user = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
@@ -128,6 +133,8 @@ impl UserRepository for InMemoryUserRepository {
         }
         if let Some(password_hash) = patch.password_hash {
             user.password_hash = password_hash;
+        }
+        if bump_token_version {
             user.token_version = user.token_version.saturating_add(1);
         }
         user.updated_at = Utc::now();

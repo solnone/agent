@@ -48,6 +48,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
                 reason: "買錯".to_owned(),
                 customer_summary: "chaos activity".to_owned(),
                 approval_sla_secs: 60,
+                evaluated_at: None,
             },
         )
         .await
@@ -79,16 +80,18 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
     let ExecuteRefundActivityOutput::TimeoutUnknown { tx_id, .. } = before else {
         panic!("expected TimeoutUnknown, got {before:?}");
     };
+    let rec_input = ReconcileRefundActivityInput {
+        workflow_id: "wf-chaos-act".to_owned(),
+        trace_id: "trace-chaos-act".to_owned(),
+        case_id: eval.case_id,
+        order_no: "ORD-2026-002".to_owned(),
+        tx_id,
+        fail_on_not_found: false,
+    };
     let rec1 = env
         .run(
             RefundActivities::reconcile_refund_payment,
-            ReconcileRefundActivityInput {
-                workflow_id: "wf-chaos-act".to_owned(),
-                trace_id: "trace-chaos-act".to_owned(),
-                case_id: eval.case_id,
-                order_no: "ORD-2026-002".to_owned(),
-                tx_id,
-            },
+            rec_input.clone(),
         )
         .await
         .unwrap();
@@ -104,16 +107,7 @@ async fn activity_cascading_faults_503_before_commit_after_commit_zero_double_re
         ExecuteRefundActivityOutput::TimeoutUnknown { .. }
     ));
     let rec2 = env
-        .run(
-            RefundActivities::reconcile_refund_payment,
-            ReconcileRefundActivityInput {
-                workflow_id: "wf-chaos-act".to_owned(),
-                trace_id: "trace-chaos-act".to_owned(),
-                case_id: eval.case_id,
-                order_no: "ORD-2026-002".to_owned(),
-                tx_id,
-            },
-        )
+        .run(RefundActivities::reconcile_refund_payment, rec_input)
         .await
         .unwrap();
     assert!(matches!(

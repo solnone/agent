@@ -16,9 +16,9 @@ use domain::{
 use infrastructure::{
     AppConfig, AttachmentIngestionService, CoreInfrastructure, JwtService, PgCustomerSessionLock,
     PgIdempotencyStore, PgRateLimitStore, PgReadinessProbe, PgTokenRevocationStore,
-    connect_database, connect_session_lock_database, init_telemetry, shutdown_signal,
+    connect_database, connect_session_lock_database, init_telemetry, install_prometheus_recorder,
+    shutdown_signal,
 };
-use metrics_exporter_prometheus::PrometheusBuilder;
 use migration::run_locked_migrations;
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
@@ -116,9 +116,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .context("failed to initialize application telemetry")?;
 
-    let metrics_handle = PrometheusBuilder::new()
-        .install_recorder()
-        .context("failed to install Prometheus metrics recorder")?;
+    let metrics_handle =
+        install_prometheus_recorder().context("failed to install Prometheus metrics recorder")?;
 
     let db = connect_database(&config)
         .await
@@ -194,9 +193,9 @@ async fn main() -> anyhow::Result<()> {
     .context("refund-api server exited with error")?;
 
     let _ = gc_shutdown_tx.send(true);
-    let _ = gc_task.await;
+    let _ = tokio::time::timeout(Duration::from_secs(10), gc_task).await;
     if let Some(handle) = outbox_relay_task {
-        let _ = handle.await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
     }
 
     info!("refund-api server shut down cleanly");
@@ -236,10 +235,7 @@ async fn build_app_state(
     );
     let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
     let db_readiness: Arc<dyn infrastructure::ReadinessProbe> =
-        Arc::new(PgReadinessProbe::with_pools([
-            ("main", db),
-            ("session_lock", session_lock_db),
-        ]));
+        Arc::new(PgReadinessProbe::single(db));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let webhook_rate_limiter =
         CustomerWebhookRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
@@ -320,46 +316,65 @@ struct BackgroundGcTargets {
     orphan_attachment_retention_days: u64,
 }
 
-fn log_gc_result(label: &'static str, result: Result<u64, domain::DomainError>) {
-    match result {
-        Ok(purged) if purged > 0 => info!(purged, target = label, "background GC purged records"),
-        Ok(_) => {}
-        Err(err) => warn!(target = label, error = %err, "background GC purge failed"),
+const BACKGROUND_GC_MAX_BATCHES_PER_TICK: usize = 10;
+
+async fn drain_gc_table<F, Fut>(label: &'static str, mut purge_once: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<u64, domain::DomainError>>,
+{
+    let mut total = 0_u64;
+    for _ in 0..BACKGROUND_GC_MAX_BATCHES_PER_TICK {
+        match purge_once().await {
+            Ok(purged) => {
+                total = total.saturating_add(purged);
+                if purged < BACKGROUND_GC_BATCH_LIMIT {
+                    break;
+                }
+            }
+            Err(err) => {
+                warn!(target = label, error = %err, "background GC purge failed");
+                break;
+            }
+        }
+    }
+    if total > 0 {
+        info!(
+            purged = total,
+            target = label,
+            "background GC purged records"
+        );
     }
 }
 
 async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
-    log_gc_result(
-        "idempotency_keys",
+    drain_gc_table("idempotency_keys", || {
         targets
             .idempotency
             .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-            .await,
-    );
-    log_gc_result(
-        "rate_limit_buckets",
+    })
+    .await;
+    drain_gc_table("rate_limit_buckets", || {
         targets
             .rate_limits
             .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-            .await,
-    );
-    log_gc_result(
-        "revoked_tokens",
+    })
+    .await;
+    drain_gc_table("revoked_tokens", || {
         targets
             .token_revocations
             .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-            .await,
-    );
+    })
+    .await;
 
     let outbox_days = i64::try_from(targets.outbox_retention_days).unwrap_or(30);
     let outbox_cutoff = now - ChronoDuration::days(outbox_days);
-    log_gc_result(
-        "notification_outbox",
+    drain_gc_table("notification_outbox", || {
         targets
             .notification_outbox
             .purge_terminal_before(outbox_cutoff, BACKGROUND_GC_BATCH_LIMIT)
-            .await,
-    );
+    })
+    .await;
 
     let orphan_days = i64::try_from(targets.orphan_attachment_retention_days).unwrap_or(7);
     let orphan_cutoff = now - ChronoDuration::days(orphan_days);
@@ -368,12 +383,10 @@ async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Ut
         Arc::clone(&targets.attachment_storage),
         Arc::clone(&targets.audit_logs),
     );
-    log_gc_result(
-        "orphan_case_attachments",
-        attachment_gc
-            .purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
-            .await,
-    );
+    drain_gc_table("orphan_case_attachments", || {
+        attachment_gc.purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
+    })
+    .await;
 }
 
 fn spawn_background_gc_task(

@@ -28,18 +28,21 @@ pub(super) async fn run_evaluate_and_prepare(
 ) -> Result<EvaluateCaseOutput, ActivityError> {
     let order = load_owned_order(&act.orders, &input.order_no, &input.customer_line_id).await?;
     let amount = resolve_requested_amount(&order, input.requested_minor)?;
-    let now = Utc::now();
+    let now = input.evaluated_at.unwrap_or_else(Utc::now);
 
+    let case = prepare_evaluating_case(&act.cases, input, &order, amount).await?;
     let recent_count = act
         .cases
-        .count_recent_by_customer(&input.customer_line_id, now - Duration::days(30))
+        .count_recent_by_customer(
+            &input.customer_line_id,
+            now - Duration::days(30),
+            Some(case.id),
+        )
         .await
         .map_err(map_domain_error)?;
 
     let eligibility = evaluate_refund_eligibility(&act.policy, &order, amount, now, recent_count)
         .map_err(map_domain_error)?;
-
-    let case = prepare_evaluating_case(&act.cases, input, &order, amount).await?;
     if let Err(err) = act
         .attachments
         .link_workflow_attachments_to_case(&input.workflow_id, case.id)
@@ -198,6 +201,9 @@ async fn prepare_evaluating_case(
                 .await
                 .map_err(map_domain_error)?;
         }
+        if !matches!(current.status, RefundCaseStatus::EvaluatingEligibility) {
+            return Ok(current);
+        }
         return cases
             .update_request_details(
                 current.id,
@@ -215,6 +221,13 @@ async fn prepare_evaluating_case(
         .await
         .map_err(map_domain_error)?
     {
+        if existing.workflow_id != input.workflow_id
+            || existing.customer_line_id != input.customer_line_id
+        {
+            return Err(non_retryable(format!(
+                "case_no collision detected for '{case_no}': existing case belongs to a different workflow or customer"
+            )));
+        }
         return Ok(existing);
     }
 
@@ -367,17 +380,12 @@ async fn ensure_open_approval_task(
 }
 
 fn deterministic_case_no(run_id: &str) -> String {
-    let suffix: String = run_id
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .take(16)
-        .map(|c| c.to_ascii_uppercase())
-        .collect();
-    if suffix.is_empty() {
-        "RC-UNKNOWN".to_owned()
-    } else {
-        format!("RC-{suffix}")
+    let trimmed = run_id.trim();
+    if trimmed.is_empty() {
+        return "RC-UNKNOWN".to_owned();
     }
+    let digest = infrastructure::sha256_hex(trimmed.as_bytes());
+    format!("RC-{}", digest[..16].to_ascii_uppercase())
 }
 
 async fn load_owned_order(
@@ -411,13 +419,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deterministic_case_no_sanitizes_truncates_and_handles_empty() {
+    fn deterministic_case_no_hashes_run_id_and_handles_empty() {
+        let a = deterministic_case_no("01949cf8-0000-7000-8000-000000000001");
+        let b = deterministic_case_no("01949cf8-0000-7000-8000-000000000002");
+        assert!(a.starts_with("RC-") && a.len() == 19);
+        assert!(b.starts_with("RC-") && b.len() == 19);
+        assert_ne!(a, b);
         assert_eq!(
-            deterministic_case_no("01949cf8-0000-7000-8000-000000000001"),
-            "RC-01949CF800007000"
+            a,
+            deterministic_case_no("01949cf8-0000-7000-8000-000000000001")
         );
-        assert_eq!(deterministic_case_no("abc_123!@#"), "RC-ABC123");
         assert_eq!(deterministic_case_no(""), "RC-UNKNOWN");
-        assert_eq!(deterministic_case_no("---!!!---"), "RC-UNKNOWN");
+        assert_eq!(deterministic_case_no("   "), "RC-UNKNOWN");
     }
 }

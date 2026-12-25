@@ -617,10 +617,24 @@ async fn execute_read_only_calls_rejects_unpermitted_tool_and_invalid_args() {
             serde_json::json!({ "requested_minor": 100 }),
         ),
     );
-    assert!(matches!(
-        execute_read_only_calls(&lookup_tool, &policy_tool, &[bad_args]).await,
-        Err(AgentError::ToolExecution(_))
-    ));
+    let bad_results = execute_read_only_calls(&lookup_tool, &policy_tool, &[bad_args])
+        .await
+        .unwrap();
+    assert_eq!(bad_results.len(), 1);
+    match &bad_results[0] {
+        UserContent::ToolResult(res) => match &res.content[0] {
+            ToolResultContent::Json { value } => {
+                assert!(
+                    value["error"]
+                        .as_str()
+                        .unwrap()
+                        .contains("invalid check_refund_policy args")
+                );
+            }
+            other => panic!("expected Json tool result, got {other:?}"),
+        },
+        other => panic!("expected ToolResult, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -1059,4 +1073,126 @@ async fn fallback_circuit_breaker_trips_immediately_on_model_not_found() {
         if reply_text == "from fallback"
     ));
     assert_eq!(primary_calls.load(Ordering::Acquire), 1);
+}
+
+#[test]
+fn refund_intent_envelope_schema_has_root_object_type() {
+    let schema = schemars::schema_for!(RefundIntentEnvelope);
+    let json = serde_json::to_value(schema).unwrap();
+    assert_eq!(json["type"], "object");
+    assert!(json["properties"]["decision"].is_object());
+}
+
+#[test]
+fn try_parse_decision_handles_envelope_and_prose_with_braces() {
+    let env_json =
+        r#"note {ignored} {"decision":{"kind":"OutOfScope","reply_text":"你好"}} tail {x}"#;
+    assert_eq!(
+        try_parse_decision(env_json),
+        Some(RefundIntentDecision::OutOfScope {
+            reply_text: "你好".to_owned(),
+        })
+    );
+}
+
+#[tokio::test]
+async fn rig_agent_classifies_http_401_as_authentication_error() {
+    let body =
+        r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}"#;
+    let (addr, server_task) = spawn_mock_http_sequence(vec![(401, body.to_owned())]).await;
+
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-bad-key"),
+        &format!("http://{addr}/v1"),
+        "gpt-4o-mini",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let err = agent.analyze(sample_input()).await.unwrap_err();
+    server_task.await.unwrap();
+    assert!(matches!(
+        err,
+        AgentError::Authentication {
+            provider: "sidrune",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn fallback_half_open_allows_only_one_concurrent_probe() {
+    struct SlowProbePrimary {
+        calls: Arc<AtomicUsize>,
+        fail_first: bool,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl RefundAgent for SlowProbePrimary {
+        async fn analyze(
+            &self,
+            _input: AgentAnalysisInput,
+        ) -> Result<AgentAnalysisOutput, AgentError> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel);
+            if n == 0 && self.fail_first {
+                return Err(AgentError::Provider("initial outage".to_owned()));
+            }
+            self.notify.notified().await;
+            Ok(AgentAnalysisOutput {
+                decision: RefundIntentDecision::NeedClarification {
+                    missing_fields: vec!["order_no".to_owned()],
+                    reply_text: "recovered".to_owned(),
+                },
+                tool_calls: Vec::new(),
+                injection_flagged: false,
+            })
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let agent = Arc::new(
+        FallbackRefundAgent::new(
+            Arc::new(SlowProbePrimary {
+                calls: Arc::clone(&calls),
+                fail_first: true,
+                notify: Arc::clone(&notify),
+            }),
+            Arc::new(StubAgent {
+                kind: StubOutcome::OkReply("from fallback"),
+            }),
+            "openai",
+            "gemini",
+        )
+        .with_circuit_breaker(1, Duration::from_millis(30)),
+    );
+
+    // Trip the breaker.
+    let _ = agent.analyze(sample_input()).await.unwrap();
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    tokio::time::sleep(Duration::from_millis(45)).await;
+
+    // Launch two concurrent calls after cooldown: only one should probe primary.
+    let a1 = Arc::clone(&agent);
+    let probe_task = tokio::spawn(async move { a1.analyze(sample_input()).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let bypassed = agent.analyze(sample_input()).await.unwrap();
+    assert!(matches!(
+        bypassed.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "from fallback"
+    ));
+    assert_eq!(calls.load(Ordering::Acquire), 2);
+
+    notify.notify_waiters();
+    let probed = probe_task.await.unwrap();
+    assert!(matches!(
+        probed.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "recovered"
+    ));
 }

@@ -36,11 +36,11 @@ export function updatePagerControls(prefix, pager, rowCount) {
   if (prevBtn) prevBtn.disabled = pager.page <= 0;
   if (nextBtn) nextBtn.disabled = !pager.hasNext;
   if (infoEl) {
-    if (rowCount === 0 && pager.page === 0) {
-      infoEl.textContent = "第 1 頁 · 0 筆";
+    if (rowCount === 0) {
+      infoEl.textContent = `第 ${pager.page + 1} 頁 · 0 筆`;
     } else {
       const start = pager.page * pager.pageSize + 1;
-      const end = start + Math.max(rowCount, 1) - 1;
+      const end = start + rowCount - 1;
       infoEl.textContent = `第 ${pager.page + 1} 頁（第 ${start}–${end} 筆）`;
     }
   }

@@ -145,6 +145,7 @@ async fn verify_refund_reservations(db: &DatabaseConnection) -> TestResult {
                 order_no: Some(order.order_no.clone()),
                 actor_type: ActorType::System,
                 actor_id: "postgres-integration".to_owned(),
+                fail_on_not_found: false,
             })
             .await?,
         ReconcileRefundOutcome::ConfirmedSucceeded { .. }

@@ -125,20 +125,27 @@ impl TemporalWorkflowDispatcher {
             timings: self.timings.clone(),
         };
 
-        self.client
-            .signal_with_start_workflow(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.client.signal_with_start_workflow(
                 RefundWorkflow::run,
                 workflow_input,
                 RefundWorkflow::customer_message,
                 signal_input,
                 start_opts,
-            )
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!(
-                    "failed to signal_with_start Temporal workflow {workflow_id}: {err}"
-                ))
-            })?;
+            ),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::Infrastructure(format!(
+                "timed out signaling Temporal workflow {workflow_id}"
+            ))
+        })?
+        .map_err(|err| {
+            DomainError::Infrastructure(format!(
+                "failed to signal_with_start Temporal workflow {workflow_id}: {err}"
+            ))
+        })?;
 
         Ok(workflow_id.to_owned())
     }
@@ -221,21 +228,28 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             trace_id: Some(trace_id.to_owned()),
         };
 
-        handle
-            .execute_update(RefundWorkflow::submit_human_decision, update, opts)
-            .await
-            .map_err(|err| match err {
-                WorkflowUpdateError::Failed(failure) => DomainError::Conflict(format!(
-                    "workflow rejected human decision update: {}",
-                    failure.message
-                )),
-                WorkflowUpdateError::NotFound(_) => {
-                    DomainError::NotFound(format!("workflow '{workflow_id}' not found"))
-                }
-                other => DomainError::Infrastructure(format!(
-                    "failed to execute Temporal approval update on {workflow_id}: {other}"
-                )),
-            })?;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle.execute_update(RefundWorkflow::submit_human_decision, update, opts),
+        )
+        .await
+        .map_err(|_| {
+            DomainError::Infrastructure(format!(
+                "timed out executing Temporal approval update on {workflow_id}"
+            ))
+        })?
+        .map_err(|err| match err {
+            WorkflowUpdateError::Failed(failure) => DomainError::Conflict(format!(
+                "workflow rejected human decision update: {}",
+                failure.message
+            )),
+            WorkflowUpdateError::NotFound(_) => {
+                DomainError::NotFound(format!("workflow '{workflow_id}' not found"))
+            }
+            other => DomainError::Infrastructure(format!(
+                "failed to execute Temporal approval update on {workflow_id}: {other}"
+            )),
+        })?;
 
         Ok(())
     }
@@ -248,17 +262,22 @@ impl WorkflowDispatcher for TemporalWorkflowDispatcher {
             .client
             .get_workflow_handle::<RefundWorkflow>(workflow_id);
 
-        match handle
-            .query(
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle.query(
                 RefundWorkflow::get_status,
                 (),
                 WorkflowQueryOptions::default(),
-            )
-            .await
+            ),
+        )
+        .await
         {
-            Ok(snapshot) => Ok(Some(snapshot)),
-            Err(WorkflowQueryError::NotFound(_)) => Ok(None),
-            Err(err) => Err(DomainError::Infrastructure(format!(
+            Err(_) => Err(DomainError::Infrastructure(format!(
+                "timed out querying Temporal workflow {workflow_id}"
+            ))),
+            Ok(Ok(snapshot)) => Ok(Some(snapshot)),
+            Ok(Err(WorkflowQueryError::NotFound(_))) => Ok(None),
+            Ok(Err(err)) => Err(DomainError::Infrastructure(format!(
                 "failed to query Temporal workflow {workflow_id}: {err}"
             ))),
         }

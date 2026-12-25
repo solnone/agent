@@ -6,10 +6,10 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use domain::{ActorType, GatewayError, RefundTransaction};
+use domain::{GatewayError, RefundTransaction, UserRole};
 use infrastructure::{
-    ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand, ReconcileRefundOutcome,
-    RefundExecutionError,
+    AuthClaims, ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand,
+    ReconcileRefundOutcome, RefundExecutionError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,8 +17,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
-    handlers::common::{REFUND_INTERNAL_ROLES, parse_money},
+    error::{ApiError, ErrorEnvelope},
+    handlers::common::{REFUND_INTERNAL_ROLES, actor_type_for_role, load_case, parse_money},
     idempotency_guard::{extract_required_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -98,14 +98,16 @@ fn map_execution_error(err: RefundExecutionError, trace_id: &str) -> ApiError {
 #[utoipa::path(
     post,
     path = "/api/v1/internal/refunds/execute",
+    params(("Idempotency-Key" = String, Header, description = "Client idempotency key")),
     request_body = ExecuteRefundRequest,
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Refund executed or replayed", body = RefundExecutionResponse),
-        (status = 400, description = "Missing Idempotency-Key or invalid request"),
-        (status = 403, description = "Forbidden role"),
-        (status = 409, description = "Idempotency mismatch or conflict"),
-        (status = 504, description = "Gateway timeout; reconcile before retry")
+        (status = 400, description = "Missing Idempotency-Key or invalid request", body = ErrorEnvelope),
+        (status = 401, description = "Unauthorized", body = ErrorEnvelope),
+        (status = 403, description = "Forbidden role or Maker-Checker violation", body = ErrorEnvelope),
+        (status = 409, description = "Idempotency mismatch or conflict", body = ErrorEnvelope),
+        (status = 504, description = "Gateway timeout; reconcile before retry", body = ErrorEnvelope)
     )
 )]
 pub async fn execute_refund(
@@ -117,23 +119,34 @@ pub async fn execute_refund(
 ) -> Result<Response, ApiError> {
     require_role(&user, REFUND_INTERNAL_ROLES, &trace_id)?;
     let idem_key = extract_required_idempotency_key(&headers, &trace_id)?;
+    let scoped_key = format!("{}:{}:{idem_key}", req.case_id, user.sub);
 
     run_idempotent(
         state.idempotency.as_ref(),
         REFUND_EXECUTE_SCOPE,
-        Some(&idem_key),
+        Some(&scoped_key),
         &req,
         &trace_id,
-        || execute_refund_inner(&state, &trace_id, &req),
+        || execute_refund_inner(&state, &user, &trace_id, &req),
     )
     .await
 }
 
 async fn execute_refund_inner(
     state: &AppState,
+    user: &AuthClaims,
     trace_id: &str,
     req: &ExecuteRefundRequest,
 ) -> Result<RefundExecutionResponse, ApiError> {
+    if user.role == UserRole::Admin {
+        let case = load_case(state, req.case_id, trace_id).await?;
+        if case.initiator_user_id == Some(user.sub) {
+            return Err(ApiError::forbidden(
+                "maker-checker violation: initiator cannot execute their own refund",
+            )
+            .with_trace_id(trace_id));
+        }
+    }
     let amount = parse_money(req.amount_minor, &req.currency, trace_id)?;
     let outcome = state
         .refund_executor()
@@ -144,8 +157,8 @@ async fn execute_refund_inner(
             amount,
             reason: req.reason.clone(),
             provider_idempotency_key: None,
-            actor_type: ActorType::System,
-            actor_id: "business-api".to_owned(),
+            actor_type: actor_type_for_role(user.role),
+            actor_id: user.sub.to_string(),
         })
         .await
         .map_err(|err| map_execution_error(err, trace_id))?;
@@ -212,8 +225,9 @@ pub async fn reconcile_refund(
             tx_id,
             expected_case_id: None,
             order_no: None,
-            actor_type: ActorType::System,
-            actor_id: "business-api".to_owned(),
+            actor_type: actor_type_for_role(user.role),
+            actor_id: user.sub.to_string(),
+            fail_on_not_found: false,
         })
         .await
         .map_err(|err| map_execution_error(err, &trace_id))?;

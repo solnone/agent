@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     GatewayError, GatewayQueryResult, GatewayRefundRequest, GatewayRefundResponse, PaymentGateway,
 };
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -230,7 +230,9 @@ impl HttpPaymentGateway {
             return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
         }
         let client = Client::builder()
+            .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| ConfigError::InvalidValue {
                 key: "PAYMENT_GATEWAY_BASE_URL",
@@ -347,7 +349,10 @@ impl HttpPaymentGateway {
                 "payment gateway returned HTTP {status}: {err_text}"
             )));
         }
-        if status == StatusCode::TOO_MANY_REQUESTS {
+        if matches!(
+            status,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) {
             return Err(GatewayError::TransientUnavailable(format!(
                 "payment gateway returned HTTP {status}: {err_text}"
             )));
@@ -361,13 +366,16 @@ impl HttpPaymentGateway {
         &self,
         provider_idempotency_key: &str,
     ) -> Result<GatewayQueryResult, GatewayError> {
-        let url = format!(
-            "{}/v1/refunds/by-idempotency-key/{provider_idempotency_key}",
-            self.base_url
-        );
+        let key = provider_idempotency_key.trim();
+        if key.is_empty() {
+            return Err(GatewayError::PermanentDecline(
+                "provider_idempotency_key must not be empty".to_owned(),
+            ));
+        }
+        let url = build_query_refund_url(&self.base_url, key)?;
         let resp = self
             .client
-            .get(&url)
+            .get(url)
             .bearer_auth(self.api_key.expose_secret())
             .send()
             .await
@@ -383,7 +391,12 @@ impl HttpPaymentGateway {
                 "gateway returned HTTP 404 without confirming the refund outcome".to_owned(),
             ));
         }
-        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+        if status.is_server_error()
+            || matches!(
+                status,
+                StatusCode::TOO_MANY_REQUESTS | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        {
             let err_text = resp.text().await.unwrap_or_default();
             return Err(GatewayError::TransientUnavailable(format!(
                 "payment gateway query returned HTTP {status}: {err_text}"
@@ -427,6 +440,20 @@ impl HttpPaymentGateway {
     }
 }
 
+fn build_query_refund_url(base_url: &str, idempotency_key: &str) -> Result<Url, GatewayError> {
+    let mut url = Url::parse(base_url)
+        .map_err(|err| GatewayError::TransientUnavailable(format!("invalid gateway URL: {err}")))?;
+    url.path_segments_mut()
+        .map_err(|()| {
+            GatewayError::TransientUnavailable(
+                "gateway base URL cannot accept path segments".to_owned(),
+            )
+        })?
+        .pop_if_empty()
+        .extend(["v1", "refunds", "by-idempotency-key", idempotency_key]);
+    Ok(url)
+}
+
 struct GatewayQueryResultParseError<'a>(&'a str);
 
 impl From<GatewayQueryResultParseError<'_>> for GatewayError {
@@ -458,5 +485,21 @@ pub fn build_payment_gateway(config: &AppConfig) -> Result<Arc<dyn PaymentGatewa
                 .ok_or(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"))?;
             Ok(Arc::new(HttpPaymentGateway::new(base_url, api_key)?))
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_refund_url_encodes_special_key_characters_as_single_segment() {
+        let url =
+            build_query_refund_url("https://pay.example.com/api", "key/../admin?x=1#frag").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "https://pay.example.com/api/v1/refunds/by-idempotency-key/key%2F..%2Fadmin%3Fx=1%23frag"
+        );
     }
 }

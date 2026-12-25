@@ -17,6 +17,16 @@ use crate::{entities::users, repositories::map_insert_err};
 /// last-active-admin races and row-lock deadlocks.
 const USER_ADMIN_LOCK_KEY: i64 = 9_148_273_651;
 
+pub(crate) fn should_bump_token_version(
+    existing_role: UserRole,
+    existing_active: bool,
+    patch: &UpdateUserCommand,
+) -> bool {
+    patch.password_hash.is_some()
+        || (existing_active && patch.is_active == Some(false))
+        || patch.role.is_some_and(|role| role != existing_role)
+}
+
 /// `SeaORM`-backed `UserRepository`.
 #[derive(Clone)]
 pub struct PgUserRepository {
@@ -141,6 +151,8 @@ impl UserRepository for PgUserRepository {
             }
         }
 
+        let bump_token_version =
+            should_bump_token_version(existing.role, existing.is_active, &patch);
         let mut active = users::ActiveModel {
             id: Set(id),
             updated_at: Set(Utc::now().fixed_offset()),
@@ -154,6 +166,8 @@ impl UserRepository for PgUserRepository {
         }
         if let Some(password_hash) = patch.password_hash {
             active.password_hash = Set(password_hash);
+        }
+        if bump_token_version {
             active.token_version = Set(existing.token_version.saturating_add(1));
         }
 

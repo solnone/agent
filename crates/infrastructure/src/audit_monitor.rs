@@ -1,13 +1,16 @@
 //! Periodic incremental audit hash-chain monitor and operational backlog gauge refresher.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use domain::{AuditLogRepository, DomainError, RefundCaseRepository, RefundCaseStatus};
 use secrecy::SecretString;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::{audit::verify_audit_log_window_with_key, config::AuditMonitorConfig};
+use crate::{
+    audit::{ShardVerifyState, verify_audit_shards_incremental},
+    config::AuditMonitorConfig,
+};
 
 const DEFAULT_VERIFY_BATCH_SIZE: u64 = 1_000;
 
@@ -33,6 +36,7 @@ pub struct AuditChainMonitor {
     hmac_key: Option<SecretString>,
     config: AuditMonitorConfig,
     cases: Option<Arc<dyn RefundCaseRepository>>,
+    shard_cursors: HashMap<i16, ShardVerifyState>,
     last_verified_id: i64,
     batch_size: u64,
 }
@@ -49,6 +53,7 @@ impl AuditChainMonitor {
             hmac_key,
             config,
             cases: None,
+            shard_cursors: HashMap::new(),
             last_verified_id: 0,
             batch_size: DEFAULT_VERIFY_BATCH_SIZE,
         }
@@ -69,9 +74,9 @@ impl AuditChainMonitor {
 
     /// Executes one incremental verification window and refreshes operational gauges.
     pub async fn run_cycle(&mut self) -> AuditMonitorCycleOutcome {
-        let outcome = match verify_audit_log_window_with_key(
+        let outcome = match verify_audit_shards_incremental(
             self.audit_logs.as_ref(),
-            self.last_verified_id,
+            &mut self.shard_cursors,
             self.config.max_entries_per_tick,
             self.batch_size,
             self.hmac_key.as_ref(),
@@ -226,6 +231,24 @@ mod tests {
         ) -> Result<HashMap<i16, String>, DomainError> {
             Err(DomainError::Infrastructure(self.message.clone()))
         }
+        async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+            Err(DomainError::Infrastructure(self.message.clone()))
+        }
+        async fn list_shard_after_id(
+            &self,
+            _shard_id: i16,
+            _after_id: i64,
+            _limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            Err(DomainError::Infrastructure(self.message.clone()))
+        }
+        async fn list_recent_by_actions(
+            &self,
+            _actions: &[String],
+            _limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            Err(DomainError::Infrastructure(self.message.clone()))
+        }
     }
 
     struct TamperedOnceAuditRepo {
@@ -277,6 +300,33 @@ mod tests {
             up_to_id: i64,
         ) -> Result<HashMap<i16, String>, DomainError> {
             self.inner.latest_hashes_up_to(up_to_id).await
+        }
+        async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+            self.inner.distinct_shard_ids().await
+        }
+        async fn list_shard_after_id(
+            &self,
+            shard_id: i16,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            let mut rows = self
+                .inner
+                .list_shard_after_id(shard_id, after_id, limit)
+                .await?;
+            for row in &mut rows {
+                if row.id == self.tamper_id {
+                    row.payload_json = json!({ "tampered": true });
+                }
+            }
+            Ok(rows)
+        }
+        async fn list_recent_by_actions(
+            &self,
+            actions: &[String],
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_recent_by_actions(actions, limit).await
         }
     }
 
@@ -405,5 +455,135 @@ mod tests {
         assert!(rendered.contains("audit_chain_verify_status 0"));
         assert!(rendered.contains(r#"audit_chain_verify_errors_total{kind="tamper"} 1"#));
         assert!(rendered.contains(r#"audit_chain_verify_errors_total{kind="transient"} 1"#));
+    }
+
+    struct DelayedRowRepo {
+        inner: InMemoryAuditLogRepository,
+        hide_id: std::sync::atomic::AtomicI64,
+    }
+
+    #[async_trait]
+    impl AuditLogRepository for DelayedRowRepo {
+        async fn append(&self, entry: NewAuditLog) -> Result<AuditLogEntry, DomainError> {
+            self.inner.append(entry).await
+        }
+        async fn list_by_entity(
+            &self,
+            entity_type: &str,
+            entity_id: &str,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_by_entity(entity_type, entity_id).await
+        }
+        async fn list_by_entity_after_id(
+            &self,
+            entity_type: &str,
+            entity_id: &str,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner
+                .list_by_entity_after_id(entity_type, entity_id, after_id, limit)
+                .await
+        }
+        async fn list_all_ordered(&self, limit: u64) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_all_ordered(limit).await
+        }
+        async fn list_after_id(
+            &self,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_after_id(after_id, limit).await
+        }
+        async fn latest_hashes_up_to(
+            &self,
+            up_to_id: i64,
+        ) -> Result<HashMap<i16, String>, DomainError> {
+            self.inner.latest_hashes_up_to(up_to_id).await
+        }
+        async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+            self.inner.distinct_shard_ids().await
+        }
+        async fn list_shard_after_id(
+            &self,
+            shard_id: i16,
+            after_id: i64,
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            let hidden = self.hide_id.load(std::sync::atomic::Ordering::Acquire);
+            let rows = self
+                .inner
+                .list_shard_after_id(shard_id, after_id, limit)
+                .await?;
+            Ok(rows.into_iter().filter(|r| r.id != hidden).collect())
+        }
+        async fn list_recent_by_actions(
+            &self,
+            actions: &[String],
+            limit: u64,
+        ) -> Result<Vec<AuditLogEntry>, DomainError> {
+            self.inner.list_recent_by_actions(actions, limit).await
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_verifies_out_of_order_sharded_commits_without_skipping() {
+        let base = InMemoryAuditLogRepository::with_shards(4);
+        let first_s0 = base
+            .append(NewAuditLog {
+                trace_id: "t1".to_owned(),
+                workflow_id: None,
+                entity_type: "order".to_owned(),
+                entity_id: "ord-a".to_owned(),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "A1".to_owned(),
+                payload_json: json!({"n": 1}),
+            })
+            .await
+            .unwrap();
+        let second_s1 = base
+            .append(NewAuditLog {
+                trace_id: "t2".to_owned(),
+                workflow_id: None,
+                entity_type: "user".to_owned(),
+                entity_id: "usr-b".to_owned(),
+                actor_type: ActorType::System,
+                actor_id: "sys".to_owned(),
+                action: "B1".to_owned(),
+                payload_json: json!({"n": 2}),
+            })
+            .await
+            .unwrap();
+        assert!(second_s1.id > first_s0.id);
+
+        let repo = Arc::new(DelayedRowRepo {
+            inner: base,
+            hide_id: std::sync::atomic::AtomicI64::new(first_s0.id),
+        });
+        let mut monitor = AuditChainMonitor::new(repo.clone(), None, AuditMonitorConfig::default());
+
+        // Cycle 1 sees only the later ID (second_s1) while first_s0 is uncommitted.
+        let c1 = monitor.run_cycle().await;
+        assert_eq!(
+            c1,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 1,
+                last_verified_id: second_s1.id,
+                has_more: false,
+            }
+        );
+
+        // Once first_s0 commits, cycle 2 still picks it up and verifies it on its own shard!
+        repo.hide_id.store(0, std::sync::atomic::Ordering::Release);
+        let c2 = monitor.run_cycle().await;
+        assert_eq!(
+            c2,
+            AuditMonitorCycleOutcome::Verified {
+                checked_entries: 1,
+                last_verified_id: second_s1.id,
+                has_more: false,
+            }
+        );
     }
 }

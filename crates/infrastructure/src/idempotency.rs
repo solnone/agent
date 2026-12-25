@@ -163,18 +163,23 @@ impl IdempotencyStore for PgIdempotencyStore {
         response_body: Value,
         ttl_secs: i64,
     ) -> Result<(), DomainError> {
-        let model = idempotency_keys::ActiveModel {
-            scope: Set(scope.to_owned()),
-            idempotency_key: Set(key.to_owned()),
-            status: Set(IdempotencyStatus::Completed.as_str().to_owned()),
-            response_status: Set(Some(response_status)),
-            response_body: Set(Some(response_body)),
-            expires_at: Set(expires_after(Utc::now(), ttl_secs)),
-            ..Default::default()
-        };
-
-        idempotency_keys::Entity::update(model)
-            .exec(&self.db)
+        let expires_at = expires_after(Utc::now(), ttl_secs);
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE idempotency_keys \
+                 SET status = $3, response_status = $4, response_body = $5, expires_at = $6 \
+                 WHERE scope = $1 AND idempotency_key = $2 AND status = $7",
+                [
+                    scope.into(),
+                    key.into(),
+                    IdempotencyStatus::Completed.as_str().into(),
+                    response_status.into(),
+                    response_body.into(),
+                    expires_at.into(),
+                    IdempotencyStatus::InProgress.as_str().into(),
+                ],
+            ))
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("idempotency complete failed: {err}"))
@@ -183,8 +188,17 @@ impl IdempotencyStore for PgIdempotencyStore {
     }
 
     async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError> {
-        idempotency_keys::Entity::delete_by_id((scope.to_owned(), key.to_owned()))
-            .exec(&self.db)
+        self.db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "DELETE FROM idempotency_keys \
+                 WHERE scope = $1 AND idempotency_key = $2 AND status = $3",
+                [
+                    scope.into(),
+                    key.into(),
+                    IdempotencyStatus::InProgress.as_str().into(),
+                ],
+            ))
             .await
             .map_err(|err| {
                 DomainError::Infrastructure(format!("idempotency release failed: {err}"))
@@ -298,7 +312,9 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
-        if let Some(entry) = guard.get_mut(&(scope.to_owned(), key.to_owned())) {
+        if let Some(entry) = guard.get_mut(&(scope.to_owned(), key.to_owned()))
+            && entry.status == IdempotencyStatus::InProgress
+        {
             entry.status = IdempotencyStatus::Completed;
             entry.response_status = Some(response_status);
             entry.response_body = Some(response_body);
@@ -311,7 +327,13 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
-        guard.remove(&(scope.to_owned(), key.to_owned()));
+        let map_key = (scope.to_owned(), key.to_owned());
+        if guard
+            .get(&map_key)
+            .is_some_and(|entry| entry.status == IdempotencyStatus::InProgress)
+        {
+            guard.remove(&map_key);
+        }
         Ok(())
     }
 
@@ -335,5 +357,40 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             guard.remove(&key);
         }
         Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn completed_idempotency_entry_is_fenced_from_late_release_or_overwrite() {
+        let store = InMemoryIdempotencyStore::new();
+        assert_eq!(
+            store.begin("scope", "k1", "hash-1", 60).await.unwrap(),
+            IdempotencyBeginResult::Acquired
+        );
+        store
+            .complete("scope", "k1", 200, json!({"ok": true}), 300)
+            .await
+            .unwrap();
+
+        // Late release and late complete must not mutate or remove the COMPLETED record.
+        store.release("scope", "k1").await.unwrap();
+        store
+            .complete("scope", "k1", 500, json!({"bad": true}), 300)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.begin("scope", "k1", "hash-1", 60).await.unwrap(),
+            IdempotencyBeginResult::Replay {
+                response_status: 200,
+                response_body: json!({"ok": true}),
+            }
+        );
     }
 }
