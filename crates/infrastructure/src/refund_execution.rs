@@ -305,7 +305,7 @@ impl RefundExecutionService {
 
     async fn reconcile_refund_inner(
         &self,
-        cmd: ReconcileRefundCommand,
+        mut cmd: ReconcileRefundCommand,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let tx = self
             .refund_txs
@@ -367,11 +367,17 @@ impl RefundExecutionService {
                     ))
                     .into());
                 }
+                cmd.order_no = self
+                    .resolve_case_order_no(cmd.order_no.as_deref(), &case)
+                    .await?;
                 self.on_reconcile_succeeded(&cmd, &case, &tx, provider_tx_id)
                     .await
             }
             GatewayQueryResult::NotFound => self.on_reconcile_not_found(&cmd, &case, &tx).await,
             GatewayQueryResult::FoundFailed { reason } => {
+                cmd.order_no = self
+                    .resolve_case_order_no(cmd.order_no.as_deref(), &case)
+                    .await?;
                 self.on_reconcile_failed(&cmd, &case, &tx, reason).await
             }
         }
@@ -738,6 +744,20 @@ impl RefundExecutionService {
             case_id: case.id,
             reason,
         })
+    }
+
+    async fn resolve_case_order_no(
+        &self,
+        explicit: Option<&str>,
+        case: &RefundCase,
+    ) -> Result<Option<String>, DomainError> {
+        if let Some(order_no) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(order_no.to_owned()));
+        }
+        let Some(order_id) = case.order_id else {
+            return Ok(None);
+        };
+        Ok(self.orders.find_by_id(order_id).await?.map(|o| o.order_no))
     }
 
     async fn append_audit(

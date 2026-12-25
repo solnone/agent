@@ -1086,3 +1086,110 @@ async fn admin_refund_execution_enforces_maker_checker_and_records_human_actor()
     assert_eq!(exec_log.actor_type, domain::ActorType::Human);
     assert_eq!(exec_log.actor_id, admin_user.id.to_string());
 }
+
+async fn post_reconcile(
+    router: &Router,
+    tx_id: uuid::Uuid,
+    token: &str,
+) -> TestResult<(StatusCode, Value)> {
+    let (status, body, _) = send_json(
+        router,
+        Method::POST,
+        &format!("/api/v1/internal/refunds/{tx_id}/reconcile"),
+        Some(token),
+        &[],
+        None,
+    )
+    .await?;
+    Ok((status, body))
+}
+
+#[tokio::test]
+async fn finance_approver_can_reconcile_but_cannot_execute_and_reconcile_uses_order_no() {
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    let finance_tok = login_as(&router, "finance@example.com", "Finance123!")
+        .await
+        .unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let (case, order) = seed_manual_review_case(
+        &ctx,
+        "CASE-FIN-RECON-1",
+        RefundCaseStatus::FailedManualReview,
+        Some(RefundTxStatus::UnknownTimeout),
+        None,
+    )
+    .await
+    .unwrap();
+    let tx = ctx
+        .refund_txs
+        .find_by_idempotency_key(&format!("refund-case-{}", case.id))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // FINANCE_APPROVER still cannot execute refunds directly; REFUND_REVIEWER cannot reconcile.
+    let (exec_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/internal/refunds/execute",
+        Some(&finance_tok),
+        &[("idempotency-key", "fin-exec-blocked")],
+        Some(json!({
+            "case_id": case.id,
+            "order_no": order.order_no,
+            "amount_minor": 1500,
+            "currency": "TWD",
+            "reason": "should be forbidden"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(exec_st, StatusCode::FORBIDDEN);
+    assert_eq!(
+        post_reconcile(&router, tx.id, &reviewer_tok)
+            .await
+            .unwrap()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    ctx.payment_gateway
+        .execute_refund(GatewayRefundRequest {
+            provider_idempotency_key: tx.provider_idempotency_key.clone(),
+            order_no: order.order_no.clone(),
+            amount: Money::new(1_500, Currency::Twd).unwrap(),
+            reason: "already committed".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let (st1, body1) = post_reconcile(&router, tx.id, &finance_tok).await.unwrap();
+    assert_eq!(st1, StatusCode::OK);
+    assert_eq!(body1["status"], "SUCCEEDED");
+    assert_eq!(body1["order_status"], "PARTIALLY_REFUNDED");
+    assert_eq!(
+        body1["reconciliation_outcome"],
+        "CONFIRMED_SUCCEEDED_NO_RETRY"
+    );
+
+    let notifs = ctx
+        .state
+        .notification_outbox
+        .list_by_case(case.id)
+        .await
+        .unwrap();
+    assert_eq!(notifs.len(), 1);
+    assert!(notifs[0].message.contains(&order.order_no));
+
+    // Second reconcile returns the real order_status (not "UNCHANGED").
+    let (st2, body2) = post_reconcile(&router, tx.id, &finance_tok).await.unwrap();
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(body2["status"], "SUCCEEDED");
+    assert_eq!(body2["order_status"], "PARTIALLY_REFUNDED");
+    assert_eq!(body2["reconciliation_outcome"], "ALREADY_SUCCEEDED");
+}

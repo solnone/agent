@@ -762,22 +762,36 @@ impl AuditLogRepository for PgAuditLogRepository {
         rows.into_iter().map(model_to_domain).collect()
     }
 
-    async fn list_recent_by_actions(
+    async fn list_by_actions(
         &self,
         actions: &[String],
+        after_id: i64,
+        before_id: Option<i64>,
+        descending: bool,
         limit: u64,
     ) -> Result<Vec<AuditLogEntry>, DomainError> {
         if actions.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = audit_logs::Entity::find()
-            .filter(audit_logs::Column::Action.is_in(actions.iter().cloned()))
-            .order_by_desc(audit_logs::Column::Id)
+        let mut query = audit_logs::Entity::find()
+            .filter(audit_logs::Column::Action.is_in(actions.iter().cloned()));
+        if after_id > 0 {
+            query = query.filter(audit_logs::Column::Id.gt(after_id));
+        }
+        if let Some(before) = before_id {
+            query = query.filter(audit_logs::Column::Id.lt(before));
+        }
+        query = if descending {
+            query.order_by_desc(audit_logs::Column::Id)
+        } else {
+            query.order_by_asc(audit_logs::Column::Id)
+        };
+        let rows = query
             .limit(limit.max(1))
             .all(&self.db)
             .await
             .map_err(|err| {
-                DomainError::Infrastructure(format!("audit recent actions query failed: {err}"))
+                DomainError::Infrastructure(format!("audit actions query failed: {err}"))
             })?;
 
         rows.into_iter().map(model_to_domain).collect()

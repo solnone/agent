@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 use crate::{
     error::{ApiError, ErrorEnvelope},
-    handlers::common::{REFUND_INTERNAL_ROLES, actor_type_for_role, load_case, parse_money},
+    handlers::common::{
+        REFUND_INTERNAL_ROLES, REFUND_RECONCILE_ROLES, actor_type_for_role, load_case, parse_money,
+    },
     idempotency_guard::{extract_required_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -198,7 +200,8 @@ async fn execute_refund_inner(
     }
 }
 
-/// Reconciles an uncertain/timed-out refund transaction against the gateway using the original `provider_idempotency_key`.
+/// Reconciles an uncertain/timed-out refund transaction against the gateway using the original
+/// `provider_idempotency_key` (`FINANCE_APPROVER` / `ADMIN` / `SERVICE_ACCOUNT`).
 #[utoipa::path(
     post,
     path = "/api/v1/internal/refunds/{tx_id}/reconcile",
@@ -216,7 +219,7 @@ pub async fn reconcile_refund(
     TraceId(trace_id): TraceId,
     Path(tx_id): Path<Uuid>,
 ) -> Result<Json<RefundExecutionResponse>, ApiError> {
-    require_role(&user, REFUND_INTERNAL_ROLES, &trace_id)?;
+    require_role(&user, REFUND_RECONCILE_ROLES, &trace_id)?;
 
     let outcome = state
         .refund_executor()
@@ -233,9 +236,11 @@ pub async fn reconcile_refund(
         .map_err(|err| map_execution_error(err, &trace_id))?;
 
     let response = match outcome {
-        ReconcileRefundOutcome::AlreadySucceeded { tx, case_id, .. } => {
-            RefundExecutionResponse::from_tx(tx, case_id, "UNCHANGED", Some("ALREADY_SUCCEEDED"))
-        }
+        ReconcileRefundOutcome::AlreadySucceeded {
+            tx,
+            case_id,
+            order_status,
+        } => RefundExecutionResponse::from_tx(tx, case_id, order_status, Some("ALREADY_SUCCEEDED")),
         ReconcileRefundOutcome::ConfirmedSucceeded {
             tx,
             case_id,

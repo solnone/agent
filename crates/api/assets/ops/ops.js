@@ -15,7 +15,12 @@ import {
   resetApprovalsPager,
   verifyAudit,
 } from "./modules/approvals.js";
-import { closeCaseDetail, inspectCase, retryNotification } from "./modules/case_detail.js";
+import {
+  closeCaseDetail,
+  inspectCase,
+  reconcileTransaction,
+  retryNotification,
+} from "./modules/case_detail.js";
 import {
   closeManualResolveDialog,
   initCasesPagination,
@@ -291,6 +296,13 @@ document.addEventListener("DOMContentLoaded", () => {
       withButtonBusy(target, () =>
         retryNotification(target.dataset.notificationId, target.dataset.caseId || "")
       );
+    } else if (action === "reconcile-tx" && target.dataset.txId) {
+      withButtonBusy(target, async () => {
+        const ok = await reconcileTransaction(target.dataset.txId, target.dataset.caseId || "");
+        if (ok) {
+          await loadCases();
+        }
+      });
     } else if (action === "retry-queue-notification" && target.dataset.notificationId) {
       withButtonBusy(target, () => retrySingleNotification(target.dataset.notificationId));
     } else if (

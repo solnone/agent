@@ -101,6 +101,7 @@ pub trait UserRepository: Send + Sync {
 /// Persistence port for customer orders.
 #[async_trait]
 pub trait OrderRepository: Send + Sync {
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<Order>, DomainError>;
     async fn find_by_order_no(&self, order_no: &str) -> Result<Option<Order>, DomainError>;
     async fn find_by_order_no_for_customer(
         &self,
@@ -108,6 +109,14 @@ pub trait OrderRepository: Send + Sync {
         customer_line_id: &str,
     ) -> Result<Option<Order>, DomainError>;
     async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError>;
+    /// Lists orders for `customer_line_id`, ordered newest first by `(created_at DESC, id DESC)`,
+    /// with SQL-level offset pagination.
+    async fn list_by_customer_paginated(
+        &self,
+        customer_line_id: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<Order>, DomainError>;
     async fn create(
         &self,
         order_no: &str,
@@ -472,10 +481,15 @@ pub trait AuditLogRepository: Send + Sync {
     ) -> Result<std::collections::HashMap<i16, String>, DomainError>;
     /// Lists distinct `shard_id` values currently present in the audit log, ordered ascending.
     async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError>;
-    /// Lists up to `limit` audit entries matching any action in `actions`, ordered newest (`id DESC`) first.
-    async fn list_recent_by_actions(
+    /// Lists up to `limit` audit entries matching any action in `actions`,
+    /// optionally bounded by `after_id` (`id > after_id` when `> 0`) and `before_id` (`id < before_id`),
+    /// ordered newest first when `descending` is `true` or oldest first otherwise.
+    async fn list_by_actions(
         &self,
         actions: &[String],
+        after_id: i64,
+        before_id: Option<i64>,
+        descending: bool,
         limit: u64,
     ) -> Result<Vec<AuditLogEntry>, DomainError>;
     /// Lists up to `limit` audit entries on `shard_id` with `id > after_id` ordered by ascending `id`.

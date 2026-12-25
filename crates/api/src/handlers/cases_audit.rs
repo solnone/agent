@@ -27,7 +27,7 @@ use crate::{
 
 const AUDIT_VERIFY_BATCH_SIZE: u64 = 1_000;
 const DEFAULT_AUDIT_VERIFY_MAX_ENTRIES: u64 = 10_000;
-const MAX_AUDIT_VERIFY_ENTRIES: u64 = 100_000;
+const MAX_AUDIT_VERIFY_ENTRIES: u64 = 20_000;
 const DEFAULT_AUDIT_LIST_LIMIT: u64 = 200;
 const MAX_AUDIT_LIST_LIMIT: u64 = 1_000;
 const DEFAULT_CASE_LIST_LIMIT: u64 = 100;
@@ -162,8 +162,10 @@ pub struct AuditLogQuery {
     /// Comma-separated action names to return most recent first (e.g. `LINE_MESSAGE_RECEIVED,LINE_USER_FOLLOWED`).
     pub actions: Option<String>,
     pub after_id: Option<i64>,
+    /// Exclusive upper cursor ID (supported with `actions` filter for descending pagination).
+    pub before_id: Option<i64>,
     pub limit: Option<u64>,
-    /// Optional sort direction (`asc` default; `desc` when filtering by `actions`).
+    /// Optional sort direction (`asc` default; `desc` default when filtering by `actions`).
     pub order: Option<String>,
 }
 
@@ -379,33 +381,33 @@ pub async fn list_audit_logs(
     require_role(&user, AUDIT_READ_ROLES, &trace_id)?;
 
     let after_id = parse_non_negative_after_id(query.after_id, &trace_id)?;
+    let before_id = parse_positive_before_id(query.before_id, &trace_id)?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_AUDIT_LIST_LIMIT)
         .clamp(1, MAX_AUDIT_LIST_LIMIT);
 
     let entries = if let Some(raw_actions) = query.actions.as_deref() {
-        let actions: Vec<String> = raw_actions
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .collect();
-        if actions.is_empty() {
+        let actions = parse_action_filter(raw_actions, &trace_id)?;
+        let descending = parse_audit_sort_descending(query.order.as_deref(), true, &trace_id)?;
+        state
+            .audit_logs
+            .list_by_actions(&actions, after_id, before_id, descending, limit)
+            .await
+    } else {
+        let descending = parse_audit_sort_descending(query.order.as_deref(), false, &trace_id)?;
+        if descending {
             return Err(ApiError::bad_request(
-                "actions must include at least one non-empty action name",
+                "order=desc is only supported when filtering by actions",
             )
             .with_trace_id(&trace_id));
         }
-        let _desc = query
-            .order
-            .as_deref()
-            .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
-        state
-            .audit_logs
-            .list_recent_by_actions(&actions, limit)
-            .await
-    } else {
+        if before_id.is_some() {
+            return Err(ApiError::bad_request(
+                "before_id is only supported when filtering by actions",
+            )
+            .with_trace_id(&trace_id));
+        }
         match (query.entity_type.as_deref(), query.entity_id.as_deref()) {
             (Some(etype), Some(eid)) => {
                 let etype = etype.trim();
@@ -489,6 +491,48 @@ fn parse_non_negative_after_id(raw: Option<i64>, trace_id: &str) -> Result<i64, 
         );
     }
     Ok(after_id)
+}
+
+fn parse_positive_before_id(raw: Option<i64>, trace_id: &str) -> Result<Option<i64>, ApiError> {
+    match raw {
+        Some(v) if v <= 0 => {
+            Err(ApiError::bad_request("before_id must be greater than 0").with_trace_id(trace_id))
+        }
+        other => Ok(other),
+    }
+}
+
+fn parse_audit_sort_descending(
+    raw: Option<&str>,
+    default_desc: bool,
+    trace_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_desc);
+    };
+    if trimmed.eq_ignore_ascii_case("desc") {
+        Ok(true)
+    } else if trimmed.eq_ignore_ascii_case("asc") {
+        Ok(false)
+    } else {
+        Err(ApiError::bad_request("order must be either 'asc' or 'desc'").with_trace_id(trace_id))
+    }
+}
+
+fn parse_action_filter(raw: &str, trace_id: &str) -> Result<Vec<String>, ApiError> {
+    let actions: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if actions.is_empty() {
+        return Err(ApiError::bad_request(
+            "actions must include at least one non-empty action name",
+        )
+        .with_trace_id(trace_id));
+    }
+    Ok(actions)
 }
 
 /// Serialized metadata for a customer-uploaded evidence attachment.

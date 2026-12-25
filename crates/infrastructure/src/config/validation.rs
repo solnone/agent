@@ -322,6 +322,9 @@ impl AppConfig {
                 reason: "METRICS_BEARER_TOKEN is required when ENABLE_METRICS_ENDPOINT=true or WORKER_METRICS_BIND_ADDR is non-loopback in production".to_owned(),
             });
         }
+        if self.audit_hmac_key.is_none() {
+            return Err(ConfigError::MissingEnv("AUDIT_HMAC_KEY"));
+        }
         self.validate_production_llm_credentials()
     }
 

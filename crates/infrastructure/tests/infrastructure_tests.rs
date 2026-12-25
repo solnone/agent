@@ -1083,12 +1083,17 @@ async fn streaming_audit_verifier_paginates_and_detects_middle_batch_tamper() {
             }
             Ok(rows)
         }
-        async fn list_recent_by_actions(
+        async fn list_by_actions(
             &self,
             actions: &[String],
+            after_id: i64,
+            before_id: Option<i64>,
+            descending: bool,
             limit: u64,
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
-            self.inner.list_recent_by_actions(actions, limit).await
+            self.inner
+                .list_by_actions(actions, after_id, before_id, descending, limit)
+                .await
         }
     }
 

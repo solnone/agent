@@ -27,6 +27,10 @@ use crate::{
     state::AppState,
 };
 
+const DEFAULT_ORDER_LIST_LIMIT: u64 = 100;
+const MAX_ORDER_LIST_LIMIT: u64 = 500;
+const MAX_ORDER_LIST_OFFSET: u64 = 100_000;
+
 /// Serialized order view returned by `POST /api/v1/orders`, `GET /api/v1/orders`, and `GET /api/v1/orders/{order_no}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct OrderDto {
@@ -284,20 +288,20 @@ pub async fn list_orders(
     let customer_line_id =
         require_non_empty(&query.customer_line_id, "customer_line_id", &trace_id)?;
 
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_ORDER_LIST_LIMIT)
+        .clamp(1, MAX_ORDER_LIST_LIMIT);
+    let offset = query.offset.unwrap_or(0).min(MAX_ORDER_LIST_OFFSET);
+
     let orders = state
         .orders
-        .list_by_customer(customer_line_id)
+        .list_by_customer_paginated(customer_line_id, limit, offset)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    let limit = query.limit.unwrap_or(100).clamp(1, 500);
-    let offset = query.offset.unwrap_or(0).min(100_000);
-    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-    let take = usize::try_from(limit).unwrap_or(usize::MAX);
     let dtos = orders
         .into_iter()
-        .skip(skip)
-        .take(take)
         .map(|order| order_to_dto(order, &trace_id))
         .collect::<Result<Vec<_>, _>>()?;
 

@@ -27,6 +27,11 @@ impl InMemoryOrderRepository {
 
 #[async_trait]
 impl OrderRepository for InMemoryOrderRepository {
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<Order>, DomainError> {
+        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        Ok(guard.get(&id).cloned())
+    }
+
     async fn find_by_order_no(&self, order_no: &str) -> Result<Option<Order>, DomainError> {
         let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
         Ok(guard.values().find(|o| o.order_no == order_no).cloned())
@@ -53,6 +58,18 @@ impl OrderRepository for InMemoryOrderRepository {
             .collect();
         out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
         Ok(out)
+    }
+
+    async fn list_by_customer_paginated(
+        &self,
+        customer_line_id: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<Order>, DomainError> {
+        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+        let all = self.list_by_customer(customer_line_id).await?;
+        Ok(all.into_iter().skip(skip).take(take).collect())
     }
 
     async fn create(

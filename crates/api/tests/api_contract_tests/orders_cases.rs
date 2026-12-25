@@ -310,6 +310,38 @@ async fn orders_list_returns_customer_orders_and_validates_query() {
     .await
     .unwrap();
     assert_eq!(empty_q_st, StatusCode::BAD_REQUEST);
+
+    // SQL-level pagination returns deterministic slices across limit/offset.
+    let (p1_st, p1_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=U-DEMO-CUSTOMER&limit=2&offset=0",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1_st, StatusCode::OK);
+    let p1 = p1_body.as_array().unwrap();
+    assert_eq!(p1.len(), 2);
+
+    let (p2_st, p2_body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/orders?customer_line_id=U-DEMO-CUSTOMER&limit=2&offset=2",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2_st, StatusCode::OK);
+    let p2 = p2_body.as_array().unwrap();
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p1[0]["order_no"], list_arr[0]["order_no"]);
+    assert_eq!(p1[1]["order_no"], list_arr[1]["order_no"]);
+    assert_eq!(p2[0]["order_no"], list_arr[2]["order_no"]);
 }
 
 #[tokio::test]

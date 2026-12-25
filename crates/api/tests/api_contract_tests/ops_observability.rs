@@ -125,6 +125,20 @@ async fn assert_ops_module_assets(router: &Router) -> TestResult<()> {
         StatusCode::NOT_FOUND,
     )
     .await?;
+
+    let detail_js_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ops/assets/modules/case_detail.js")
+                .body(Body::empty())?,
+        )
+        .await?;
+    assert_eq!(detail_js_resp.status(), StatusCode::OK);
+    let detail_js_bytes = axum::body::to_bytes(detail_js_resp.into_body(), usize::MAX).await?;
+    let detail_js = String::from_utf8(detail_js_bytes.to_vec())?;
+    assert!(detail_js.contains("reconcile-tx"));
+    assert!(detail_js.contains("/api/v1/internal/refunds/"));
     Ok(())
 }
 
@@ -756,4 +770,106 @@ async fn audit_logs_and_verify_endpoints_support_windowed_cursor_pagination() {
     assert_eq!(v2_body["valid"], true);
     assert_eq!(v2_body["checked_entries"], 3); // 2 remaining order logs + 1 USER_LOGIN audit log
     assert_eq!(v2_body["has_more"], false);
+}
+
+async fn fetch_audit_ids(router: &Router, token: &str, url: &str) -> TestResult<Vec<i64>> {
+    let (status, body, _) = send_json(router, Method::GET, url, Some(token), &[], None).await?;
+    assert_eq!(status, StatusCode::OK, "expected 200 for {url}");
+    body.as_array()
+        .ok_or("expected JSON array")?
+        .iter()
+        .map(|e| e["id"].as_i64().ok_or_else(|| "missing id".into()))
+        .collect()
+}
+
+#[tokio::test]
+async fn audit_logs_actions_filter_supports_order_and_cursor_pagination() {
+    use domain::{ActorType, AuditLogRepository, NewAuditLog};
+
+    let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let router = build_router(ctx.state.clone());
+
+    let mut ids = Vec::new();
+    for idx in 1..=4 {
+        let entry = ctx
+            .audit_logs
+            .append(NewAuditLog {
+                trace_id: format!("trace-act-{idx}"),
+                workflow_id: None,
+                entity_type: "line_event".to_owned(),
+                entity_id: format!("evt-{idx}"),
+                actor_type: ActorType::Customer,
+                actor_id: format!("U-{idx}"),
+                action: "LINE_MESSAGE_RECEIVED".to_owned(),
+                payload_json: json!({ "idx": idx }),
+            })
+            .await
+            .unwrap();
+        ids.push(entry.id);
+    }
+
+    let auditor_tok = login_as(&router, "auditor@example.com", "Auditor123!")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        fetch_audit_ids(
+            &router,
+            &auditor_tok,
+            "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&order=desc",
+        )
+        .await
+        .unwrap(),
+        vec![ids[3], ids[2], ids[1], ids[0]]
+    );
+    assert_eq!(
+        fetch_audit_ids(
+            &router,
+            &auditor_tok,
+            "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&order=asc",
+        )
+        .await
+        .unwrap(),
+        ids
+    );
+    assert_eq!(
+        fetch_audit_ids(
+            &router,
+            &auditor_tok,
+            &format!(
+                "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&order=asc&after_id={}",
+                ids[1]
+            ),
+        )
+        .await
+        .unwrap(),
+        vec![ids[2], ids[3]]
+    );
+    assert_eq!(
+        fetch_audit_ids(
+            &router,
+            &auditor_tok,
+            &format!(
+                "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&order=desc&before_id={}",
+                ids[2]
+            ),
+        )
+        .await
+        .unwrap(),
+        vec![ids[1], ids[0]]
+    );
+
+    // Invalid parameter combinations return 400 Bad Request.
+    for bad_url in [
+        "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&order=sideways",
+        "/api/v1/audit-logs?actions=LINE_MESSAGE_RECEIVED&before_id=0",
+        "/api/v1/audit-logs?order=desc",
+        "/api/v1/audit-logs?before_id=5",
+    ] {
+        let (st, _, _) = send_json(&router, Method::GET, bad_url, Some(&auditor_tok), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_url}");
+    }
 }

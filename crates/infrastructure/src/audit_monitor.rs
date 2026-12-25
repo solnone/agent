@@ -242,9 +242,12 @@ mod tests {
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
             Err(DomainError::Infrastructure(self.message.clone()))
         }
-        async fn list_recent_by_actions(
+        async fn list_by_actions(
             &self,
             _actions: &[String],
+            _after_id: i64,
+            _before_id: Option<i64>,
+            _descending: bool,
             _limit: u64,
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
             Err(DomainError::Infrastructure(self.message.clone()))
@@ -321,12 +324,17 @@ mod tests {
             }
             Ok(rows)
         }
-        async fn list_recent_by_actions(
+        async fn list_by_actions(
             &self,
             actions: &[String],
+            after_id: i64,
+            before_id: Option<i64>,
+            descending: bool,
             limit: u64,
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
-            self.inner.list_recent_by_actions(actions, limit).await
+            self.inner
+                .list_by_actions(actions, after_id, before_id, descending, limit)
+                .await
         }
     }
 
@@ -517,12 +525,17 @@ mod tests {
                 .await?;
             Ok(rows.into_iter().filter(|r| r.id != hidden).collect())
         }
-        async fn list_recent_by_actions(
+        async fn list_by_actions(
             &self,
             actions: &[String],
+            after_id: i64,
+            before_id: Option<i64>,
+            descending: bool,
             limit: u64,
         ) -> Result<Vec<AuditLogEntry>, DomainError> {
-            self.inner.list_recent_by_actions(actions, limit).await
+            self.inner
+                .list_by_actions(actions, after_id, before_id, descending, limit)
+                .await
         }
     }
 

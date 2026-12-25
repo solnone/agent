@@ -2,6 +2,7 @@ import { authHeaders, escapeHtml, fetchJson, formatBytes, formatMoney, out, risk
 import { loadNotifications } from "./notifications.js";
 import {
   canDecideTask,
+  canReconcileTransactions,
   canRetryNotifications,
   getActiveDetailTaskId,
   getCurrentUserRole,
@@ -27,7 +28,7 @@ export function closeCaseDetail() {
   document.getElementById("caseDetailCard").classList.add("hidden");
 }
 
-function renderCaseTransactions(el, txResOk, txs) {
+function renderCaseTransactions(el, caseId, txResOk, txs) {
   if (!el) return;
   if (!txResOk || !Array.isArray(txs)) {
     el.innerHTML = '<span class="muted">讀取金流交易紀錄失敗</span>';
@@ -37,9 +38,15 @@ function renderCaseTransactions(el, txResOk, txs) {
     el.innerHTML = '<span class="muted">本案尚無金流交易紀錄</span>';
     return;
   }
+  const allowReconcile = canReconcileTransactions(getCurrentUserRole());
   const rows = txs
-    .map(
-      (tx) => `
+    .map((tx) => {
+      const reconcilable =
+        allowReconcile && (tx.status === "PENDING" || tx.status === "UNKNOWN_TIMEOUT");
+      const actionCell = reconcilable
+        ? `<button type="button" class="info" data-action="reconcile-tx" data-tx-id="${escapeHtml(tx.id)}" data-case-id="${escapeHtml(caseId)}">重新對帳</button>`
+        : "—";
+      return `
       <tr>
         <td><code>${escapeHtml(tx.provider_idempotency_key)}</code></td>
         <td>${escapeHtml(tx.status)}</td>
@@ -47,8 +54,9 @@ function renderCaseTransactions(el, txResOk, txs) {
         <td><code>${escapeHtml(tx.provider_tx_id || "—")}</code></td>
         <td>${escapeHtml(String(tx.attempt_count ?? 0))}</td>
         <td><span class="muted">${escapeHtml(tx.failure_reason || "—")}</span></td>
-      </tr>`
-    )
+        <td>${actionCell}</td>
+      </tr>`;
+    })
     .join("");
   el.innerHTML = `
     <div class="table-wrapper"><table>
@@ -60,10 +68,33 @@ function renderCaseTransactions(el, txResOk, txs) {
           <th scope="col">Provider TX</th>
           <th scope="col">嘗試次數</th>
           <th scope="col">失敗原因</th>
+          <th scope="col">操作</th>
         </tr>
       </thead>
       <tbody>${rows}</tbody>
     </table></div>`;
+}
+
+export async function reconcileTransaction(txId, caseId) {
+  if (!getJwtToken() || !canReconcileTransactions(getCurrentUserRole())) {
+    out("僅 FINANCE_APPROVER 或 ADMIN 可執行金流對帳");
+    return false;
+  }
+  const { ok, data } = await fetchJson(
+    `/api/v1/internal/refunds/${encodeURIComponent(txId)}/reconcile`,
+    {
+      method: "POST",
+      headers: authHeaders(),
+    }
+  );
+  out(data);
+  if (ok) {
+    if (caseId) {
+      await inspectCase(caseId, getActiveDetailTaskId());
+    }
+    return true;
+  }
+  return false;
 }
 
 function renderCaseNotifications(el, caseId, notifResOk, items) {
@@ -181,7 +212,7 @@ export async function inspectCase(caseId, taskId = "", requiredRole = "") {
     <div class="detail-item span-2"><div class="muted">退款原因</div><div>${escapeHtml(caseData.reason || "—")}</div></div>
     <div class="detail-item span-2"><div class="muted">Workflow ID</div><div><code>${escapeHtml(caseData.workflow_id)}</code> · <span class="muted">${escapeHtml(caseData.updated_at)}</span></div></div>`;
 
-  renderCaseTransactions(txEl, txRes.ok, txRes.data);
+  renderCaseTransactions(txEl, caseId, txRes.ok, txRes.data);
   renderCaseNotifications(notifEl, caseId, notifRes.ok, notifRes.data);
 
   if (!attRes.ok || !Array.isArray(attRes.data)) {

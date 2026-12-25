@@ -28,6 +28,15 @@ impl PgOrderRepository {
 
 #[async_trait]
 impl OrderRepository for PgOrderRepository {
+    async fn find_by_id(&self, id: Uuid) -> Result<Option<Order>, DomainError> {
+        let row = orders::Entity::find_by_id(id)
+            .one(&self.db)
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("order query failed: {err}")))?;
+
+        row.map(model_to_domain).transpose()
+    }
+
     async fn find_by_order_no(&self, order_no: &str) -> Result<Option<Order>, DomainError> {
         let row = orders::Entity::find()
             .filter(orders::Column::OrderNo.eq(order_no))
@@ -57,9 +66,31 @@ impl OrderRepository for PgOrderRepository {
         let rows = orders::Entity::find()
             .filter(orders::Column::CustomerLineId.eq(customer_line_id))
             .order_by_desc(orders::Column::CreatedAt)
+            .order_by_desc(orders::Column::Id)
             .all(&self.db)
             .await
             .map_err(|err| DomainError::Infrastructure(format!("order list failed: {err}")))?;
+
+        rows.into_iter().map(model_to_domain).collect()
+    }
+
+    async fn list_by_customer_paginated(
+        &self,
+        customer_line_id: &str,
+        limit: u64,
+        offset: u64,
+    ) -> Result<Vec<Order>, DomainError> {
+        let rows = orders::Entity::find()
+            .filter(orders::Column::CustomerLineId.eq(customer_line_id))
+            .order_by_desc(orders::Column::CreatedAt)
+            .order_by_desc(orders::Column::Id)
+            .limit(limit.max(1))
+            .offset(offset)
+            .all(&self.db)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("order paginated list failed: {err}"))
+            })?;
 
         rows.into_iter().map(model_to_domain).collect()
     }

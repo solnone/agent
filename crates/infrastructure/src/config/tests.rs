@@ -18,6 +18,7 @@ fn production_lookup(key: &str) -> Option<String> {
         "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
         _ => None,
     }
 }
@@ -52,6 +53,7 @@ fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
         "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" => Some(" true ".to_owned()),
         _ => None,
     })
@@ -150,6 +152,14 @@ fn production_config_rejects_default_secrets_and_simulator() {
     cfg.metrics_bearer_token = Some(SecretString::from(
         "prod-metrics-bearer-token-at-least-32-bytes",
     ));
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("AUDIT_HMAC_KEY"))
+    ));
+
+    cfg.audit_hmac_key = Some(SecretString::from(
+        "prod-audit-hmac-secret-key-at-least-32-bytes",
+    ));
     assert!(cfg.validate().is_ok());
 }
 
@@ -200,6 +210,8 @@ fn legacy_prod_mocks_flag_cannot_bypass_production_invariants() {
         ("ENABLE_LINE_SIMULATOR", "true"),
         ("PAYMENT_GATEWAY_BASE_URL", "http://psp.example.com"),
         ("ENABLE_METRICS_ENDPOINT", "true"),
+        ("AUDIT_HMAC_KEY", ""),
+        ("AUDIT_HMAC_KEY", "   "),
     ];
     for legacy_value in [None, Some("false"), Some("true")] {
         for (target_key, value) in cases {
@@ -314,6 +326,9 @@ fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() 
     cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
     cfg.line_channel_access_token = SecretString::from("real-line-access-token");
     cfg.operational_endpoints = OperationalEndpointsConfig::all_disabled();
+    cfg.audit_hmac_key = Some(SecretString::from(
+        "prod-audit-hmac-secret-key-at-least-32-bytes",
+    ));
     cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
     cfg.enable_line_simulator = false;
     cfg.line_channel_secret = SecretString::from("   ");
@@ -502,6 +517,7 @@ fn production_requires_https_gateway_and_empty_default_cors() {
             "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
             "PAYMENT_GATEWAY_BASE_URL" => Some(url.clone()),
             "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+            "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
             "ALLOW_PROD_MOCKS" => allow.clone(),
             _ => None,
         })
@@ -702,6 +718,7 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
         "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
         _ => None,
     });
@@ -726,6 +743,7 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
         "PAYMENT_GATEWAY_PROVIDER" => Some("http".to_owned()),
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
+        "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
         "METRICS_BEARER_TOKEN" => {
             Some("metrics-scrape-token-that-is-over-32-bytes-long".to_owned())
@@ -994,6 +1012,9 @@ fn llm_fallback_provider_validates_distinct_and_production_invariants() {
     prod_cfg.payment_gateway_api_key = Some(SecretString::from("sk-psp"));
     prod_cfg.metrics_bearer_token = Some(SecretString::from(
         "prod-metrics-bearer-token-at-least-32-bytes",
+    ));
+    prod_cfg.audit_hmac_key = Some(SecretString::from(
+        "prod-audit-hmac-secret-key-at-least-32-bytes",
     ));
     prod_cfg.llm_provider = LlmProviderKind::OpenAi;
     prod_cfg.openai_api_key = Some(SecretString::from("sk-openai-prod"));

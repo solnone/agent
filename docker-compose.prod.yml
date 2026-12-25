@@ -167,6 +167,7 @@ services:
       NOTIFICATION_OUTBOX_API_RELAY_ENABLED: ${NOTIFICATION_OUTBOX_API_RELAY_ENABLED:-false}
       ATTACHMENT_STORAGE_DIR: /var/lib/refund-agent/attachments
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?AUDIT_HMAC_KEY is required}
       LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?LINE_CHANNEL_SECRET is required}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/readyz"]
@@ -198,6 +199,7 @@ services:
       ATTACHMENT_STORAGE_DIR: /var/lib/refund-agent/attachments
       WORKER_METRICS_BIND_ADDR: ${WORKER_METRICS_BIND_ADDR:-0.0.0.0:9091}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
+      AUDIT_HMAC_KEY: ${AUDIT_HMAC_KEY:?AUDIT_HMAC_KEY is required}
       LINE_CHANNEL_SECRET: ${LINE_CHANNEL_SECRET:?LINE_CHANNEL_SECRET is required}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9091/readyz"]

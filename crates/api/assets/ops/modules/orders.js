@@ -32,7 +32,7 @@ async function fetchRecentLineCustomerMap() {
     { headers: authHeaders() }
   );
   if (!ok) {
-    return { ok: false, discovered, truncated: false, errorData: data };
+    return { ok: false, discovered, errorData: data };
   }
   if (Array.isArray(data)) {
     for (const entry of data) {
@@ -48,7 +48,7 @@ async function fetchRecentLineCustomerMap() {
       }
     }
   }
-  return { ok: true, discovered, truncated: false, errorData: null };
+  return { ok: true, discovered, errorData: null };
 }
 
 function renderRecentLineUsersSelect(sortedUsers, discovered) {
@@ -90,7 +90,7 @@ export async function loadRecentLineCustomers() {
     return;
   }
 
-  const { ok, discovered, truncated, errorData } = await fetchRecentLineCustomerMap();
+  const { ok, discovered, errorData } = await fetchRecentLineCustomerMap();
   if (!ok) {
     out(errorData);
     return;
@@ -100,10 +100,6 @@ export async function loadRecentLineCustomers() {
     String(b.created_at).localeCompare(String(a.created_at))
   );
   renderRecentLineUsersSelect(sortedUsers, discovered);
-
-  if (truncated) {
-    out("已掃描前 5,000 筆稽核紀錄；若找不到較新的 LINE 用戶，請手動輸入 customer_line_id。");
-  }
 
   const select = document.getElementById("recentLineUsers");
   const customerInput = document.getElementById("orderCustomerLineId");

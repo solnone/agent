@@ -130,14 +130,11 @@ impl LookupOrderTool {
                 .find_by_order_no_for_customer(no, &self.customer_line_id)
                 .await
                 .map(|opt| opt.into_iter().collect::<Vec<_>>()),
-            None => self
-                .orders
-                .list_by_customer(&self.customer_line_id)
-                .await
-                .map(|mut list| {
-                    list.truncate(5);
-                    list
-                }),
+            None => {
+                self.orders
+                    .list_by_customer_paginated(&self.customer_line_id, 5, 0)
+                    .await
+            }
         };
 
         match res {

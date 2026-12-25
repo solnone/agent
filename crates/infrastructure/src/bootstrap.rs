@@ -11,7 +11,7 @@ use domain::{
 };
 use sea_orm::DatabaseConnection;
 use thiserror::Error;
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::{
     audit::PgAuditLogRepository,
@@ -73,7 +73,7 @@ impl CoreInfrastructure {
         }
 
         if config.app_env == AppEnvironment::Production && config.audit_hmac_key.is_none() {
-            warn!("AUDIT_HMAC_KEY is not set in production; audit chain is using unkeyed SHA-256");
+            return Err(ConfigError::MissingEnv("AUDIT_HMAC_KEY").into());
         }
 
         let cases: Arc<dyn RefundCaseRepository> =

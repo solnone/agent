@@ -188,9 +188,12 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
             .collect())
     }
 
-    async fn list_recent_by_actions(
+    async fn list_by_actions(
         &self,
         actions: &[String],
+        after_id: i64,
+        before_id: Option<i64>,
+        descending: bool,
         limit: u64,
     ) -> Result<Vec<AuditLogEntry>, DomainError> {
         if actions.is_empty() {
@@ -198,12 +201,27 @@ impl AuditLogRepository for InMemoryAuditLogRepository {
         }
         let guard = self.entries.lock().map_err(|e| lock_err(&e))?;
         let max_len = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
-        Ok(guard
-            .iter()
-            .rev()
-            .filter(|e| actions.iter().any(|a| a == &e.action))
-            .take(max_len)
-            .cloned()
-            .collect())
+        let matches = |e: &&AuditLogEntry| {
+            actions.iter().any(|a| a == &e.action)
+                && (after_id <= 0 || e.id > after_id)
+                && before_id.is_none_or(|b| e.id < b)
+        };
+        let rows = if descending {
+            guard
+                .iter()
+                .rev()
+                .filter(matches)
+                .take(max_len)
+                .cloned()
+                .collect()
+        } else {
+            guard
+                .iter()
+                .filter(matches)
+                .take(max_len)
+                .cloned()
+                .collect()
+        };
+        Ok(rows)
     }
 }

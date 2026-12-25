@@ -96,6 +96,7 @@ export const USER_ROLES = [
 export const canCreateOrders = (role) => role === "ADMIN" || role === "SERVICE_ACCOUNT";
 export const canManageUsers = (role) => role === "ADMIN";
 export const canResolveManualCases = (role) => role === "FINANCE_APPROVER" || role === "ADMIN";
+export const canReconcileTransactions = (role) => role === "FINANCE_APPROVER" || role === "ADMIN";
 export const canRetryNotifications = (role) =>
   role === "REFUND_REVIEWER" || role === "FINANCE_APPROVER" || role === "ADMIN";
 export const canReadAuditLogs = (role) =>

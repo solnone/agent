@@ -53,6 +53,12 @@ pub const AUDIT_READ_ROLES: &[UserRole] = &[
 
 pub const REFUND_INTERNAL_ROLES: &[UserRole] = &[UserRole::ServiceAccount, UserRole::Admin];
 
+pub const REFUND_RECONCILE_ROLES: &[UserRole] = &[
+    UserRole::FinanceApprover,
+    UserRole::Admin,
+    UserRole::ServiceAccount,
+];
+
 pub const fn actor_type_for_role(role: UserRole) -> ActorType {
     match role {
         UserRole::ServiceAccount => ActorType::System,
