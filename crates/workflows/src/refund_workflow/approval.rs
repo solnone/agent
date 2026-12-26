@@ -86,7 +86,7 @@ pub(super) async fn handle_human_review_step(
     reason: &str,
 ) -> WorkflowResult<Option<RefundWorkflowOutput>> {
     let round = ctx.state(|s| s.request_info_rounds);
-    let _ = notify_case_milestone(
+    notify_case_milestone(
         ctx,
         eval.case_id,
         NotificationEventKind::PendingHumanReview,
@@ -105,14 +105,14 @@ pub(super) async fn handle_human_review_step(
             Ok(Some(
                 finish_with_notification(
                     ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::HumanRejected,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: None,
-                        customer_message: &msg,
+                    WorkflowCompletion::for_case(
+                        RefundCaseStatus::HumanRejected,
+                        eval.case_id,
+                        &eval.order_no,
+                        None,
+                        &msg,
                         summary,
-                    },
+                    ),
                 )
                 .await?,
             ))
@@ -141,7 +141,7 @@ pub(super) async fn handle_human_review_step(
                 );
                 s.request_info_rounds
             });
-            let _ = notify_case_milestone(
+            notify_case_milestone(
                 ctx,
                 eval.case_id,
                 NotificationEventKind::ApprovalInfoRequested,

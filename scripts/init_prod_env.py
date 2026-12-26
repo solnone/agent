@@ -23,6 +23,12 @@ import os
 import secrets
 import sys
 from pathlib import Path
+from typing import Sequence
+
+try:
+    from _common import configure_stdout
+except ImportError:
+    from scripts._common import configure_stdout  # type: ignore[no-redef]
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_TEMPLATE = ROOT_DIR / ".env.prod.example"
@@ -99,7 +105,16 @@ def render_env_file(
     return "".join(output_lines), generated_keys
 
 
-def parse_args() -> argparse.Namespace:
+def _print_overwrite_refusal(output: Path) -> int:
+    print(
+        f"Error: output file already exists: {output}\n"
+        "Refusing to overwrite. Pass --force to replace it.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Bootstrap .env.prod from .env.prod.example with cryptographically random secrets."
     )
@@ -129,23 +144,19 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Overwrite output file if it already exists.",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    configure_stdout()
+    args = parse_args(argv)
 
     if not args.template.is_file():
         print(f"Error: template file not found: {args.template}", file=sys.stderr)
         return 1
 
     if args.output.exists() and not args.force:
-        print(
-            f"Error: output file already exists: {args.output}\n"
-            "Refusing to overwrite. Pass --force to replace it.",
-            file=sys.stderr,
-        )
-        return 1
+        return _print_overwrite_refusal(args.output)
 
     template_text = args.template.read_text(encoding="utf-8")
     rendered, generated_keys = render_env_file(template_text, storage=args.storage)
@@ -157,12 +168,7 @@ def main() -> int:
         try:
             fd = os.open(args.output, flags, 0o600)
         except FileExistsError:
-            print(
-                f"Error: output file already exists: {args.output}\n"
-                "Refusing to overwrite. Pass --force to replace it.",
-                file=sys.stderr,
-            )
-            return 1
+            return _print_overwrite_refusal(args.output)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(rendered)
     else:

@@ -18,6 +18,39 @@ const MAX_ERROR_CHARS: usize = 1_024;
 const MAX_BATCHES_PER_TICK: usize = 5;
 
 /// Outcome of a single immediate delivery attempt against an outbox record.
+/// Conditionally starts the background notification outbox relay loop when `config.enabled` is true.
+pub fn spawn_notification_outbox_relay(
+    config: NotificationOutboxConfig,
+    service_label: &str,
+    outbox: Arc<dyn NotificationOutboxRepository>,
+    notifier: Arc<dyn LineNotifier>,
+    audit_logs: Arc<dyn AuditLogRepository>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    if !config.enabled {
+        info!(
+            service = service_label,
+            "NOTIFICATION_OUTBOX_ENABLED=false; skipping notification outbox relay"
+        );
+        return None;
+    }
+    let relay_service = Arc::new(NotificationOutboxService::new(
+        outbox,
+        notifier,
+        audit_logs,
+        format!("{service_label}-outbox-relay-{}", Uuid::now_v7()),
+        config,
+    ));
+    info!(
+        service = service_label,
+        poll_interval_secs = config.poll_interval_secs,
+        batch_size = config.batch_size,
+        max_attempts = config.max_attempts,
+        "starting notification outbox relay loop"
+    );
+    Some(relay_service.spawn_relay_loop(shutdown_rx))
+}
+
 #[derive(Debug, Clone)]
 pub enum DeliveryAttemptResult {
     /// Entry was successfully delivered and transitioned to `SENT`.
@@ -269,7 +302,7 @@ impl NotificationOutboxService {
     }
 
     /// Refreshes Prometheus queue depth gauges for all notification outbox statuses.
-    pub async fn refresh_queue_metrics(&self) -> Result<(), DomainError> {
+    async fn refresh_queue_metrics(&self) -> Result<(), DomainError> {
         let counts = self.repo.count_by_status().await?;
         #[allow(clippy::cast_precision_loss)]
         {

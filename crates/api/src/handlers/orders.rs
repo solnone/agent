@@ -18,11 +18,10 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ResultExt as _},
     handlers::common::{
-        DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES,
-        ORDER_WRITE_ROLES, actor_type_for_role, append_audit_logged, load_order, paginate_params,
-        parse_money, require_non_empty,
+        ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES, ORDER_WRITE_ROLES, actor_type_for_role,
+        append_audit_logged, load_order, paginate_params, parse_money, require_non_empty,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -194,9 +193,7 @@ impl From<EligibilityOutcome> for EligibilityResponseDto {
 }
 
 fn order_to_dto(order: Order, trace_id: &str) -> Result<OrderDto, ApiError> {
-    let remaining = order
-        .remaining_refundable()
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let remaining = order.remaining_refundable().map_api_err(trace_id)?;
     let currency = order.currency().as_str().to_owned();
 
     Ok(OrderDto {
@@ -245,7 +242,7 @@ pub async fn create_order(
             req.shipped_at,
         )
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     record_order_created_audit(&state, user.sub, user.role, &order, &trace_id).await;
 
@@ -259,7 +256,7 @@ pub async fn create_order(
     params(ListOrdersQuery),
     security(("bearer_auth" = [])),
     responses(
-        (status = 200, description = "Customer orders", body = Vec<OrderDto>),
+        (status = 200, description = "Customer orders", body = [OrderDto]),
         (status = 400, description = "Invalid query parameter"),
         (status = 403, description = "Forbidden")
     )
@@ -275,18 +272,13 @@ pub async fn list_orders(
     let customer_line_id =
         require_non_empty(&query.customer_line_id, "customer_line_id", &trace_id)?;
 
-    let (limit, offset) = paginate_params(
-        query.limit,
-        query.offset,
-        DEFAULT_LIST_LIMIT,
-        MAX_LIST_LIMIT,
-    );
+    let (limit, offset) = paginate_params(query.limit, query.offset);
 
     let orders = state
         .orders
         .list_by_customer_paginated(customer_line_id, limit, offset)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let dtos = orders
         .into_iter()
@@ -353,10 +345,10 @@ pub async fn check_eligibility(
             None,
         )
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let outcome = evaluate_refund_eligibility(&state.policy, &order, requested, now, recent_count)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(EligibilityResponseDto::from(outcome)))
 }

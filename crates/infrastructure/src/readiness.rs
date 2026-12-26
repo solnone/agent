@@ -30,19 +30,11 @@ impl PgReadinessProbe {
         Self::with_pools([("main", db)])
     }
 
-    /// Wraps multiple named `SeaORM` database pools checked concurrently on each probe.
-    pub fn with_pools(pools: impl IntoIterator<Item = (&'static str, DatabaseConnection)>) -> Self {
+    fn with_pools(pools: impl IntoIterator<Item = (&'static str, DatabaseConnection)>) -> Self {
         Self {
             pools: pools.into_iter().collect(),
             timeout: DEFAULT_READINESS_PING_TIMEOUT,
         }
-    }
-
-    /// Overrides the per-pool ping timeout (clamped to at least 100ms).
-    #[must_use]
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout.max(Duration::from_millis(100));
-        self
     }
 }
 

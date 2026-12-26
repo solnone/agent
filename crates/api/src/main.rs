@@ -15,12 +15,12 @@ use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocat
 use infrastructure::{
     AppConfig, BACKGROUND_GC_LEADER_LOCK_KEY, CoreInfrastructure, JwtService, MfaSecretCipher,
     PgAdvisoryLeaderLock, PgCustomerSessionLock, PgIdempotencyStore, PgRateLimitStore,
-    PgReadinessProbe, PgTokenRevocationStore, connect_database, connect_session_lock_database,
-    init_telemetry, install_prometheus_recorder, shutdown_signal,
+    PgReadinessProbe, PgTokenRevocationStore, await_shutdown_task, connect_database,
+    connect_session_lock_database, init_telemetry, install_prometheus_recorder, shutdown_signal,
 };
 use migration::run_locked_migrations;
 use tokio::{net::TcpListener, sync::watch};
-use tracing::{info, warn};
+use tracing::info;
 use workflows::connect_temporal_client;
 
 const ROOT_USAGE: &str = "\
@@ -131,9 +131,12 @@ async fn main() -> anyhow::Result<()> {
         info!("RUN_MIGRATIONS_ON_STARTUP=false; skipping startup database migrations");
     }
 
+    let bind_addr = config.api_bind_addr.clone();
+    let db_max_connections = config.db_pool.max_connections;
+    let session_lock_max_connections = config.db_pool.session_lock_max_connections;
     let db_for_gc = db.clone();
-    let (state, idempotency, rate_limit_store, token_revocations) =
-        build_app_state(config.clone(), db, session_lock_db, metrics_handle).await?;
+    let (state, rate_limit_store) =
+        build_app_state(config, db, session_lock_db, metrics_handle).await?;
 
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
     let gc_targets = BackgroundGcTargets {
@@ -141,9 +144,9 @@ async fn main() -> anyhow::Result<()> {
             db_for_gc,
             BACKGROUND_GC_LEADER_LOCK_KEY,
         )),
-        idempotency,
+        idempotency: Arc::clone(&state.idempotency),
         rate_limits: rate_limit_store,
-        token_revocations,
+        token_revocations: Arc::clone(&state.token_revocations),
         notification_outbox: Arc::clone(&state.notification_outbox),
         attachments: Arc::clone(&state.attachments),
         attachment_storage: Arc::clone(&state.attachment_storage),
@@ -157,14 +160,14 @@ async fn main() -> anyhow::Result<()> {
     let outbox_relay_task = if state.notification_outbox_config.enabled
         && state.notification_outbox_config.api_relay_enabled
     {
-        let relay_service = Arc::new(state.notification_outbox_service("api-outbox-relay"));
-        info!(
-            poll_interval_secs = state.notification_outbox_config.poll_interval_secs,
-            batch_size = state.notification_outbox_config.batch_size,
-            max_attempts = state.notification_outbox_config.max_attempts,
-            "starting API notification outbox relay loop"
-        );
-        Some(relay_service.spawn_relay_loop(gc_shutdown_rx))
+        infrastructure::spawn_notification_outbox_relay(
+            state.notification_outbox_config,
+            "api",
+            Arc::clone(&state.notification_outbox),
+            Arc::clone(&state.line_notifier),
+            Arc::clone(&state.audit_logs),
+            gc_shutdown_rx,
+        )
     } else {
         info!(
             enabled = state.notification_outbox_config.enabled,
@@ -175,14 +178,14 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let app = build_router(state);
-    let listener = TcpListener::bind(&config.api_bind_addr)
+    let listener = TcpListener::bind(&bind_addr)
         .await
-        .with_context(|| format!("failed to bind API listener on {}", config.api_bind_addr))?;
+        .with_context(|| format!("failed to bind API listener on {bind_addr}"))?;
 
     info!(
-        bind_addr = %config.api_bind_addr,
-        db_max_connections = config.db_pool.max_connections,
-        session_lock_max_connections = config.db_pool.session_lock_max_connections,
+        bind_addr = %bind_addr,
+        db_max_connections,
+        session_lock_max_connections,
         "refund-api server listening"
     );
 
@@ -206,38 +209,17 @@ async fn shutdown_background_tasks(
     outbox_relay_task: Option<tokio::task::JoinHandle<()>>,
 ) {
     let shutdown_timeout = Duration::from_secs(10);
-    let gc_join = async {
-        if tokio::time::timeout(shutdown_timeout, gc_task)
-            .await
-            .is_err()
-        {
-            warn!(
-                timeout_secs = shutdown_timeout.as_secs(),
-                "background GC task did not exit before shutdown timeout"
-            );
-        }
-    };
-    let relay_join = async {
-        if let Some(handle) = outbox_relay_task
-            && tokio::time::timeout(shutdown_timeout, handle)
-                .await
-                .is_err()
-        {
-            warn!(
-                timeout_secs = shutdown_timeout.as_secs(),
-                "API notification outbox relay task did not exit before shutdown timeout"
-            );
-        }
-    };
-    tokio::join!(gc_join, relay_join);
+    tokio::join!(
+        await_shutdown_task("background_gc", Some(gc_task), shutdown_timeout),
+        await_shutdown_task(
+            "api_notification_outbox_relay",
+            outbox_relay_task,
+            shutdown_timeout
+        ),
+    );
 }
 
-type BuiltAppState = (
-    AppState,
-    Arc<dyn IdempotencyStore>,
-    Arc<dyn RateLimitStore>,
-    Arc<dyn TokenRevocationStore>,
-);
+type BuiltAppState = (AppState, Arc<dyn RateLimitStore>);
 
 async fn build_app_state(
     config: AppConfig,
@@ -266,7 +248,7 @@ async fn build_app_state(
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
     let idempotency: Arc<dyn IdempotencyStore> = Arc::new(PgIdempotencyStore::new(db.clone()));
     let session_lock: Arc<dyn CustomerSessionLock> = Arc::new(
-        PgCustomerSessionLock::new(session_lock_db.clone())
+        PgCustomerSessionLock::new(session_lock_db)
             .with_lock_timeout_ms(config.db_pool.session_lock_timeout_ms),
     );
     let rate_limit_store: Arc<dyn RateLimitStore> = Arc::new(PgRateLimitStore::new(db.clone()));
@@ -290,7 +272,7 @@ async fn build_app_state(
         approvals: infra.approvals,
         refund_txs: infra.refund_txs,
         settlement: infra.settlement,
-        idempotency: Arc::clone(&idempotency),
+        idempotency,
         session_lock,
         audit_logs: infra.audit_logs,
         audit_hmac_key: config.audit_hmac_key,
@@ -300,7 +282,7 @@ async fn build_app_state(
         jwt_service,
         mfa_cipher,
         require_mfa_for_privileged_roles: config.mfa.require_for_privileged_roles,
-        token_revocations: Arc::clone(&token_revocations),
+        token_revocations,
         policy: config.refund_policy,
         line_channel_secret: config.line_channel_secret,
         enable_line_simulator: config.enable_line_simulator,
@@ -314,7 +296,7 @@ async fn build_app_state(
         metrics_bearer_token: config.metrics_bearer_token,
     };
 
-    Ok((state, idempotency, rate_limit_store, token_revocations))
+    Ok((state, rate_limit_store))
 }
 
 async fn build_workflow_dispatcher(

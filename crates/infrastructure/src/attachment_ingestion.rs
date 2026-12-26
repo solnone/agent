@@ -67,14 +67,6 @@ impl AttachmentIngestionService {
         let (canonical_mime, ext) =
             validate_image_attachment(&cmd.downloaded.content_type, &cmd.downloaded.bytes)?;
         let sanitized = sanitize_image_metadata(canonical_mime, cmd.downloaded.bytes)?;
-        let audit_meta = ImageAuditMeta {
-            trace_id: cmd.trace_id,
-            event_id: cmd.event_id,
-            workflow_id: cmd.workflow_id,
-            customer_line_id: cmd.customer_line_id,
-            message_id: cmd.message_id,
-            metadata_stripped: sanitized.metadata_stripped,
-        };
 
         if let Some(existing) = self
             .attachments
@@ -83,6 +75,15 @@ impl AttachmentIngestionService {
         {
             return Ok(existing);
         }
+
+        let audit_meta = ImageAuditMeta {
+            trace_id: cmd.trace_id,
+            event_id: cmd.event_id,
+            workflow_id: cmd.workflow_id,
+            customer_line_id: cmd.customer_line_id,
+            message_id: cmd.message_id,
+            metadata_stripped: sanitized.metadata_stripped,
+        };
 
         let size_bytes = i64::try_from(sanitized.bytes.len()).map_err(|_| {
             DomainError::Validation("image attachment size exceeds i64 range".to_owned())
@@ -114,13 +115,11 @@ impl AttachmentIngestionService {
         {
             Ok(created) => created,
             Err(DomainError::Conflict(_)) => {
-                if let Err(del_err) = self.storage.delete(&storage_key_cleanup).await {
-                    warn!(
-                        storage_key = %storage_key_cleanup,
-                        error = %del_err,
-                        "failed to clean up unreferenced duplicate attachment blob"
-                    );
-                }
+                self.cleanup_blob_best_effort(
+                    &storage_key_cleanup,
+                    "failed to clean up unreferenced duplicate attachment blob",
+                )
+                .await;
                 if let Some(existing) = self
                     .attachments
                     .find_by_line_message_id(cmd.message_id)
@@ -134,13 +133,11 @@ impl AttachmentIngestionService {
                 )));
             }
             Err(err) => {
-                if let Err(del_err) = self.storage.delete(&storage_key_cleanup).await {
-                    warn!(
-                        storage_key = %storage_key_cleanup,
-                        error = %del_err,
-                        "failed to clean up attachment blob after metadata insert error"
-                    );
-                }
+                self.cleanup_blob_best_effort(
+                    &storage_key_cleanup,
+                    "failed to clean up attachment blob after metadata insert error",
+                )
+                .await;
                 return Err(err);
             }
         };
@@ -148,6 +145,12 @@ impl AttachmentIngestionService {
         self.append_image_audit(audit_meta, &attachment).await;
 
         Ok(attachment)
+    }
+
+    async fn cleanup_blob_best_effort(&self, storage_key: &str, message: &str) {
+        if let Err(del_err) = self.storage.delete(storage_key).await {
+            warn!(storage_key = %storage_key, error = %del_err, "{message}");
+        }
     }
 
     async fn append_image_audit(&self, meta: ImageAuditMeta<'_>, attachment: &CaseAttachment) {

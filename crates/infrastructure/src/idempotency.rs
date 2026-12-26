@@ -263,11 +263,12 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         request_hash: &str,
         lease_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError> {
+        const IN_MEMORY_PRUNE_THRESHOLD: usize = 1_024;
         let now = Utc::now();
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
-        if guard.len() >= 1024 {
+        if guard.len() >= IN_MEMORY_PRUNE_THRESHOLD {
             guard.retain(|_, entry| entry.expires_at > now);
         }
         let map_key = (scope.to_owned(), key.to_owned());
@@ -356,25 +357,14 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
-        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX).max(1);
-        let mut expired: Vec<((String, String), DateTime<Utc>)> = guard
-            .iter()
-            .filter(|(_, entry)| entry.expires_at <= now)
-            .map(|(k, entry)| (k.clone(), entry.expires_at))
-            .collect();
-        expired.sort_by_key(|(_, exp)| *exp);
-        let mut removed = 0_u64;
-        for (key, _) in expired.into_iter().take(max_remove) {
-            if guard.remove(&key).is_some() {
-                removed += 1;
-            }
-        }
+        let removed = crate::internal::purge_expired_map(&mut guard, batch_limit, |_, entry| {
+            (entry.expires_at <= now).then_some(entry.expires_at)
+        });
         Ok(removed)
     }
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;

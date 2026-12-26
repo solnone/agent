@@ -92,18 +92,16 @@ async fn analyze_message_or_fallback(
         Err(err @ ActivityExecutionError::Cancelled(_)) => Err(err.into()),
         Err(err) => {
             if !ctx.is_replaying() {
-                let workflow_id = ctx.state(|s| s.workflow_id.clone());
-                tracing::warn!(
-                    workflow_id = %workflow_id,
-                    error = %err,
-                    "LLM analysis activity failed after retries; falling back gracefully"
-                );
                 metrics::counter!("llm_workflow_fallback_total").increment(1);
             }
+            super::notify::warn_non_replay_activity_error(
+                ctx,
+                &err,
+                "LLM analysis activity failed after retries; falling back gracefully",
+            );
             match ctx.state_mut(record_llm_analysis_failure) {
                 LlmFailureDisposition::RetryLater => {
-                    let _ =
-                        notify_customer_best_effort(ctx, LLM_TEMPORARY_UNAVAILABLE_REPLY).await?;
+                    notify_customer_best_effort(ctx, LLM_TEMPORARY_UNAVAILABLE_REPLY).await?;
                     Ok(LlmAnalysisStep::RetryLater)
                 }
                 LlmFailureDisposition::ExpireSession => {
@@ -248,7 +246,7 @@ async fn record_and_notify_clarification(
             },
         );
     });
-    let _ = notify_customer_best_effort(ctx, reply_text).await?;
+    notify_customer_best_effort(ctx, reply_text).await?;
     Ok(())
 }
 
@@ -285,14 +283,11 @@ async fn resolve_signal_message_text(
         Ok(outcome) => outcome,
         Err(err @ ActivityExecutionError::Cancelled(_)) => return Err(err.into()),
         Err(err) => {
-            if !ctx.is_replaying() {
-                let workflow_id = ctx.state(|s| s.workflow_id.clone());
-                tracing::warn!(
-                    workflow_id = %workflow_id,
-                    error = %err,
-                    "LINE image attachment ingestion failed; degrading to friendly text prompt"
-                );
-            }
+            super::notify::warn_non_replay_activity_error(
+                ctx,
+                &err,
+                "LINE image attachment ingestion failed; degrading to friendly text prompt",
+            );
             record_and_notify_clarification(ctx, IMAGE_INGEST_UNAVAILABLE_REPLY, true).await?;
             return Ok(None);
         }

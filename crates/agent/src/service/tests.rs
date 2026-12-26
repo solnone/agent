@@ -17,7 +17,29 @@ use tokio::{
     net::TcpListener,
 };
 
+use super::finalization::{
+    FINALIZE_INSTRUCTION, build_finalization_messages, parse_decision_or_clarify,
+    try_parse_decision,
+};
+use super::rig_agent::{format_timeout, is_slow_call};
+use super::tool_loop::{execute_read_only_calls, execute_turn_tool_calls};
+use super::usage::{LlmUsageAccumulator, record_call_usage_metrics};
 use super::*;
+use crate::{
+    intent::{RefundIntentDecision, RefundIntentEnvelope},
+    tools::{CheckRefundPolicyTool, LookupOrderTool, SubmitRefundDecisionTool},
+};
+use domain::RefundPolicyConfig;
+use infrastructure::{AppConfig, LlmProviderKind};
+use rig_core::{
+    completion::{
+        Message,
+        message::{ToolCall, ToolResultContent, UserContent},
+    },
+    tool::Tool,
+};
+use secrecy::SecretString;
+use std::{sync::Arc, time::Duration};
 
 async fn spawn_mock_http_sequence(
     responses: Vec<(u16, String)>,

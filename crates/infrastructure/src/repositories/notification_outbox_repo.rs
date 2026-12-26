@@ -147,13 +147,8 @@ pub(crate) async fn enqueue_outbox_in_tx(
         })?;
 
     let inserted = exec_res.rows_affected() > 0;
-    let model = notification_outbox::Entity::find()
-        .filter(notification_outbox::Column::DedupeKey.eq(&input.dedupe_key))
-        .one(db_tx)
-        .await
-        .map_err(|err| {
-            DomainError::Infrastructure(format!("notification outbox lookup failed: {err}"))
-        })?
+    let entry = find_outbox_by_dedupe_in_tx(db_tx, &input.dedupe_key)
+        .await?
         .ok_or_else(|| {
             DomainError::Infrastructure(format!(
                 "notification outbox row disappeared for dedupe_key '{}'",
@@ -161,7 +156,7 @@ pub(crate) async fn enqueue_outbox_in_tx(
             ))
         })?;
 
-    Ok((model_to_domain(model)?, inserted))
+    Ok((entry, inserted))
 }
 
 /// Loads an existing outbox entry by `dedupe_key` within an active transaction.

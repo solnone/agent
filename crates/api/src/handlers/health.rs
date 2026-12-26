@@ -104,10 +104,13 @@ pub async fn metrics(
     );
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            infrastructure::PROMETHEUS_CONTENT_TYPE,
-        )],
+        [
+            (
+                header::CONTENT_TYPE,
+                infrastructure::PROMETHEUS_CONTENT_TYPE,
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         body,
     )
         .into_response()

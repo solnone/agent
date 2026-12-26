@@ -49,24 +49,19 @@ impl OrderRepository for InMemoryOrderRepository {
             .cloned())
     }
 
-    async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError> {
-        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
-        let mut out: Vec<Order> = guard
-            .values()
-            .filter(|o| o.customer_line_id == customer_line_id)
-            .cloned()
-            .collect();
-        out.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
-        Ok(out)
-    }
-
     async fn list_by_customer_paginated(
         &self,
         customer_line_id: &str,
         limit: u64,
         offset: u64,
     ) -> Result<Vec<Order>, DomainError> {
-        let all = self.list_by_customer(customer_line_id).await?;
+        let guard = self.orders.lock().map_err(|e| lock_err(&e))?;
+        let mut all: Vec<Order> = guard
+            .values()
+            .filter(|o| o.customer_line_id == customer_line_id)
+            .cloned()
+            .collect();
+        all.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
         Ok(paginate(all, limit, offset))
     }
 

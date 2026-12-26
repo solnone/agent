@@ -23,6 +23,37 @@ pub(super) struct WorkflowCompletion<'a> {
     pub(super) summary: String,
 }
 
+impl<'a> WorkflowCompletion<'a> {
+    pub(super) fn for_case(
+        phase: RefundCaseStatus,
+        case_id: Uuid,
+        order_no: &str,
+        provider_tx_id: Option<String>,
+        customer_message: &'a str,
+        summary: String,
+    ) -> Self {
+        Self {
+            phase,
+            case_id: Some(case_id),
+            order_no: Some(order_no.to_owned()),
+            provider_tx_id,
+            customer_message,
+            summary,
+        }
+    }
+}
+
+pub(super) fn warn_non_replay_activity_error(
+    ctx: &WorkflowContext<RefundWorkflow>,
+    err: &ActivityExecutionError,
+    message: &str,
+) {
+    if !ctx.is_replaying() {
+        let workflow_id = ctx.state(|s| s.workflow_id.clone());
+        tracing::warn!(workflow_id = %workflow_id, error = %err, "{message}");
+    }
+}
+
 pub(super) async fn finish_with_notification(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     completion: WorkflowCompletion<'_>,
@@ -42,10 +73,9 @@ pub(super) async fn finish_with_notification(
     if let Some(case_id) = completion.case_id {
         let event_kind = notification_event_kind_for_terminal_phase(completion.phase);
         let dedupe_key = canonical_case_notification_dedupe_key(case_id, event_kind);
-        let _ = notify_customer_durable(ctx, &final_message, Some(case_id), event_kind, dedupe_key)
-            .await?;
+        notify_customer_durable(ctx, &final_message, Some(case_id), event_kind, dedupe_key).await?;
     } else {
-        let _ = notify_customer_best_effort(ctx, &final_message).await?;
+        notify_customer_best_effort(ctx, &final_message).await?;
     }
     Ok(RefundWorkflowOutput {
         final_status: completion.phase,
@@ -67,14 +97,14 @@ pub(super) async fn complete_case_terminal(
     mark_case_terminal(ctx, case_id, phase, reason).await?;
     finish_with_notification(
         ctx,
-        WorkflowCompletion {
+        WorkflowCompletion::for_case(
             phase,
-            case_id: Some(case_id),
-            order_no: Some(order_no),
-            provider_tx_id: None,
+            case_id,
+            &order_no,
+            None,
             customer_message,
-            summary: reason.to_owned(),
-        },
+            reason.to_owned(),
+        ),
     )
     .await
 }
@@ -117,7 +147,7 @@ const fn notification_event_kind_for_terminal_phase(
 pub(super) async fn notify_customer_best_effort(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     message: &str,
-) -> WorkflowResult<bool> {
+) -> WorkflowResult<()> {
     dispatch_customer_notification(ctx, message, None).await
 }
 
@@ -127,7 +157,7 @@ pub(super) async fn notify_case_milestone(
     event_kind: NotificationEventKind,
     round: u32,
     message: &str,
-) -> WorkflowResult<bool> {
+) -> WorkflowResult<()> {
     let dedupe_key = format!("case:{case_id}:{}:r{round}", event_kind.as_str());
     notify_customer_durable(ctx, message, Some(case_id), event_kind, dedupe_key).await
 }
@@ -138,7 +168,7 @@ async fn notify_customer_durable(
     case_id: Option<Uuid>,
     event_kind: NotificationEventKind,
     dedupe_key: String,
-) -> WorkflowResult<bool> {
+) -> WorkflowResult<()> {
     let outbox = ctx.state(|s| NotifyOutboxMeta {
         dedupe_key,
         case_id,
@@ -153,7 +183,7 @@ async fn dispatch_customer_notification(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     message: &str,
     outbox: Option<NotifyOutboxMeta>,
-) -> WorkflowResult<bool> {
+) -> WorkflowResult<()> {
     let has_outbox = outbox.is_some();
     let notify_input = ctx.state_mut(|s| {
         s.last_message = Some(message.to_owned());
@@ -173,26 +203,16 @@ async fn dispatch_customer_notification(
         )
         .await
     {
-        Ok(()) => Ok(true),
+        Ok(()) => Ok(()),
         Err(err @ ActivityExecutionError::Cancelled(_)) => Err(err.into()),
         Err(err) => {
-            if !ctx.is_replaying() {
-                let workflow_id = ctx.state(|s| s.workflow_id.clone());
-                if has_outbox {
-                    tracing::warn!(
-                        workflow_id = %workflow_id,
-                        error = %err,
-                        "durable LINE notification failed after quick retries; queued in notification_outbox for async relay"
-                    );
-                } else {
-                    tracing::warn!(
-                        workflow_id = %workflow_id,
-                        error = %err,
-                        "customer LINE notification failed after retries; continuing workflow"
-                    );
-                }
-            }
-            Ok(false)
+            let msg = if has_outbox {
+                "durable LINE notification failed after quick retries; queued in notification_outbox for async relay"
+            } else {
+                "customer LINE notification failed after retries; continuing workflow"
+            };
+            warn_non_replay_activity_error(ctx, &err, msg);
+            Ok(())
         }
     }
 }

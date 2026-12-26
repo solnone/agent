@@ -85,7 +85,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     match env_or_default(get, "APP_ENV", "development")
-        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -103,7 +102,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     match env_or_default(get, "LOG_FORMAT", "pretty")
-        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -144,7 +142,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     match env_or_default(get, "LOG_ROTATION", "daily")
-        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -198,7 +195,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     match env_or_default(get, "PAYMENT_GATEWAY_PROVIDER", "mock")
-        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -218,7 +214,6 @@ where
     F: Fn(&str) -> Option<String>,
 {
     match env_or_default(get, "ATTACHMENT_STORAGE_PROVIDER", "local")
-        .trim()
         .to_ascii_lowercase()
         .as_str()
     {
@@ -595,7 +590,7 @@ where
 {
     Ok(MfaConfig {
         key_id: env_or_default(get, "MFA_KEY_ID", crate::totp::DEFAULT_MFA_KEY_ID),
-        encryption_key: env_non_empty(get, "MFA_ENCRYPTION_KEY").map(SecretString::from),
+        encryption_key: env_optional_secret(get, "MFA_ENCRYPTION_KEY"),
         previous_encryption_keys: parse_keyed_secrets(get, "MFA_PREVIOUS_ENCRYPTION_KEYS")?,
         require_for_privileged_roles: parse_bool_env(
             get,

@@ -1,3 +1,4 @@
+import { renderEmptyRow } from "./pagination.js";
 import {
   authHeaders,
   escapeHtml,
@@ -7,6 +8,7 @@ import {
   out,
   toDatetimeLocalValue,
 } from "./api.js";
+import { renderEmptyRow } from "./pagination.js";
 import {
   canReadAuditLogs,
   getCurrentUserRole,
@@ -15,7 +17,7 @@ import {
   nextOrderLoadSeq,
 } from "./state.js";
 
-export function resetRecentLineUsersSelect() {
+function resetRecentLineUsersSelect() {
   const select = document.getElementById("recentLineUsers");
   if (!select) return;
   select.innerHTML = "";
@@ -27,11 +29,7 @@ export function resetRecentLineUsersSelect() {
 
 export function resetOrdersView() {
   resetRecentLineUsersSelect();
-  const orderRows = document.getElementById("customerOrderRows");
-  if (orderRows) {
-    orderRows.innerHTML =
-      '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
-  }
+  renderEmptyRow(document.getElementById("customerOrderRows"), 5, "請選擇或輸入顧客 LINE ID 後查詢");
 }
 
 async function fetchRecentLineCustomerMap() {
@@ -130,7 +128,7 @@ export async function loadCustomerOrders() {
   const customerLineId = document.getElementById("orderCustomerLineId").value.trim();
   if (!customerLineId) {
     nextOrderLoadSeq();
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">請先選擇或輸入顧客 LINE ID</td></tr>';
+    renderEmptyRow(tbody, 5, "請先選擇或輸入顧客 LINE ID");
     return;
   }
   const seq = nextOrderLoadSeq();
@@ -141,12 +139,11 @@ export async function loadCustomerOrders() {
   if (!isCurrentOrderLoadSeq(seq)) return;
   if (!ok) {
     out(data);
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">查詢訂單失敗</td></tr>';
+    renderEmptyRow(tbody, 5, "查詢訂單失敗");
     return;
   }
   if (!Array.isArray(data) || data.length === 0) {
-    tbody.innerHTML =
-      '<tr><td colspan="5" class="muted">此顧客 LINE ID 目前無任何訂單</td></tr>';
+    renderEmptyRow(tbody, 5, "此顧客 LINE ID 目前無任何訂單");
     return;
   }
   tbody.innerHTML = data

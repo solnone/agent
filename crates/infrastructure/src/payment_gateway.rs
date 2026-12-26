@@ -43,7 +43,6 @@ struct CommittedRefund {
 
 #[derive(Debug, Default)]
 struct MockGatewayState {
-    default_mode: FaultMode,
     scripted_faults: VecDeque<FaultMode>,
     committed: HashMap<String, CommittedRefund>,
     declined: HashMap<String, String>,
@@ -128,7 +127,7 @@ impl PaymentGateway for MockPaymentGateway {
         let mode = guard
             .scripted_faults
             .pop_front()
-            .unwrap_or_else(|| guard.default_mode.clone());
+            .unwrap_or(FaultMode::Normal);
 
         match mode {
             FaultMode::Normal => Ok(commit_refund(
@@ -477,7 +476,6 @@ pub fn build_payment_gateway(config: &AppConfig) -> Result<Arc<dyn PaymentGatewa
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

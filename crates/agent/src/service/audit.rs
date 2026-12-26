@@ -54,6 +54,19 @@ pub(crate) fn build_read_only_tools(
     (trace, lookup_tool, policy_tool)
 }
 
+pub(crate) async fn audit_and_build_output(
+    ctx: AnalysisAuditContext<'_>,
+    decision: RefundIntentDecision,
+    injection_flagged: bool,
+) -> AgentAnalysisOutput {
+    record_analysis_audit(ctx, &decision, &[], injection_flagged, None).await;
+    AgentAnalysisOutput {
+        decision,
+        tool_calls: Vec::new(),
+        injection_flagged,
+    }
+}
+
 pub(crate) async fn check_injection_disposition(
     ctx: AnalysisAuditContext<'_>,
     reply_text: &str,
@@ -73,13 +86,7 @@ pub(crate) async fn check_injection_disposition(
             missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
             reply_text: reply_text.to_owned(),
         };
-        record_analysis_audit(ctx, &decision, &[], true, None).await;
-
-        return InjectionDisposition::Block(AgentAnalysisOutput {
-            decision,
-            tool_calls: Vec::new(),
-            injection_flagged: true,
-        });
+        return InjectionDisposition::Block(audit_and_build_output(ctx, decision, true).await);
     }
 
     let unsafe_history_turns = ctx

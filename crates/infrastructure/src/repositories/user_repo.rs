@@ -34,6 +34,28 @@ pub struct PgUserRepository {
 }
 
 impl PgUserRepository {
+    async fn update_user_locked_in_tx(
+        &self,
+        id: Uuid,
+        op_label: &str,
+        build: impl FnOnce(&User) -> Result<users::ActiveModel, DomainError>,
+    ) -> Result<User, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} tx begin failed: {err}"))
+        })?;
+        let existing = lock_user_in_tx(&tx, id).await?;
+        let active = build(&existing)?;
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} update failed: {err}"))
+        })?;
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} tx commit failed: {err}"))
+        })?;
+        model_to_domain(updated)
+    }
+}
+
+impl PgUserRepository {
     /// Creates a new `PgUserRepository`.
     pub const fn new(db: DatabaseConnection) -> Self {
         Self { db }
@@ -182,72 +204,46 @@ impl UserRepository for PgUserRepository {
         id: Uuid,
         encrypted_secret: String,
     ) -> Result<User, DomainError> {
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa enroll tx begin failed: {err}"))
-        })?;
-        let existing = lock_user_in_tx(&tx, id).await?;
-        existing.ensure_can_start_mfa_enrollment()?;
-        let active = users::ActiveModel {
-            id: Set(id),
-            mfa_totp_secret_enc: Set(Some(encrypted_secret)),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        };
-        let updated = active.update(&tx).await.map_err(|err| {
-            DomainError::Infrastructure(format!("failed saving pending MFA secret: {err}"))
-        })?;
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa enroll tx commit failed: {err}"))
-        })?;
-        model_to_domain(updated)
+        self.update_user_locked_in_tx(id, "mfa enroll", |existing| {
+            existing.ensure_can_start_mfa_enrollment()?;
+            Ok(users::ActiveModel {
+                id: Set(id),
+                mfa_totp_secret_enc: Set(Some(encrypted_secret)),
+                updated_at: Set(Utc::now().fixed_offset()),
+                ..Default::default()
+            })
+        })
+        .await
     }
 
     async fn enable_mfa(&self, id: Uuid, verified_step: i64) -> Result<User, DomainError> {
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa enable tx begin failed: {err}"))
-        })?;
-        let existing = lock_user_in_tx(&tx, id).await?;
-        existing.ensure_can_enable_mfa()?;
-        let active = users::ActiveModel {
-            id: Set(id),
-            mfa_enabled: Set(true),
-            mfa_last_used_step: Set(Some(verified_step)),
-            token_version: Set(existing.token_version.saturating_add(1)),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        };
-        let updated = active
-            .update(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("failed enabling MFA: {err}")))?;
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa enable tx commit failed: {err}"))
-        })?;
-        model_to_domain(updated)
+        self.update_user_locked_in_tx(id, "mfa enable", |existing| {
+            existing.ensure_can_enable_mfa()?;
+            Ok(users::ActiveModel {
+                id: Set(id),
+                mfa_enabled: Set(true),
+                mfa_last_used_step: Set(Some(verified_step)),
+                token_version: Set(existing.token_version.saturating_add(1)),
+                updated_at: Set(Utc::now().fixed_offset()),
+                ..Default::default()
+            })
+        })
+        .await
     }
 
     async fn disable_mfa(&self, id: Uuid) -> Result<User, DomainError> {
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa disable tx begin failed: {err}"))
-        })?;
-        let existing = lock_user_in_tx(&tx, id).await?;
-        let active = users::ActiveModel {
-            id: Set(id),
-            mfa_enabled: Set(false),
-            mfa_totp_secret_enc: Set(None),
-            mfa_last_used_step: Set(None),
-            token_version: Set(existing.token_version.saturating_add(1)),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        };
-        let updated = active
-            .update(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("failed disabling MFA: {err}")))?;
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("mfa disable tx commit failed: {err}"))
-        })?;
-        model_to_domain(updated)
+        self.update_user_locked_in_tx(id, "mfa disable", |existing| {
+            Ok(users::ActiveModel {
+                id: Set(id),
+                mfa_enabled: Set(false),
+                mfa_totp_secret_enc: Set(None),
+                mfa_last_used_step: Set(None),
+                token_version: Set(existing.token_version.saturating_add(1)),
+                updated_at: Set(Utc::now().fixed_offset()),
+                ..Default::default()
+            })
+        })
+        .await
     }
 
     async fn consume_mfa_step(&self, id: Uuid, step: i64) -> Result<bool, DomainError> {

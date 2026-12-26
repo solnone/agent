@@ -1,12 +1,10 @@
 //! Subsystem-specific configuration validation helpers.
 
-use domain::{RefundPolicyConfig, RefundWorkflowTimings};
-use secrecy::ExposeSecret;
-
 use crate::config::types::{
     AuditMonitorConfig, ConfigError, DatabasePoolConfig, LogFileConfig,
     MIN_SESSION_LOCK_TIMEOUT_MS, MfaConfig, NotificationOutboxConfig, OtelConfig,
 };
+use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 
 use super::{ensure_range, validate_rotated_secret_entries};
 
@@ -205,16 +203,12 @@ pub(super) fn validate_mfa_config(cfg: &MfaConfig) -> Result<(), ConfigError> {
             reason: err.to_string(),
         });
     }
-    if let Some(key) = &cfg.encryption_key
-        && key.expose_secret().len() < crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
-    {
-        return Err(ConfigError::InsecureConfig {
-            key: "MFA_ENCRYPTION_KEY",
-            reason: format!(
-                "must be at least {} bytes",
-                crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
-            ),
-        });
+    if let Some(key) = &cfg.encryption_key {
+        super::ensure_min_secret_len(
+            "MFA_ENCRYPTION_KEY",
+            key,
+            crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN,
+        )?;
     }
     validate_rotated_secret_entries(
         trimmed_kid,

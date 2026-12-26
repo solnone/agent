@@ -72,17 +72,13 @@ pub struct InMemoryTestContext {
     pub attachment_storage: infrastructure::InMemoryAttachmentStorage,
     pub line_content_fetcher: infrastructure::MockLineContentFetcher,
     pub line_notifier: infrastructure::MockLineNotifier,
-    pub notification_outbox: infrastructure::InMemoryNotificationOutboxRepository,
     pub approvals: infrastructure::InMemoryApprovalTaskRepository,
     pub refund_txs: infrastructure::InMemoryRefundTransactionRepository,
-    pub settlement: infrastructure::InMemoryRefundSettlementRepository,
     pub idempotency: infrastructure::InMemoryIdempotencyStore,
-    pub session_lock: infrastructure::InMemoryCustomerSessionLock,
     pub audit_logs: infrastructure::InMemoryAuditLogRepository,
     pub payment_gateway: infrastructure::MockPaymentGateway,
     pub workflow_dispatcher: crate::workflow_port::RecordingWorkflowDispatcher,
     pub db_readiness: infrastructure::StubReadinessProbe,
-    pub token_revocations: infrastructure::InMemoryTokenRevocationStore,
 }
 
 impl AppState {
@@ -177,17 +173,13 @@ impl AppState {
             attachment_storage,
             line_content_fetcher,
             line_notifier,
-            notification_outbox,
             approvals,
             refund_txs,
-            settlement,
             idempotency,
-            session_lock,
             audit_logs,
             payment_gateway,
             workflow_dispatcher,
             db_readiness,
-            token_revocations,
         })
     }
 

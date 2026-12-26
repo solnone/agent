@@ -15,7 +15,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::{ApiError, ErrorEnvelope},
+    error::{ApiError, ErrorEnvelope, ResultExt as _},
     handlers::common::{ORDER_READ_ROLES, load_case},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -60,15 +60,11 @@ async fn collect_case_attachments(
         state.attachments.list_by_case(case.id),
         state.attachments.list_by_workflow(&case.workflow_id),
     )
-    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    .map_api_err(trace_id)?;
 
     let mut seen: HashSet<Uuid> = combined.iter().map(|a| a.id).collect();
-    let include_unlinked = !case.status.is_terminal();
     for att in wf_attachments {
-        // Include unlinked workflow attachments only while the case is active so closed
-        // cases sharing a reused workflow_id do not inherit later unlinked uploads.
-        let matches_case =
-            att.case_id == Some(case.id) || (include_unlinked && att.case_id.is_none());
+        let matches_case = crate::handlers::common::case_accepts_attachment(case, &att);
         if matches_case && seen.insert(att.id) {
             combined.push(att);
         }
@@ -129,7 +125,7 @@ pub async fn get_attachment_content(
         .attachments
         .find_by_id(attachment_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        .map_api_err(&trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("attachment {attachment_id} not found"))
                 .with_trace_id(&trace_id)
@@ -139,7 +135,7 @@ pub async fn get_attachment_content(
         .attachment_storage
         .get(&attachment.storage_key)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        .map_api_err(&trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("attachment {attachment_id} content missing"))
                 .with_trace_id(&trace_id)
@@ -156,11 +152,6 @@ pub async fn get_attachment_content(
                 header::CONTENT_DISPOSITION,
                 HeaderValue::from_static("inline"),
             ),
-            (
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
         ],
         bytes,
     )

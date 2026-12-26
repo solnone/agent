@@ -20,9 +20,6 @@ pub use types::{
     RefundWorkflowTimings, WorkflowStatusSnapshot,
 };
 
-/// Default `Temporal` task queue name for refund workflows and activities.
-pub const REFUND_TASK_QUEUE: &str = "refund-workflow-queue";
-
 /// Default session key for unassigned customer refund intake workflows.
 pub const DEFAULT_REFUND_SESSION_KEY: &str = "active";
 

@@ -21,55 +21,52 @@ pub(super) fn finalization_preamble() -> String {
     format!("{SYSTEM_PREAMBLE}{FINALIZE_PREAMBLE_SUFFIX}")
 }
 
-fn render_user_message_text(content: &[UserContent]) -> String {
+fn render_message_parts<T: serde::Serialize>(
+    content: &[T],
+    format_item: impl Fn(&T) -> Option<String>,
+) -> String {
     let mut parts = Vec::with_capacity(content.len());
     for item in content {
-        match item {
-            UserContent::Text(t) => parts.push(t.text.clone()),
-            UserContent::ToolResult(tr) => {
-                let body = tr
-                    .content
-                    .iter()
-                    .map(|c| {
-                        c.as_text().map_or_else(
-                            || serde_json::to_string(c).unwrap_or_default(),
-                            str::to_owned,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                parts.push(format!("[tool_result {}] {body}", tr.name.as_str()));
-            }
-            other => {
-                if let Ok(json) = serde_json::to_string(other) {
-                    parts.push(json);
-                }
-            }
+        if let Some(rendered) = format_item(item) {
+            parts.push(rendered);
+        } else if let Ok(json) = serde_json::to_string(item) {
+            parts.push(json);
         }
     }
     parts.join("\n")
 }
 
-fn render_assistant_message_text(content: &[AssistantContent]) -> String {
-    let mut parts = Vec::with_capacity(content.len());
-    for item in content {
-        match item {
-            AssistantContent::Text(t) => parts.push(t.text.clone()),
-            AssistantContent::ToolCall(tc) => {
-                parts.push(format!(
-                    "[tool_call {}] {}",
-                    tc.function.name.as_str(),
-                    tc.function.arguments_value()
-                ));
-            }
-            other => {
-                if let Ok(json) = serde_json::to_string(other) {
-                    parts.push(json);
-                }
-            }
+fn render_user_message_text(content: &[UserContent]) -> String {
+    render_message_parts(content, |item| match item {
+        UserContent::Text(t) => Some(t.text.clone()),
+        UserContent::ToolResult(tr) => {
+            let body = tr
+                .content
+                .iter()
+                .map(|c| {
+                    c.as_text().map_or_else(
+                        || serde_json::to_string(c).unwrap_or_default(),
+                        str::to_owned,
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(format!("[tool_result {}] {body}", tr.name.as_str()))
         }
-    }
-    parts.join("\n")
+        _ => None,
+    })
+}
+
+fn render_assistant_message_text(content: &[AssistantContent]) -> String {
+    render_message_parts(content, |item| match item {
+        AssistantContent::Text(t) => Some(t.text.clone()),
+        AssistantContent::ToolCall(tc) => Some(format!(
+            "[tool_call {}] {}",
+            tc.function.name.as_str(),
+            tc.function.arguments_value()
+        )),
+        _ => None,
+    })
 }
 
 pub(super) fn build_finalization_messages(

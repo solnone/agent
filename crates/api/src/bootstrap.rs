@@ -38,14 +38,14 @@ Options:
 
 /// Source from which the bootstrap password is read (never passed on argv).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PasswordSource {
+enum PasswordSource {
     Stdin,
     EnvVar(String),
 }
 
 /// Parsed CLI options for `refund-api bootstrap-admin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootstrapCliArgs {
+struct BootstrapCliArgs {
     pub email: Option<String>,
     pub role: UserRole,
     pub password_source: PasswordSource,
@@ -54,14 +54,14 @@ pub struct BootstrapCliArgs {
 
 /// Parsed CLI action for `refund-api bootstrap-admin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BootstrapCliAction {
+enum BootstrapCliAction {
     Help(&'static str),
     Run(BootstrapCliArgs),
 }
 
 /// Request payload passed to [`bootstrap_user_with_repos`].
 #[derive(Clone)]
-pub struct BootstrapUserRequest {
+struct BootstrapUserRequest {
     pub email: String,
     pub password: SecretString,
     pub role: UserRole,
@@ -70,7 +70,7 @@ pub struct BootstrapUserRequest {
 
 /// Outcome of an idempotent bootstrap attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BootstrapOutcome {
+enum BootstrapOutcome {
     Created(User),
     Updated(User),
     AlreadyExists(User),
@@ -95,7 +95,7 @@ impl BootstrapOutcome {
 }
 
 /// Parses arguments following `refund-api bootstrap-admin`.
-pub fn parse_bootstrap_args<I, S>(args: I) -> anyhow::Result<BootstrapCliAction>
+fn parse_bootstrap_args<I, S>(args: I) -> anyhow::Result<BootstrapCliAction>
 where
     I: IntoIterator<Item = S>,
     S: Into<String>,
@@ -160,7 +160,7 @@ where
 }
 
 /// Idempotently creates or updates a bootstrap operator account and appends an audit record.
-pub async fn bootstrap_user_with_repos(
+async fn bootstrap_user_with_repos(
     users: &dyn UserRepository,
     audit_logs: &dyn AuditLogRepository,
     req: BootstrapUserRequest,

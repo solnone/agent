@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 use crate::{
     error::{ApiError, ResultExt as _},
-    handlers::common::trim_non_empty as common_trim_non_empty,
     idempotency_guard::{DEFAULT_COMPLETED_TTL_SECS, DEFAULT_IN_PROGRESS_LEASE_SECS},
     rate_limiters::RateLimitError,
     state::AppState,
@@ -15,14 +14,6 @@ use crate::{
 use super::IngestedEvent;
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
-
-pub(super) fn default_workflow_id(customer_line_id: &str) -> String {
-    crate::session_router::default_workflow_id(customer_line_id)
-}
-
-pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
-    common_trim_non_empty(raw)
-}
 
 /// Acquires the per-customer session lock, resolves the target workflow ID, runs `op`, and
 /// deterministically awaits `session_guard.release().await` on both success and error paths.
@@ -74,7 +65,7 @@ pub(super) async fn run_webhook_idempotent<F, Fut>(
     trace_id: &str,
     event_id: &str,
     fingerprint: &str,
-    rate_limit_customer: Option<&str>,
+    rate_limit_customer: &str,
     require_completion: bool,
     op: F,
 ) -> Result<IngestedEvent, ApiError>
@@ -92,29 +83,27 @@ where
 
     // Check per-customer rate limit only for newly acquired events so duplicate LINE
     // retry storms are deduplicated without consuming budget or returning false drops.
-    if let Some(customer_line_id) = rate_limit_customer {
-        match state
-            .webhook_rate_limiter
-            .check_and_record_customer(customer_line_id)
-            .await
-        {
-            Ok(()) => {}
-            Err(RateLimitError::Limited { retry_after_secs }) => {
-                release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
-                metrics::counter!("line_webhook_rate_limited_total").increment(1);
-                tracing::warn!(
-                    trace_id,
-                    customer_line_id,
-                    webhook_event_id = event_id,
-                    retry_after_secs,
-                    "LINE webhook event rate-limited for customer"
-                );
-                return Ok(IngestedEvent::RateLimited { retry_after_secs });
-            }
-            Err(err @ RateLimitError::StoreUnavailable) => {
-                release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
-                return Err(err.into_webhook_api_error(trace_id));
-            }
+    match state
+        .webhook_rate_limiter
+        .check_and_record_customer(rate_limit_customer)
+        .await
+    {
+        Ok(()) => {}
+        Err(RateLimitError::Limited { retry_after_secs }) => {
+            release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
+            metrics::counter!("line_webhook_rate_limited_total").increment(1);
+            tracing::warn!(
+                trace_id,
+                customer_line_id = rate_limit_customer,
+                webhook_event_id = event_id,
+                retry_after_secs,
+                "LINE webhook event rate-limited for customer"
+            );
+            return Ok(IngestedEvent::RateLimited { retry_after_secs });
+        }
+        Err(err @ RateLimitError::StoreUnavailable) => {
+            release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
+            return Err(err.into_webhook_api_error(trace_id));
         }
     }
 

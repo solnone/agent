@@ -14,10 +14,10 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ResultExt as _},
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
-        ORDER_READ_ROLES, append_audit_logged, load_case, paginate_params,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, ORDER_READ_ROLES, append_audit_logged,
+        load_case, paginate_params, parse_optional_from_str, trim_non_empty,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -105,31 +105,25 @@ pub async fn list_notifications(
 ) -> Result<Json<Vec<NotificationOutboxDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let status = crate::handlers::common::parse_optional_from_str::<NotificationStatus>(
+    let status = parse_optional_from_str::<NotificationStatus>(
         query.status.as_deref(),
         "status",
         &trace_id,
     )?;
 
-    let (limit, offset) = paginate_params(
-        query.limit,
-        query.offset,
-        DEFAULT_LIST_LIMIT,
-        MAX_LIST_LIMIT,
-    );
+    let (limit, offset) = paginate_params(query.limit, query.offset);
 
     let items = state
         .notification_outbox
         .list_filtered(NotificationListFilter {
             status,
             case_id: query.case_id,
-            recipient_id: crate::handlers::common::trim_non_empty(query.recipient_id.as_deref())
-                .map(str::to_owned),
+            recipient_id: trim_non_empty(query.recipient_id.as_deref()).map(str::to_owned),
             limit,
             offset,
         })
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(
         items.into_iter().map(NotificationOutboxDto::from).collect(),
@@ -161,7 +155,7 @@ pub async fn list_case_notifications(
         .notification_outbox
         .list_by_case(case_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(
         items.into_iter().map(NotificationOutboxDto::from).collect(),
@@ -193,7 +187,7 @@ pub async fn retry_notification(
         .notification_outbox
         .requeue_for_retry(notification_id, Utc::now(), MANUAL_RETRY_EXTRA_ATTEMPTS)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let (entity_type, entity_id) = match requeued.case_id {
         Some(cid) => ("refund_case".to_owned(), cid.to_string()),
@@ -224,7 +218,7 @@ pub async fn retry_notification(
         .notification_outbox_service("api-notification-retry")
         .deliver_now(requeued.id, None)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(NotificationOutboxDto::from(result.into_entry())))
 }

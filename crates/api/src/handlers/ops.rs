@@ -58,7 +58,8 @@ const OPS_MODULES: &[(&str, &str)] = &[
     ("mfa.js", include_str!("../../assets/ops/modules/mfa.js")),
 ];
 
-const SIMULATOR_SCRIPT_TAG: &str = r#"<script src="/ops/assets/simulator.js" defer></script>"#;
+const SIMULATOR_SCRIPT_TAG: &str =
+    r#"<script type="module" src="/ops/assets/simulator.js"></script>"#;
 const SIMULATOR_CARD_HTML: &str = r#"<div class="card">
       <h2>Local LINE Simulator (Development Mode)</h2>
       <div class="row mb-10">
@@ -119,12 +120,12 @@ static OPS_HTML_CACHE: [OnceLock<String>; 4] = [
 ];
 
 /// Serves the Operations & HITL Approval Dashboard HTML page.
-pub async fn ops_dashboard(State(state): State<AppState>) -> Html<String> {
+pub async fn ops_dashboard(State(state): State<AppState>) -> Html<&'static str> {
     let sim = state.enable_line_simulator;
     let swagger = state.operational_endpoints.swagger_ui;
     let idx = (usize::from(sim) << 1) | usize::from(swagger);
     let html = OPS_HTML_CACHE[idx].get_or_init(|| render_ops_html(sim, swagger));
-    Html(html.clone())
+    Html(html.as_str())
 }
 
 /// Serves the external stylesheet for `/ops`.

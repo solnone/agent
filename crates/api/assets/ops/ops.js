@@ -72,8 +72,6 @@ import {
   resetUsersView,
 } from "./modules/users.js";
 
-window.__opsHelpers = { out, fetchJson, withButtonBusy };
-
 function updateAuthUi(roleLabel) {
   const currentUserRole = roleLabel || "";
   setCurrentUserRole(currentUserRole);
@@ -264,23 +262,21 @@ document.addEventListener("DOMContentLoaded", () => {
     withButtonBusy(event.currentTarget, verifyAudit);
   });
   document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
-  document
-    .getElementById("refreshNotificationsBtn")
-    ?.addEventListener("click", loadNotifications);
+  const bindBusyClick = (id, fn) => {
+    const el = document.getElementById(id);
+    el?.addEventListener("click", () => withButtonBusy(el, fn));
+  };
+  bindBusyClick("refreshNotificationsBtn", loadNotifications);
   document
     .getElementById("notificationStatusFilter")
     ?.addEventListener("change", onNotificationStatusFilterChange);
   document
     .getElementById("batchRetryNotificationsBtn")
     ?.addEventListener("click", batchRetryVisibleNotifications);
-  document
-    .getElementById("refreshLineUsersBtn")
-    ?.addEventListener("click", loadRecentLineCustomers);
-  document
-    .getElementById("loadCustomerOrdersBtn")
-    ?.addEventListener("click", loadCustomerOrders);
-  document.getElementById("refreshUsersBtn")?.addEventListener("click", loadUsers);
-  document.getElementById("refreshCasesBtn")?.addEventListener("click", loadCases);
+  bindBusyClick("refreshLineUsersBtn", loadRecentLineCustomers);
+  bindBusyClick("loadCustomerOrdersBtn", loadCustomerOrders);
+  bindBusyClick("refreshUsersBtn", loadUsers);
+  bindBusyClick("refreshCasesBtn", loadCases);
   document.getElementById("caseStatusFilter")?.addEventListener("change", onCaseStatusFilterChange);
   document.getElementById("recentLineUsers")?.addEventListener("change", (event) => {
     const val = event.target.value;
@@ -293,6 +289,75 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  const ACTION_HANDLERS = {
+    inspect: (target) => {
+      if (target.dataset.caseId && target.dataset.taskId) {
+        inspectCase(target.dataset.caseId, target.dataset.taskId, target.dataset.requiredRole || "");
+      }
+    },
+    "inspect-case": (target) => {
+      if (target.dataset.caseId) {
+        inspectCase(target.dataset.caseId, "", "");
+      }
+    },
+    "retry-notification": (target) => {
+      if (target.dataset.notificationId) {
+        withButtonBusy(target, () =>
+          retryNotification(target.dataset.notificationId, target.dataset.caseId || "")
+        );
+      }
+    },
+    "reconcile-tx": (target) => {
+      if (target.dataset.txId) {
+        withButtonBusy(target, async () => {
+          const ok = await reconcileTransaction(target.dataset.txId, target.dataset.caseId || "");
+          if (ok) {
+            await loadCases();
+          }
+        });
+      }
+    },
+    "retry-queue-notification": (target) => {
+      if (target.dataset.notificationId) {
+        withButtonBusy(target, () => retrySingleNotification(target.dataset.notificationId));
+      }
+    },
+    "manual-resolve": (target) => {
+      if (target.dataset.caseId && target.dataset.resolution) {
+        openManualResolveDialog(target.dataset.caseId, target.dataset.resolution);
+      }
+    },
+    decide: (target) => {
+      if (target.dataset.taskId && target.dataset.decision) {
+        openDecisionDialog(target.dataset.taskId, target.dataset.decision);
+      }
+    },
+    "update-user-role": (target) => {
+      const userId = target.dataset.userId;
+      const select = target.closest("tr")?.querySelector("select[data-user-role-select]");
+      if (userId && select) {
+        withButtonBusy(target, () => patchUser(userId, { role: select.value }));
+      }
+    },
+    "toggle-user-active": (target) => {
+      if (target.dataset.userId) {
+        withButtonBusy(target, () =>
+          patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" })
+        );
+      }
+    },
+    "reset-user-password": (target) => {
+      if (target.dataset.userId) {
+        openResetPasswordDialog(target.dataset.userId, target.dataset.userEmail || "");
+      }
+    },
+    "reset-user-mfa": (target) => {
+      if (target.dataset.userId) {
+        withButtonBusy(target, () => patchUser(target.dataset.userId, { reset_mfa: true }));
+      }
+    },
+  };
+
   document.addEventListener("click", (event) => {
     const presetBtn = event.target.closest("button[data-order-preset]");
     if (presetBtn && presetBtn.dataset.orderPreset) {
@@ -301,48 +366,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const target = event.target.closest("button[data-action]");
     if (!target) return;
-    const action = target.dataset.action;
-    if (action === "inspect" && target.dataset.caseId && target.dataset.taskId) {
-      inspectCase(target.dataset.caseId, target.dataset.taskId, target.dataset.requiredRole || "");
-    } else if (action === "inspect-case" && target.dataset.caseId) {
-      inspectCase(target.dataset.caseId, "", "");
-    } else if (action === "retry-notification" && target.dataset.notificationId) {
-      withButtonBusy(target, () =>
-        retryNotification(target.dataset.notificationId, target.dataset.caseId || "")
-      );
-    } else if (action === "reconcile-tx" && target.dataset.txId) {
-      withButtonBusy(target, async () => {
-        const ok = await reconcileTransaction(target.dataset.txId, target.dataset.caseId || "");
-        if (ok) {
-          await loadCases();
-        }
-      });
-    } else if (action === "retry-queue-notification" && target.dataset.notificationId) {
-      withButtonBusy(target, () => retrySingleNotification(target.dataset.notificationId));
-    } else if (
-      action === "manual-resolve" &&
-      target.dataset.caseId &&
-      target.dataset.resolution
-    ) {
-      openManualResolveDialog(target.dataset.caseId, target.dataset.resolution);
-    } else if (action === "decide" && target.dataset.taskId && target.dataset.decision) {
-      openDecisionDialog(target.dataset.taskId, target.dataset.decision);
-    } else if (action === "update-user-role" && target.dataset.userId) {
-      const userId = target.dataset.userId;
-      const select = Array.from(document.querySelectorAll("select[data-user-role-select]")).find(
-        (el) => el.dataset.userRoleSelect === userId
-      );
-      if (select) {
-        withButtonBusy(target, () => patchUser(userId, { role: select.value }));
-      }
-    } else if (action === "toggle-user-active" && target.dataset.userId) {
-      withButtonBusy(target, () =>
-        patchUser(target.dataset.userId, { is_active: target.dataset.nextActive === "true" })
-      );
-    } else if (action === "reset-user-password" && target.dataset.userId) {
-      openResetPasswordDialog(target.dataset.userId, target.dataset.userEmail || "");
-    } else if (action === "reset-user-mfa" && target.dataset.userId) {
-      withButtonBusy(target, () => patchUser(target.dataset.userId, { reset_mfa: true }));
-    }
+    const handler = ACTION_HANDLERS[target.dataset.action];
+    if (handler) handler(target);
   });
 });

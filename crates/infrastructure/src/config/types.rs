@@ -195,11 +195,11 @@ pub enum ConfigError {
 }
 
 /// Default maximum connections for the main PostgreSQL pool.
-pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 20;
+pub(super) const DEFAULT_DB_MAX_CONNECTIONS: u32 = 20;
 /// Default minimum idle connections for the main PostgreSQL pool.
-pub const DEFAULT_DB_MIN_CONNECTIONS: u32 = 2;
+pub(super) const DEFAULT_DB_MIN_CONNECTIONS: u32 = 2;
 /// Default maximum connections for the dedicated session-lock PostgreSQL pool.
-pub const DEFAULT_DB_SESSION_LOCK_MAX_CONNECTIONS: u32 = 10;
+pub(super) const DEFAULT_DB_SESSION_LOCK_MAX_CONNECTIONS: u32 = 10;
 /// Default advisory lock acquisition timeout (milliseconds) for session routing.
 pub const DEFAULT_SESSION_LOCK_TIMEOUT_MS: u64 = 5_000;
 /// Minimum permitted advisory lock acquisition timeout (milliseconds).
@@ -227,7 +227,7 @@ pub const MIN_LLM_MAX_TURN_CHARS: usize = 200;
 /// Maximum permitted `LLM_MAX_TURN_CHARS`.
 pub const MAX_LLM_MAX_TURN_CHARS: usize = 10_000;
 /// Default bind address for the Worker HTTP probe and Prometheus metrics endpoint.
-pub const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
+pub(super) const DEFAULT_WORKER_METRICS_BIND_ADDR: &str = "127.0.0.1:9091";
 
 /// PostgreSQL connection pool sizing and session-lock isolation configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -77,7 +77,6 @@ pub trait OrderRepository: Send + Sync {
         order_no: &str,
         customer_line_id: &str,
     ) -> Result<Option<Order>, DomainError>;
-    async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError>;
     /// Lists orders for `customer_line_id`, ordered newest first by `(created_at DESC, id DESC)`,
     /// with SQL-level offset pagination.
     async fn list_by_customer_paginated(

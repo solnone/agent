@@ -287,7 +287,7 @@ fn production_adapter_builders_reject_mock_even_after_config_mutation() {
     for token in ["", "   "] {
         cfg.line_channel_access_token = SecretString::from(token);
         assert!(crate::build_line_notifier(&cfg).is_err());
-        assert!(crate::build_line_content_fetcher(&cfg).is_err());
+        assert!(crate::line::build_line_content_fetcher(&cfg).is_err());
     }
     cfg.line_channel_access_token = SecretString::from("real-line-access-token");
     cfg.enable_line_simulator = true;
@@ -304,7 +304,7 @@ fn non_production_mock_adapters_remain_available() {
     .unwrap();
     assert!(crate::build_payment_gateway(&cfg).is_ok());
     assert!(crate::build_line_notifier(&cfg).is_ok());
-    assert!(crate::build_line_content_fetcher(&cfg).is_ok());
+    assert!(crate::line::build_line_content_fetcher(&cfg).is_ok());
 }
 
 #[test]

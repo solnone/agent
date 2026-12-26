@@ -55,13 +55,6 @@ impl TemporalReadinessProbe {
             timeout: DEFAULT_TEMPORAL_READINESS_TIMEOUT,
         }
     }
-
-    /// Overrides the timeout applied to each readiness RPC.
-    #[must_use]
-    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
 }
 
 #[async_trait]

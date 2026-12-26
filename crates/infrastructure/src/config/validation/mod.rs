@@ -50,6 +50,20 @@ pub(super) fn ensure_socket_addr(key: &'static str, addr: &str) -> Result<(), Co
     Ok(())
 }
 
+pub(super) fn ensure_min_secret_len(
+    key: &'static str,
+    secret: &SecretString,
+    min_len: usize,
+) -> Result<(), ConfigError> {
+    if secret.expose_secret().len() < min_len {
+        return Err(ConfigError::InsecureConfig {
+            key,
+            reason: format!("must be at least {min_len} bytes"),
+        });
+    }
+    Ok(())
+}
+
 pub(super) fn validate_rotated_secret_entries(
     primary_kid: &str,
     previous: &[(String, SecretString)],
@@ -58,9 +72,9 @@ pub(super) fn validate_rotated_secret_entries(
     min_len: usize,
     validate_kid: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), ConfigError> {
-    crate::internal::normalize_rotated_keys(
+    crate::internal::validate_rotated_keys(
         primary_kid,
-        previous.iter().cloned(),
+        previous,
         |trimmed_kid, secret| {
             if let Err(reason) = validate_kid(trimmed_kid) {
                 return Err(ConfigError::InvalidValue {
@@ -82,8 +96,7 @@ pub(super) fn validate_rotated_secret_entries(
             key: prev_env_key,
             reason: format!("duplicate {kind_label} key id '{dup}'"),
         },
-    )?;
-    Ok(())
+    )
 }
 
 impl AppConfig {
@@ -126,12 +139,7 @@ impl AppConfig {
                 reason: "must not be empty".to_owned(),
             });
         }
-        if self.jwt_secret.expose_secret().len() < MIN_JWT_SECRET_LEN {
-            return Err(ConfigError::InsecureConfig {
-                key: "JWT_SECRET",
-                reason: format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
-            });
-        }
+        ensure_min_secret_len("JWT_SECRET", &self.jwt_secret, MIN_JWT_SECRET_LEN)?;
         validate_rotated_secret_entries(
             &self.jwt_key_id,
             &self.jwt_previous_secrets,
@@ -147,27 +155,15 @@ impl AppConfig {
             },
         )?;
         validate_mfa_config(&self.mfa)?;
-        if let Some(key) = &self.audit_hmac_key
-            && key.expose_secret().len() < crate::audit::MIN_AUDIT_HMAC_KEY_LEN
-        {
-            return Err(ConfigError::InsecureConfig {
-                key: "AUDIT_HMAC_KEY",
-                reason: format!(
-                    "must be at least {} bytes",
-                    crate::audit::MIN_AUDIT_HMAC_KEY_LEN
-                ),
-            });
+        if let Some(key) = &self.audit_hmac_key {
+            ensure_min_secret_len("AUDIT_HMAC_KEY", key, crate::audit::MIN_AUDIT_HMAC_KEY_LEN)?;
         }
-        if let Some(token) = &self.metrics_bearer_token
-            && token.expose_secret().len() < crate::auth::MIN_METRICS_TOKEN_LEN
-        {
-            return Err(ConfigError::InsecureConfig {
-                key: "METRICS_BEARER_TOKEN",
-                reason: format!(
-                    "must be at least {} bytes",
-                    crate::auth::MIN_METRICS_TOKEN_LEN
-                ),
-            });
+        if let Some(token) = &self.metrics_bearer_token {
+            ensure_min_secret_len(
+                "METRICS_BEARER_TOKEN",
+                token,
+                crate::auth::MIN_METRICS_TOKEN_LEN,
+            )?;
         }
         Ok(())
     }

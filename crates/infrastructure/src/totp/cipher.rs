@@ -135,13 +135,13 @@ impl MfaSecretCipher {
         primary_key: &SecretString,
         previous_keys: &[(String, SecretString)],
     ) -> Result<Self, DomainError> {
-        validate_mfa_key(primary_kid.trim(), primary_key)?;
         let (trimmed_primary, normalized_previous) = crate::internal::normalize_rotated_keys(
             primary_kid,
             previous_keys.iter().cloned(),
             validate_mfa_key,
             |dup| DomainError::Validation(format!("duplicate MFA encryption key id '{dup}'")),
         )?;
+        validate_mfa_key(&trimmed_primary, primary_key)?;
         let primary = MfaKeyMaterial::from_secret(trimmed_primary, primary_key)?;
         let previous = normalized_previous
             .into_iter()

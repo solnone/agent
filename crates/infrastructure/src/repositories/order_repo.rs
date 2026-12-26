@@ -62,18 +62,6 @@ impl OrderRepository for PgOrderRepository {
         row.map(model_to_domain).transpose()
     }
 
-    async fn list_by_customer(&self, customer_line_id: &str) -> Result<Vec<Order>, DomainError> {
-        let rows = orders::Entity::find()
-            .filter(orders::Column::CustomerLineId.eq(customer_line_id))
-            .order_by_desc(orders::Column::CreatedAt)
-            .order_by_desc(orders::Column::Id)
-            .all(&self.db)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("order list failed: {err}")))?;
-
-        rows.into_iter().map(model_to_domain).collect()
-    }
-
     async fn list_by_customer_paginated(
         &self,
         customer_line_id: &str,
@@ -143,15 +131,7 @@ impl OrderRepository for PgOrderRepository {
             .ok_or_else(|| DomainError::NotFound(format!("order {order_id} not found")))?;
 
         let domain_order = model_to_domain(row)?;
-        let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
-
-        let active = orders::ActiveModel {
-            id: Set(order_id),
-            refunded_minor: Set(new_refunded.minor()),
-            status: Set(next_status.as_str().to_owned()),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        };
+        let active = build_order_refund_active_model(&domain_order, refund_amount)?;
 
         let updated = active.update(&tx).await.map_err(|err| {
             DomainError::Infrastructure(format!("order refund update failed: {err}"))
@@ -163,6 +143,20 @@ impl OrderRepository for PgOrderRepository {
 
         model_to_domain(updated)
     }
+}
+
+pub(super) fn build_order_refund_active_model(
+    domain_order: &Order,
+    refund_amount: Money,
+) -> Result<orders::ActiveModel, DomainError> {
+    let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
+    Ok(orders::ActiveModel {
+        id: Set(domain_order.id),
+        refunded_minor: Set(new_refunded.minor()),
+        status: Set(next_status.as_str().to_owned()),
+        updated_at: Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    })
 }
 
 pub(crate) fn model_to_domain(m: orders::Model) -> Result<Order, DomainError> {

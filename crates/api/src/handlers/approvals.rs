@@ -15,15 +15,14 @@ use domain::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use utoipa::{IntoParams, ToSchema};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::{ApiError, ErrorEnvelope},
+    error::{ApiError, ErrorEnvelope, ResultExt as _},
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
-        MAX_REVIEW_NOTE_CHARS, append_audit_logged, load_case, paginate_params,
-        validate_bounded_text,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, MAX_REVIEW_NOTE_CHARS, append_audit_logged,
+        load_case, paginate_params, validate_bounded_text,
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -32,12 +31,7 @@ use crate::{
 
 const APPROVAL_DECISION_SCOPE: &str = "api:approval:decision";
 
-/// Pagination parameters for `GET /api/v1/approvals`.
-#[derive(Debug, Clone, Deserialize, IntoParams)]
-pub struct ApprovalQueueQuery {
-    pub limit: Option<u64>,
-    pub offset: Option<u64>,
-}
+use crate::handlers::common::ListPaginationQuery;
 
 /// Serialized HITL approval task returned by approval APIs.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -104,7 +98,7 @@ pub struct ApprovalDecisionRequest {
 #[utoipa::path(
     get,
     path = "/api/v1/approvals",
-    params(ApprovalQueueQuery),
+    params(ListPaginationQuery),
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "Pending approval tasks", body = [ApprovalTaskDto]),
@@ -115,22 +109,17 @@ pub async fn list_pending_approvals(
     State(state): State<AppState>,
     AuthenticatedUser(user): AuthenticatedUser,
     TraceId(trace_id): TraceId,
-    Query(query): Query<ApprovalQueueQuery>,
+    Query(query): Query<ListPaginationQuery>,
 ) -> Result<Json<Vec<ApprovalTaskDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let (limit, offset) = paginate_params(
-        query.limit,
-        query.offset,
-        DEFAULT_LIST_LIMIT,
-        MAX_LIST_LIMIT,
-    );
+    let (limit, offset) = paginate_params(query.limit, query.offset);
 
     let tasks = state
         .approvals
         .list_pending_paginated(limit, offset)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     if tasks.is_empty() {
         return Ok(Json(Vec::new()));
@@ -146,7 +135,7 @@ pub async fn list_pending_approvals(
         .cases
         .find_by_ids(&case_ids)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
     let cases_by_id: HashMap<Uuid, RefundCase> =
         loaded_cases.into_iter().map(|c| (c.id, c)).collect();
 
@@ -184,14 +173,12 @@ fn count_attachments_by_case(
     case_attachments: &[CaseAttachment],
     workflow_attachments: &[CaseAttachment],
 ) -> HashMap<Uuid, usize> {
-    let mut unlinked_by_workflow: HashMap<&str, Vec<Uuid>> = HashMap::new();
+    let mut by_workflow: HashMap<&str, Vec<&CaseAttachment>> = HashMap::new();
     for att in workflow_attachments {
-        if att.case_id.is_none() {
-            unlinked_by_workflow
-                .entry(att.workflow_id.as_str())
-                .or_default()
-                .push(att.id);
-        }
+        by_workflow
+            .entry(att.workflow_id.as_str())
+            .or_default()
+            .push(att);
     }
 
     let mut bound_by_case: HashMap<Uuid, HashSet<Uuid>> = HashMap::new();
@@ -204,11 +191,12 @@ fn count_attachments_by_case(
     let mut counts = HashMap::with_capacity(cases_by_id.len());
     for (case_id, case) in cases_by_id {
         let mut seen: HashSet<Uuid> = bound_by_case.remove(case_id).unwrap_or_default();
-        // Match collect_case_attachments: only active cases include unlinked workflow attachments.
-        if !case.status.is_terminal()
-            && let Some(unlinked_ids) = unlinked_by_workflow.get(case.workflow_id.as_str())
-        {
-            seen.extend(unlinked_ids.iter().copied());
+        if let Some(wf_atts) = by_workflow.get(case.workflow_id.as_str()) {
+            for att in wf_atts {
+                if crate::handlers::common::case_accepts_attachment(case, att) {
+                    seen.insert(att.id);
+                }
+            }
         }
         counts.insert(*case_id, seen.len());
     }
@@ -296,7 +284,7 @@ async fn process_approval_decision(
         .approvals
         .find_by_id(task_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+        .map_api_err(trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("approval task {task_id} not found"))
                 .with_trace_id(trace_id)
@@ -305,7 +293,7 @@ async fn process_approval_decision(
     let case = load_case(state, task.case_id, trace_id).await?;
 
     validate_human_decision(&task, user.sub, user.role, case.initiator_user_id)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+        .map_api_err(trace_id)?;
 
     // Dispatch to Temporal BEFORE mutating approval_tasks so validation rejection or
     // Temporal outage leaves the task Pending and retryable instead of split-brained.
@@ -320,7 +308,7 @@ async fn process_approval_decision(
             note.as_deref(),
         )
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+        .map_api_err(trace_id)?;
 
     let updated = match state
         .approvals
@@ -335,7 +323,7 @@ async fn process_approval_decision(
                 .approvals
                 .find_by_id(task.id)
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+                .map_api_err(trace_id)?;
             match latest {
                 Some(existing)
                     if existing.decided_by == Some(user.sub)
@@ -344,9 +332,7 @@ async fn process_approval_decision(
                     existing
                 }
                 _ => {
-                    return Err(
-                        ApiError::from(domain::DomainError::Conflict(msg)).with_trace_id(trace_id)
-                    );
+                    return Err(ApiError::conflict(msg).with_trace_id(trace_id));
                 }
             }
         }

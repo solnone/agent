@@ -3,7 +3,8 @@
 use std::str::FromStr;
 
 use domain::{
-    ActorType, Currency, DomainError, Money, NewAuditLog, Order, RefundCase, User, UserRole,
+    ActorType, CaseAttachment, Currency, DomainError, Money, NewAuditLog, Order, RefundCase, User,
+    UserRole,
 };
 use infrastructure::{MAX_USER_PASSWORD_LEN, PasswordService, verify_totp_code};
 use secrecy::SecretString;
@@ -76,9 +77,8 @@ pub fn parse_money(
     currency_raw: &str,
     trace_id: &str,
 ) -> Result<Money, ApiError> {
-    let currency = Currency::from_str(currency_raw)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    Money::new(amount_minor, currency).map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+    let currency = Currency::from_str(currency_raw).map_api_err(trace_id)?;
+    Money::new(amount_minor, currency).map_api_err(trace_id)
 }
 
 pub async fn load_order(
@@ -90,7 +90,7 @@ pub async fn load_order(
         .orders
         .find_by_order_no(order_no)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+        .map_api_err(trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("order '{order_no}' not found")).with_trace_id(trace_id)
         })
@@ -105,10 +105,31 @@ pub async fn load_case(
         .cases
         .find_by_id(case_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+        .map_api_err(trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("refund case {case_id} not found")).with_trace_id(trace_id)
         })
+}
+
+/// Enforces Maker-Checker separation of duties between case initiator and reviewer/executor.
+pub fn ensure_not_self_approval(
+    case: &RefundCase,
+    actor_id: Uuid,
+    message: &str,
+    trace_id: &str,
+) -> Result<(), ApiError> {
+    if case.initiator_user_id == Some(actor_id) {
+        return Err(ApiError::forbidden(message).with_trace_id(trace_id));
+    }
+    Ok(())
+}
+
+/// Shared rule determining whether a case should display/count an attachment.
+/// Unlinked workflow attachments (`case_id IS NULL`) only match active (non-terminal) cases
+/// so closed cases sharing a reused `workflow_id` do not inherit later uploads.
+pub fn case_accepts_attachment(case: &RefundCase, attachment: &CaseAttachment) -> bool {
+    attachment.case_id == Some(case.id)
+        || (!case.status.is_terminal() && attachment.case_id.is_none())
 }
 
 pub async fn append_audit_logged(state: &AppState, entry: NewAuditLog) {
@@ -127,15 +148,36 @@ pub async fn audit_user_event(
     action: &'static str,
     payload_json: serde_json::Value,
 ) {
+    audit_user_event_as(
+        state,
+        trace_id,
+        user_id,
+        user_id,
+        role,
+        action,
+        payload_json,
+    )
+    .await;
+}
+
+pub async fn audit_user_event_as(
+    state: &AppState,
+    trace_id: &str,
+    target_user_id: Uuid,
+    actor_id: Uuid,
+    actor_role: UserRole,
+    action: &'static str,
+    payload_json: serde_json::Value,
+) {
     append_audit_logged(
         state,
         NewAuditLog {
             trace_id: trace_id.to_owned(),
             workflow_id: None,
             entity_type: "user".to_owned(),
-            entity_id: user_id.to_string(),
-            actor_type: actor_type_for_role(role),
-            actor_id: user_id.to_string(),
+            entity_id: target_user_id.to_string(),
+            actor_type: actor_type_for_role(actor_role),
+            actor_id: actor_id.to_string(),
             action: action.to_owned(),
             payload_json,
         },
@@ -185,9 +227,16 @@ pub async fn verify_and_consume_user_totp(
         .map_api_err(trace_id)
 }
 
-pub const DEFAULT_LIST_LIMIT: u64 = 100;
-pub const MAX_LIST_LIMIT: u64 = 500;
-pub const MAX_LIST_OFFSET: u64 = 100_000;
+const DEFAULT_LIST_LIMIT: u64 = 100;
+const MAX_LIST_LIMIT: u64 = 500;
+const MAX_LIST_OFFSET: u64 = 100_000;
+
+/// Shared offset pagination query parameters for list endpoints.
+#[derive(Debug, Clone, serde::Deserialize, utoipa::IntoParams)]
+pub struct ListPaginationQuery {
+    pub limit: Option<u64>,
+    pub offset: Option<u64>,
+}
 
 pub const MAX_REVIEW_NOTE_CHARS: usize = 500;
 
@@ -230,13 +279,8 @@ where
 
 /// Normalizes `(limit, offset)` query parameters with a consistent upper bound on `offset`
 /// to prevent PostgreSQL `BIGINT` overflow and unbounded offset scans.
-pub fn paginate_params(
-    limit: Option<u64>,
-    offset: Option<u64>,
-    default_limit: u64,
-    max_limit: u64,
-) -> (u64, u64) {
-    let clamped_limit = limit.unwrap_or(default_limit).clamp(1, max_limit.max(1));
+pub fn paginate_params(limit: Option<u64>, offset: Option<u64>) -> (u64, u64) {
+    let clamped_limit = limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
     let clamped_offset = offset.unwrap_or(0).min(MAX_LIST_OFFSET);
     (clamped_limit, clamped_offset)
 }
@@ -249,7 +293,7 @@ pub fn validate_bounded_text(
     required: bool,
     trace_id: &str,
 ) -> Result<Option<String>, ApiError> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let trimmed = trim_non_empty(raw);
     let Some(val) = trimmed else {
         if required {
             return Err(
@@ -281,12 +325,12 @@ mod tests {
 
     #[test]
     fn paginate_params_clamps_limit_and_bounds_offset() {
-        assert_eq!(paginate_params(None, None, 100, 500), (100, 0));
+        assert_eq!(paginate_params(None, None), (DEFAULT_LIST_LIMIT, 0));
         assert_eq!(
-            paginate_params(Some(0), Some(u64::MAX), 100, 500),
+            paginate_params(Some(0), Some(u64::MAX)),
             (1, MAX_LIST_OFFSET)
         );
-        assert_eq!(paginate_params(Some(999), Some(25), 100, 500), (500, 25));
+        assert_eq!(paginate_params(Some(999), Some(25)), (MAX_LIST_LIMIT, 25));
     }
 
     #[test]

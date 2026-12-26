@@ -235,7 +235,7 @@ async fn auth_login_rejects_unknown_email_and_disabled_user() {
 async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
     let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
     ctx.state.login_rate_limiter =
-        api::middleware::LoginRateLimiter::new(2, std::time::Duration::from_secs(60));
+        api::rate_limiters::LoginRateLimiter::new(2, std::time::Duration::from_secs(60));
     ctx.state.trusted_proxy_cidrs =
         vec![infrastructure::TrustedProxyCidr::parse("10.0.0.0/8").unwrap()];
     seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
@@ -302,7 +302,7 @@ async fn login_rate_limiter_isolates_by_ip_and_blocks_stuffing() {
 
 #[tokio::test]
 async fn login_returns_503_fail_closed_when_rate_limit_store_fails() {
-    use api::middleware::LoginRateLimiter;
+    use api::rate_limiters::LoginRateLimiter;
     use domain::{RateLimitDecision, RateLimitStore};
 
     struct FailingRateLimitStore;

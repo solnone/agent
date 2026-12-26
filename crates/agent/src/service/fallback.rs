@@ -48,14 +48,21 @@ impl HalfOpenProbeGuard<'_> {
     }
 }
 
+fn lock_breaker(
+    breaker: &Mutex<CircuitBreakerState>,
+) -> std::sync::MutexGuard<'_, CircuitBreakerState> {
+    breaker
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 impl Drop for HalfOpenProbeGuard<'_> {
     fn drop(&mut self) {
         if !self.active {
             return;
         }
-        if let Ok(mut guard) = self.breaker.lock()
-            && matches!(*guard, CircuitBreakerState::HalfOpen { .. })
-        {
+        let mut guard = lock_breaker(self.breaker);
+        if matches!(*guard, CircuitBreakerState::HalfOpen { .. }) {
             *guard = CircuitBreakerState::HalfOpen {
                 probe_in_flight: false,
             };
@@ -107,8 +114,9 @@ impl FallbackRefundAgent {
     }
 
     /// Overrides the shared end-to-end analysis budget and primary-attempt cap before failover.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_budgets(mut self, total_budget: Duration, primary_budget: Duration) -> Self {
+    pub(crate) fn with_budgets(mut self, total_budget: Duration, primary_budget: Duration) -> Self {
         let total = total_budget.max(Duration::from_millis(1));
         self.total_budget = total;
         self.primary_budget = primary_budget.max(Duration::from_millis(1)).min(total);
@@ -116,25 +124,20 @@ impl FallbackRefundAgent {
     }
 
     /// Overrides the consecutive provider-failure threshold and transient bypass cooldown duration.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_circuit_breaker(mut self, failure_threshold: u32, cooldown: Duration) -> Self {
+    pub(crate) fn with_circuit_breaker(
+        mut self,
+        failure_threshold: u32,
+        cooldown: Duration,
+    ) -> Self {
         self.breaker_threshold = failure_threshold.max(1);
         self.breaker_cooldown = cooldown;
         self
     }
 
-    /// Overrides the longer cooldown used when the primary model is missing or unauthenticated.
-    #[must_use]
-    pub fn with_model_not_found_cooldown(mut self, cooldown: Duration) -> Self {
-        self.model_not_found_cooldown = cooldown;
-        self
-    }
-
     fn try_acquire_primary(&self) -> PermitOutcome<'_> {
-        let mut guard = self
-            .breaker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_breaker(&self.breaker);
         let now = Instant::now();
         match *guard {
             CircuitBreakerState::Closed { .. } => PermitOutcome::Allow(None),
@@ -158,20 +161,14 @@ impl FallbackRefundAgent {
     }
 
     fn record_primary_success(&self) {
-        let mut guard = self
-            .breaker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_breaker(&self.breaker);
         *guard = CircuitBreakerState::Closed {
             consecutive_failures: 0,
         };
     }
 
     fn record_primary_provider_failure(&self) -> bool {
-        let mut guard = self
-            .breaker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_breaker(&self.breaker);
         match *guard {
             CircuitBreakerState::Closed {
                 consecutive_failures,
@@ -200,10 +197,7 @@ impl FallbackRefundAgent {
     }
 
     fn trip_circuit_immediately(&self, cooldown: Duration) -> bool {
-        let mut guard = self
-            .breaker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut guard = lock_breaker(&self.breaker);
         let was_open = matches!(*guard, CircuitBreakerState::Open { .. });
         *guard = CircuitBreakerState::Open {
             open_until: Instant::now() + cooldown,
@@ -295,25 +289,24 @@ impl RefundAgent for FallbackRefundAgent {
             Err(err @ (AgentError::ModelNotFound { .. } | AgentError::Authentication { .. })) => {
                 let cooldown = self.model_not_found_cooldown;
                 let tripped = self.trip_circuit_immediately(cooldown);
-                let stage = if matches!(err, AgentError::Authentication { .. }) {
-                    error!(
-                        primary = self.primary_name,
-                        fallback = self.fallback_name,
-                        cooldown_secs = cooldown.as_secs_f64(),
-                        error = %err,
-                        "primary LLM authentication failed (401/403); tripping circuit breaker immediately and failing over"
-                    );
-                    "fallback provider (auth error)"
+                let (stage, reason) = if matches!(err, AgentError::Authentication { .. }) {
+                    (
+                        "fallback provider (auth error)",
+                        "primary LLM authentication failed (401/403); tripping circuit breaker immediately and failing over",
+                    )
                 } else {
-                    error!(
-                        primary = self.primary_name,
-                        fallback = self.fallback_name,
-                        cooldown_secs = cooldown.as_secs_f64(),
-                        error = %err,
-                        "primary LLM model not found (404); tripping circuit breaker immediately and failing over"
-                    );
-                    "fallback provider (model not found)"
+                    (
+                        "fallback provider (model not found)",
+                        "primary LLM model not found (404); tripping circuit breaker immediately and failing over",
+                    )
                 };
+                error!(
+                    primary = self.primary_name,
+                    fallback = self.fallback_name,
+                    cooldown_secs = cooldown.as_secs_f64(),
+                    error = %err,
+                    "{reason}"
+                );
                 if tripped {
                     metrics::counter!(
                         "llm_provider_circuit_opened_total",

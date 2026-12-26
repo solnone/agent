@@ -19,7 +19,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
+
+try:
+    from _common import (
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_RED,
+        ANSI_YELLOW,
+        color as _color,
+        configure_stdout,
+    )
+except ImportError:
+    from scripts._common import (  # type: ignore[no-redef]
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_RED,
+        ANSI_YELLOW,
+        color as _color,
+        configure_stdout,
+    )
 
 
 DEFAULT_ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
@@ -39,16 +58,6 @@ PROVIDER_DEFAULTS = {
         "model": "gpt-5.4-mini",
     },
 }
-
-
-def _supports_color() -> bool:
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
-
-
-def _color(text: str, code: str) -> str:
-    if not _supports_color():
-        return text
-    return f"\033[{code}m{text}\033[0m"
 
 
 def _mask_secret(value: str | None) -> str:
@@ -274,11 +283,11 @@ def _suggest_alternatives(configured: str, available_ids: list[str], limit: int 
 
 
 def _print_config_summary(config: dict[str, Any]) -> None:
-    print(_color("=== Current LLM Configuration ===", "36"))
+    print(_color("=== Current LLM Configuration ===", ANSI_CYAN))
     print(f"Env file        : {config['env_file'] or '(none, using process env)'}")
-    print(f"LLM_PROVIDER    : {_color(config['active_provider'], '32')}")
+    print(f"LLM_PROVIDER    : {_color(config['active_provider'], ANSI_GREEN)}")
     if config.get("fallback_provider"):
-        print(f"LLM_FALLBACK    : {_color(config['fallback_provider'], '33')}")
+        print(f"LLM_FALLBACK    : {_color(config['fallback_provider'], ANSI_YELLOW)}")
     for name in ("openai", "gemini", "sidrune"):
         pcfg = config["providers"][name]
         tags = []
@@ -293,7 +302,7 @@ def _print_config_summary(config: dict[str, Any]) -> None:
         print(f"  api_key       : {_mask_secret(pcfg['api_key'])}")
 
 
-def main() -> int:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="List configured LLM provider settings and available models."
     )
@@ -344,7 +353,185 @@ def main() -> int:
         action="store_true",
         help="Verify that each target provider's configured model exists in its available model list; exit non-zero if any is missing or unreachable.",
     )
-    args = parser.parse_args()
+    return parser.parse_args(argv)
+
+
+def resolve_targets(args: argparse.Namespace, config: dict[str, Any]) -> list[str]:
+    if args.all:
+        targets = [
+            name
+            for name in ("openai", "gemini", "sidrune")
+            if config["providers"][name]["api_key"]
+        ]
+        if args.check:
+            for configured_provider in (
+                config["active_provider"],
+                config.get("fallback_provider"),
+            ):
+                if (
+                    configured_provider
+                    and configured_provider != "mock"
+                    and configured_provider not in targets
+                ):
+                    targets.append(configured_provider)
+        return targets
+    if args.provider:
+        return [args.provider]
+    targets = [config["active_provider"]]
+    fallback = config.get("fallback_provider")
+    if args.check and fallback and fallback not in targets:
+        targets.append(fallback)
+    return targets
+
+
+def query_targets(
+    targets: list[str],
+    config: dict[str, Any],
+    *,
+    timeout: int,
+    filter_text: str,
+    check_mode: bool,
+) -> tuple[dict[str, Any], bool]:
+    results: dict[str, Any] = {}
+    has_error = check_mode and not targets
+    filter_lower = filter_text.strip().lower()
+
+    for name in targets:
+        if name == "mock":
+            results["mock"] = {
+                "configured_model": "mock",
+                "model_available": True,
+                "models": [{"id": "mock", "note": "Local deterministic mock agent"}],
+            }
+            continue
+        pcfg = config["providers"][name]
+        try:
+            all_models = fetch_provider_models(name, pcfg, timeout)
+            available_ids = [m["id"] for m in all_models]
+            configured = pcfg["model"]
+            matched_model = next((m for m in all_models if m["id"] == configured), None)
+            model_available = matched_model is not None
+            unsupported_reason: str | None = None
+            if (
+                check_mode
+                and name == "gemini"
+                and matched_model is not None
+                and matched_model.get("methods")
+                and "generateContent" not in matched_model["methods"]
+            ):
+                model_available = False
+                supported = ", ".join(str(x) for x in matched_model["methods"])
+                unsupported_reason = (
+                    f"model does not support generateContent (supported: {supported})"
+                )
+            filtered_models = (
+                [m for m in all_models if filter_lower in m["id"].lower()]
+                if filter_lower
+                else all_models
+            )
+            entry: dict[str, Any] = {
+                "configured_model": configured,
+                "model_available": model_available,
+                "total_available": len(all_models),
+                "models": filtered_models,
+            }
+            if check_mode and not model_available:
+                has_error = True
+                if unsupported_reason:
+                    entry["reason"] = unsupported_reason
+                else:
+                    entry["suggestions"] = _suggest_alternatives(configured, available_ids)
+            results[name] = entry
+        except Exception as exc:  # noqa: BLE001
+            has_error = True
+            results[name] = {
+                "configured_model": pcfg["model"],
+                "model_available": False,
+                "error": str(exc),
+            }
+    return results, has_error
+
+
+def render_json(
+    config: dict[str, Any],
+    results: dict[str, Any],
+    *,
+    check_mode: bool,
+    has_error: bool,
+) -> None:
+    sanitized_providers = {
+        name: {
+            "model": pcfg["model"],
+            "base_url": pcfg["base_url"],
+            "api_key_configured": bool(pcfg["api_key"]),
+            "api_key_masked": _mask_secret(pcfg["api_key"]),
+        }
+        for name, pcfg in config["providers"].items()
+    }
+    output: dict[str, Any] = {
+        "env_file": config["env_file"],
+        "active_provider": config["active_provider"],
+        "fallback_provider": config.get("fallback_provider"),
+        "providers": sanitized_providers,
+        "models": results,
+    }
+    if check_mode:
+        output["check_passed"] = not has_error
+    print(json.dumps(output, indent=2, ensure_ascii=False))
+
+
+def render_check(targets: list[str], results: dict[str, Any]) -> None:
+    print(_color("\n=== Model Availability Check ===", ANSI_CYAN))
+    for name in targets:
+        entry = results[name]
+        configured = entry["configured_model"]
+        if "error" in entry:
+            print(_color(f"[ERROR]   {name}: {configured} -> {entry['error']}", ANSI_RED))
+        elif entry.get("model_available"):
+            total = entry.get("total_available", len(entry.get("models", [])))
+            print(_color(f"[OK]      {name}: {configured} (found among {total} models)", ANSI_GREEN))
+        elif entry.get("reason"):
+            print(_color(f"[MISSING] {name}: {configured} -> {entry['reason']}", ANSI_RED))
+        else:
+            suggestions = entry.get("suggestions") or []
+            hint = f" | suggestions: {', '.join(suggestions)}" if suggestions else ""
+            print(
+                _color(
+                    f"[MISSING] {name}: {configured} not found in provider model list{hint}",
+                    ANSI_RED,
+                )
+            )
+
+
+def render_table(targets: list[str], results: dict[str, Any]) -> None:
+    for name in targets:
+        entry = results[name]
+        print(_color(f"\n=== Available Models: {name} ===", ANSI_CYAN))
+        if "error" in entry:
+            print(_color(f"Error: {entry['error']}", ANSI_RED))
+            continue
+
+        models = entry["models"]
+        configured = entry["configured_model"]
+        print(f"Total: {len(models)} (configured: {configured})")
+        for m in models:
+            model_id = m["id"]
+            is_configured = model_id == configured
+            prefix = _color("* ", ANSI_GREEN) if is_configured else "  "
+            extras = []
+            if m.get("display_name") and m["display_name"] != model_id:
+                extras.append(m["display_name"])
+            if m.get("owned_by"):
+                extras.append(f"owner={m['owned_by']}")
+            if is_configured:
+                extras.append("configured")
+            suffix = f" ({', '.join(extras)})" if extras else ""
+            print(f"{prefix}{model_id}{suffix}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    configure_stdout()
+    args = parse_args(argv)
 
     if args.prod and args.env_file is not None:
         print(
@@ -365,110 +552,21 @@ def main() -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 1
 
-    if args.all:
-        targets = [
-            name
-            for name in ("openai", "gemini", "sidrune")
-            if config["providers"][name]["api_key"]
-        ]
-        if args.check:
-            for configured_provider in (
-                config["active_provider"],
-                config.get("fallback_provider"),
-            ):
-                if (
-                    configured_provider
-                    and configured_provider != "mock"
-                    and configured_provider not in targets
-                ):
-                    targets.append(configured_provider)
-    elif args.provider:
-        targets = [args.provider]
-    else:
-        targets = [config["active_provider"]]
-        fallback = config.get("fallback_provider")
-        if args.check and fallback and fallback not in targets:
-            targets.append(fallback)
-
+    targets = resolve_targets(args, config)
     results: dict[str, Any] = {}
     has_error = args.check and not targets
 
     if not args.config_only:
-        filter_lower = args.filter.strip().lower()
-        for name in targets:
-            if name == "mock":
-                results["mock"] = {
-                    "configured_model": "mock",
-                    "model_available": True,
-                    "models": [{"id": "mock", "note": "Local deterministic mock agent"}],
-                }
-                continue
-            pcfg = config["providers"][name]
-            try:
-                all_models = fetch_provider_models(name, pcfg, args.timeout)
-                available_ids = [m["id"] for m in all_models]
-                configured = pcfg["model"]
-                matched_model = next((m for m in all_models if m["id"] == configured), None)
-                model_available = matched_model is not None
-                unsupported_reason: str | None = None
-                if (
-                    args.check
-                    and name == "gemini"
-                    and matched_model is not None
-                    and matched_model.get("methods")
-                    and "generateContent" not in matched_model["methods"]
-                ):
-                    model_available = False
-                    supported = ", ".join(str(x) for x in matched_model["methods"])
-                    unsupported_reason = (
-                        f"model does not support generateContent (supported: {supported})"
-                    )
-                filtered_models = (
-                    [m for m in all_models if filter_lower in m["id"].lower()]
-                    if filter_lower
-                    else all_models
-                )
-                entry: dict[str, Any] = {
-                    "configured_model": configured,
-                    "model_available": model_available,
-                    "total_available": len(all_models),
-                    "models": filtered_models,
-                }
-                if args.check and not model_available:
-                    has_error = True
-                    if unsupported_reason:
-                        entry["reason"] = unsupported_reason
-                    else:
-                        entry["suggestions"] = _suggest_alternatives(configured, available_ids)
-                results[name] = entry
-            except Exception as exc:  # noqa: BLE001
-                has_error = True
-                results[name] = {
-                    "configured_model": pcfg["model"],
-                    "model_available": False,
-                    "error": str(exc),
-                }
+        results, has_error = query_targets(
+            targets,
+            config,
+            timeout=args.timeout,
+            filter_text=args.filter,
+            check_mode=args.check,
+        )
 
     if args.json:
-        sanitized_providers = {
-            name: {
-                "model": pcfg["model"],
-                "base_url": pcfg["base_url"],
-                "api_key_configured": bool(pcfg["api_key"]),
-                "api_key_masked": _mask_secret(pcfg["api_key"]),
-            }
-            for name, pcfg in config["providers"].items()
-        }
-        output: dict[str, Any] = {
-            "env_file": config["env_file"],
-            "active_provider": config["active_provider"],
-            "fallback_provider": config.get("fallback_provider"),
-            "providers": sanitized_providers,
-            "models": results,
-        }
-        if args.check:
-            output["check_passed"] = not has_error
-        print(json.dumps(output, indent=2, ensure_ascii=False))
+        render_json(config, results, check_mode=args.check, has_error=has_error)
         return 1 if has_error else 0
 
     _print_config_summary(config)
@@ -481,59 +579,21 @@ def main() -> int:
             print(
                 _color(
                     "\n[ERROR]   No provider API keys are configured; model check failed.",
-                    "31",
+                    ANSI_RED,
                 )
             )
             return 1
         print(
             _color(
-                "\nNo provider API keys are configured; nothing to query.", "33"
+                "\nNo provider API keys are configured; nothing to query.", ANSI_YELLOW
             )
         )
         return 0
 
     if args.check:
-        print(_color("\n=== Model Availability Check ===", "36"))
-        for name in targets:
-            entry = results[name]
-            configured = entry["configured_model"]
-            if "error" in entry:
-                print(_color(f"[ERROR]   {name}: {configured} -> {entry['error']}", "31"))
-            elif entry.get("model_available"):
-                total = entry.get("total_available", len(entry.get("models", [])))
-                print(_color(f"[OK]      {name}: {configured} (found among {total} models)", "32"))
-            elif entry.get("reason"):
-                print(_color(f"[MISSING] {name}: {configured} -> {entry['reason']}", "31"))
-            else:
-                suggestions = entry.get("suggestions") or []
-                hint = f" | suggestions: {', '.join(suggestions)}" if suggestions else ""
-                print(_color(f"[MISSING] {name}: {configured} not found in provider model list{hint}", "31"))
-        return 1 if has_error else 0
-
-    for name in targets:
-        entry = results[name]
-        print(_color(f"\n=== Available Models: {name} ===", "36"))
-        if "error" in entry:
-            print(_color(f"Error: {entry['error']}", "31"))
-            continue
-
-        models = entry["models"]
-        configured = entry["configured_model"]
-        print(f"Total: {len(models)} (configured: {configured})")
-        for m in models:
-            model_id = m["id"]
-            is_configured = model_id == configured
-            prefix = _color("* ", "32") if is_configured else "  "
-            extras = []
-            if m.get("display_name") and m["display_name"] != model_id:
-                extras.append(m["display_name"])
-            if m.get("owned_by"):
-                extras.append(f"owner={m['owned_by']}")
-            if is_configured:
-                extras.append("configured")
-            suffix = f" ({', '.join(extras)})" if extras else ""
-            print(f"{prefix}{model_id}{suffix}")
-
+        render_check(targets, results)
+    else:
+        render_table(targets, results)
     return 1 if has_error else 0
 
 

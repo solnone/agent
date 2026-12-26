@@ -12,10 +12,10 @@ use uuid::Uuid;
 use workflows::WorkflowStatusSnapshot;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ResultExt as _},
     handlers::common::{
-        APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, ORDER_READ_ROLES, load_case,
-        paginate_params,
+        APPROVAL_QUEUE_ROLES, ORDER_READ_ROLES, load_case, paginate_params,
+        parse_optional_from_str, trim_non_empty,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -166,7 +166,7 @@ pub async fn get_workflow_status(
         .workflow_dispatcher
         .query_status(&workflow_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        .map_api_err(&trace_id)?
         .ok_or_else(|| {
             ApiError::not_found(format!("workflow '{workflow_id}' not found"))
                 .with_trace_id(&trace_id)
@@ -195,32 +195,21 @@ pub async fn list_cases(
 ) -> Result<Json<Vec<RefundCaseDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let status = crate::handlers::common::parse_optional_from_str::<RefundCaseStatus>(
-        query.status.as_deref(),
-        "status",
-        &trace_id,
-    )?;
+    let status =
+        parse_optional_from_str::<RefundCaseStatus>(query.status.as_deref(), "status", &trace_id)?;
 
-    let (limit, offset) = paginate_params(
-        query.limit,
-        query.offset,
-        DEFAULT_LIST_LIMIT,
-        MAX_LIST_LIMIT,
-    );
+    let (limit, offset) = paginate_params(query.limit, query.offset);
 
     let cases = state
         .cases
         .list_filtered(CaseListFilter {
             status,
-            customer_line_id: crate::handlers::common::trim_non_empty(
-                query.customer_line_id.as_deref(),
-            )
-            .map(str::to_owned),
+            customer_line_id: trim_non_empty(query.customer_line_id.as_deref()).map(str::to_owned),
             limit,
             offset,
         })
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(cases.into_iter().map(RefundCaseDto::from).collect()))
 }
@@ -250,7 +239,7 @@ pub async fn list_case_transactions(
         .refund_txs
         .list_by_case(case_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     Ok(Json(
         txs.into_iter().map(RefundTransactionDto::from).collect(),

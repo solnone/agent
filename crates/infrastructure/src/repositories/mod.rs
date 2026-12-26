@@ -1,13 +1,13 @@
 //! `SeaORM` repository implementations for domain persistence ports.
 
-pub mod approval_repo;
-pub mod case_attachment_repo;
-pub mod notification_outbox_repo;
-pub mod order_repo;
-pub mod refund_case_repo;
-pub mod refund_tx_repo;
-pub mod settlement_repo;
-pub mod user_repo;
+mod approval_repo;
+mod case_attachment_repo;
+mod notification_outbox_repo;
+mod order_repo;
+mod refund_case_repo;
+mod refund_tx_repo;
+mod settlement_repo;
+mod user_repo;
 
 pub use approval_repo::PgApprovalTaskRepository;
 pub use case_attachment_repo::PgCaseAttachmentRepository;

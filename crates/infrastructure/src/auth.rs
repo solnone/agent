@@ -186,13 +186,13 @@ impl JwtService {
         previous_keys: Vec<(String, SecretString)>,
     ) -> Result<Self, DomainError> {
         let primary_kid = primary_kid.into();
-        validate_jwt_key(primary_kid.trim(), &primary_secret)?;
         let (primary_kid, normalized_previous) = crate::internal::normalize_rotated_keys(
             &primary_kid,
             previous_keys,
             validate_jwt_key,
             |dup| DomainError::Validation(format!("duplicate jwt key id '{dup}'")),
         )?;
+        validate_jwt_key(&primary_kid, &primary_secret)?;
 
         let mut validation = Validation::new(Algorithm::HS256);
         validation.validate_exp = true;
@@ -216,11 +216,6 @@ impl JwtService {
         ttl_secs: u64,
     ) -> Result<String, DomainError> {
         self.issue_token_with_version(user_id, email, role, 1, ttl_secs)
-    }
-
-    /// Issues a signed HS256 JWT token binding the caller's current [`User::token_version`].
-    pub fn issue_token_for_user(&self, user: &User, ttl_secs: u64) -> Result<String, DomainError> {
-        self.issue_token_for_user_with_mfa(user, ttl_secs, false, false)
     }
 
     /// Issues a signed HS256 JWT token binding `token_version`, `mfa_verified`, and

@@ -198,7 +198,7 @@ pub fn compute_entry_hash(input: &AuditHashInput<'_>) -> Result<String, DomainEr
 ///
 /// For `shard_id == 0`, the preimage is byte-for-byte identical to the legacy unsharded format;
 /// for `shard_id != 0`, `shard_id` is included in the hash to prevent cross-shard tampering.
-pub fn compute_entry_hash_for_shard(
+fn compute_entry_hash_for_shard(
     input: &AuditHashInput<'_>,
     shard_id: i16,
 ) -> Result<String, DomainError> {

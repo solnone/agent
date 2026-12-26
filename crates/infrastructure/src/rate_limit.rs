@@ -197,20 +197,9 @@ impl RateLimitStore for InMemoryRateLimitStore {
         let mut guard = self.buckets.lock().map_err(|err| {
             DomainError::Infrastructure(format!("rate-limit mutex poisoned: {err}"))
         })?;
-        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX).max(1);
-        let mut expired: Vec<(String, DateTime<Utc>)> = guard
-            .iter()
-            .filter(|(_, b)| b.window_expires_at <= now)
-            .map(|(k, b)| (k.clone(), b.window_expires_at))
-            .collect();
-        expired.sort_by_key(|(_, exp)| *exp);
-
-        let mut removed = 0_u64;
-        for (key, _) in expired.into_iter().take(max_remove) {
-            if guard.remove(&key).is_some() {
-                removed += 1;
-            }
-        }
+        let removed = crate::internal::purge_expired_map(&mut guard, batch_limit, |_, b| {
+            (b.window_expires_at <= now).then_some(b.window_expires_at)
+        });
         Ok(removed)
     }
 }

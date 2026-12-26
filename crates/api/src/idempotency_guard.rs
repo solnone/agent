@@ -11,7 +11,7 @@ use domain::{IdempotencyBeginResult, IdempotencyStore};
 use infrastructure::{canonicalize_json, sha256_hex};
 use serde::Serialize;
 
-use crate::error::ApiError;
+use crate::error::{ApiError, ResultExt as _};
 
 pub(crate) const DEFAULT_IN_PROGRESS_LEASE_SECS: i64 = 60;
 pub(crate) const DEFAULT_COMPLETED_TTL_SECS: i64 = 86_400;
@@ -37,17 +37,16 @@ pub fn extract_required_idempotency_key(
 }
 
 /// Computes a key-order-invariant SHA-256 fingerprint for a serializable request payload.
-pub fn canonical_request_hash<T: Serialize>(value: &T, trace_id: &str) -> Result<String, ApiError> {
+fn canonical_request_hash<T: Serialize>(value: &T, trace_id: &str) -> Result<String, ApiError> {
     let json_val = serde_json::to_value(value).map_err(|err| {
         ApiError::bad_request(format!("failed to serialize request: {err}")).with_trace_id(trace_id)
     })?;
-    let canonical =
-        canonicalize_json(&json_val).map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let canonical = canonicalize_json(&json_val).map_api_err(trace_id)?;
     Ok(sha256_hex(canonical.as_bytes()))
 }
 
 /// Reconstructs an HTTP response from a cached idempotency record.
-pub fn replay_response(response_status: i16, response_body: serde_json::Value) -> Response {
+fn replay_response(response_status: i16, response_body: serde_json::Value) -> Response {
     let status = StatusCode::from_u16(u16::try_from(response_status).unwrap_or(200))
         .unwrap_or(StatusCode::OK);
     (status, Json(response_body)).into_response()
@@ -77,7 +76,7 @@ where
     let lease_token = match store
         .begin(scope, key, &req_hash, DEFAULT_IN_PROGRESS_LEASE_SECS)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+        .map_api_err(trace_id)?
     {
         IdempotencyBeginResult::Replay {
             response_status,

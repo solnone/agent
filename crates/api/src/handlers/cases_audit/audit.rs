@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ResultExt as _},
     handlers::common::AUDIT_READ_ROLES,
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -213,7 +213,7 @@ pub async fn verify_audit_logs(
             state.audit_hmac_key.as_ref(),
         )
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?,
+        .map_api_err(&trace_id)?,
         None => verify_audit_log_window_with_key(
             state.audit_logs.as_ref(),
             after_id,
@@ -222,7 +222,7 @@ pub async fn verify_audit_logs(
             state.audit_hmac_key.as_ref(),
         )
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?,
+        .map_api_err(&trace_id)?,
     };
 
     Ok(Json(AuditVerifyResponse {

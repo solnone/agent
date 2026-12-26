@@ -130,31 +130,14 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
 
         let existing = model_to_domain(existing_model)?;
         let validated = existing.status.transition_to(status)?;
-        let next_attempts = if increment_attempt {
-            existing.attempt_count.saturating_add(1)
-        } else {
-            existing.attempt_count
-        };
-
-        let mut active = refund_transactions::ActiveModel {
-            id: Set(id),
-            status: Set(validated.as_str().to_owned()),
-            attempt_count: Set(next_attempts),
-            updated_at: Set(Utc::now().fixed_offset()),
-            ..Default::default()
-        };
-
-        if let Some(tx_id) = provider_tx_id {
-            active.provider_tx_id = Set(Some(tx_id));
-        }
-        if let Some(reason) = failure_reason {
-            active.failure_reason = Set(Some(reason));
-        } else if validated.clears_failure_reason() {
-            active.failure_reason = Set(None);
-        }
-        if let Some(ts) = reconciled_at {
-            active.last_reconciled_at = Set(Some(ts.fixed_offset()));
-        }
+        let active = build_tx_status_active_model(
+            &existing,
+            validated,
+            increment_attempt,
+            provider_tx_id,
+            failure_reason,
+            reconciled_at,
+        );
 
         let updated = active.update(&tx).await.map_err(|err| {
             DomainError::Infrastructure(format!("refund tx update failed: {err}"))
@@ -166,6 +149,40 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
 
         model_to_domain(updated)
     }
+}
+
+pub(super) fn build_tx_status_active_model(
+    existing: &RefundTransaction,
+    next_status: RefundTxStatus,
+    increment_attempt: bool,
+    provider_tx_id: Option<String>,
+    failure_reason: Option<String>,
+    reconciled_at: Option<DateTime<Utc>>,
+) -> refund_transactions::ActiveModel {
+    let next_attempts = if increment_attempt {
+        existing.attempt_count.saturating_add(1)
+    } else {
+        existing.attempt_count
+    };
+    let mut active = refund_transactions::ActiveModel {
+        id: Set(existing.id),
+        status: Set(next_status.as_str().to_owned()),
+        attempt_count: Set(next_attempts),
+        updated_at: Set(Utc::now().fixed_offset()),
+        ..Default::default()
+    };
+    if let Some(tx_id) = provider_tx_id {
+        active.provider_tx_id = Set(Some(tx_id));
+    }
+    if let Some(reason) = failure_reason {
+        active.failure_reason = Set(Some(reason));
+    } else if next_status.clears_failure_reason() {
+        active.failure_reason = Set(None);
+    }
+    if let Some(ts) = reconciled_at {
+        active.last_reconciled_at = Set(Some(ts.fixed_offset()));
+    }
+    active
 }
 
 pub(crate) fn model_to_domain(

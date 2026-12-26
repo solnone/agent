@@ -7,15 +7,15 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::{
-    error::{ApiError, ErrorEnvelope},
-    handlers::common::append_audit_logged,
+    error::{ApiError, ErrorEnvelope, ResultExt as _},
+    handlers::common::{append_audit_logged, trim_non_empty},
     middleware::TraceId,
     state::AppState,
 };
 
 use super::{
     IngestedEvent, LineWebhookResponse,
-    idempotency::{run_webhook_idempotent, trim_non_empty},
+    idempotency::run_webhook_idempotent,
     image::{ImageEventInput, ingest_line_image_event},
 };
 
@@ -190,7 +190,7 @@ async fn dispatch_line_message_event(
             ingest_line_image_event(
                 state,
                 trace_id,
-                &ImageEventInput {
+                ImageEventInput {
                     event_id: webhook_event_id,
                     customer_line_id,
                     message_id,
@@ -218,7 +218,7 @@ async fn ingest_line_follow_event(
         trace_id,
         event_id,
         &fingerprint,
-        Some(customer_line_id),
+        customer_line_id,
         true,
         || async {
             state
@@ -234,7 +234,7 @@ async fn ingest_line_follow_event(
                     payload_json: json!({ "event_id": event_id }),
                 })
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+                .map_api_err(trace_id)?;
 
             Ok((
                 IngestedEvent::Processed {
@@ -263,7 +263,7 @@ pub(super) async fn ingest_line_text_event(
         trace_id,
         event_id,
         &fingerprint,
-        Some(customer_line_id),
+        customer_line_id,
         require_completion,
         || async {
             let dispatched_workflow_id = super::idempotency::with_customer_session_workflow(
@@ -282,7 +282,7 @@ pub(super) async fn ingest_line_text_event(
                             reply_token,
                         )
                         .await
-                        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+                        .map_api_err(trace_id)
                 },
             )
             .await?;

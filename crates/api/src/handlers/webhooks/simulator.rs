@@ -6,23 +6,23 @@ use domain::DownloadedLineContent;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError, handlers::common::require_non_empty, middleware::TraceId,
-    rate_limiters::RateLimitError, state::AppState,
+    error::ApiError,
+    handlers::common::{require_non_empty, trim_non_empty},
+    middleware::TraceId,
+    rate_limiters::RateLimitError,
+    session_router::default_workflow_id,
+    state::AppState,
 };
 
 use super::{
     IngestedEvent, LineSimulatorImageRequest, LineSimulatorImageResponse, LineSimulatorRequest,
     LineSimulatorResponse,
-    idempotency::default_workflow_id,
     image::{ImageEventInput, ingest_line_image_event},
     line::ingest_line_text_event,
 };
 
 fn resolve_sim_id(provided: Option<&str>, prefix: &str) -> String {
-    provided
-        .map(str::trim)
-        .filter(|id| !id.is_empty())
-        .map_or_else(|| format!("{prefix}-{}", Uuid::new_v4()), str::to_owned)
+    trim_non_empty(provided).map_or_else(|| format!("{prefix}-{}", Uuid::new_v4()), str::to_owned)
 }
 
 fn map_ingested_to_outcome(
@@ -119,7 +119,7 @@ pub async fn line_simulator_send_image(
     let ingested = ingest_line_image_event(
         &state,
         &trace_id,
-        &ImageEventInput {
+        ImageEventInput {
             event_id: &event_id,
             customer_line_id,
             message_id: &message_id,

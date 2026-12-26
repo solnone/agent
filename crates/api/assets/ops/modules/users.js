@@ -4,6 +4,7 @@ import {
   bindPagerControls,
   createPagerState,
   loadPaginatedTable,
+  renderEmptyRow,
   resetPager,
 } from "./pagination.js";
 import {
@@ -21,10 +22,7 @@ export function initUsersPagination() {
 
 export function resetUsersView() {
   resetPager("users", usersPager);
-  const tbody = document.getElementById("userRows");
-  if (tbody) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
-  }
+  renderEmptyRow(document.getElementById("userRows"), 6, "請以 ADMIN 角色登入後載入");
 }
 
 export async function loadUsers() {
@@ -146,11 +144,10 @@ function getResetPasswordElements() {
 }
 
 function clearResetPasswordDialogState() {
-  const { dialog, inputEl, errorEl } = getResetPasswordElements();
+  const { inputEl, errorEl } = getResetPasswordElements();
   pendingResetUserId = "";
   if (inputEl) inputEl.value = "";
   if (errorEl) errorEl.textContent = "";
-  if (dialog) dialog.returnValue = "";
 }
 
 export function initResetPasswordDialog() {
@@ -193,9 +190,10 @@ export function initResetPasswordDialog() {
 
 export function closeResetPasswordDialog() {
   const { dialog } = getResetPasswordElements();
-  clearResetPasswordDialogState();
   if (dialog && dialog.open) {
     dialog.close("cancel");
+  } else {
+    clearResetPasswordDialogState();
   }
 }
 

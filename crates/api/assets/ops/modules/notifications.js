@@ -3,6 +3,7 @@ import {
   bindPagerControls,
   createPagerState,
   loadPaginatedTable,
+  renderEmptyRow,
   resetPager,
 } from "./pagination.js";
 import {
@@ -16,7 +17,7 @@ const notificationsPager = createPagerState();
 let currentPageNotifications = [];
 let batchRetrying = false;
 
-function statusBadge(status) {
+export function statusBadge(status) {
   const upper = String(status || "UNKNOWN").toUpperCase();
   let cls = "badge";
   if (upper === "DEAD_LETTER") {
@@ -29,8 +30,15 @@ function statusBadge(status) {
   return `<span class="${cls}">${escapeHtml(upper)}</span>`;
 }
 
-function isRetryableStatus(status) {
+export function isRetryableStatus(status) {
   return status === "DEAD_LETTER" || status === "PENDING";
+}
+
+function postNotificationRetry(notificationId) {
+  return fetchJson(`/api/v1/notifications/${encodeURIComponent(notificationId)}/retry`, {
+    method: "POST",
+    headers: authHeaders(),
+  });
 }
 
 function updateBatchRetryButton() {
@@ -62,10 +70,7 @@ export function resetNotificationsView() {
   currentPageNotifications = [];
   batchRetrying = false;
   resetPager("notifications", notificationsPager);
-  const tbody = document.getElementById("notificationRows");
-  if (tbody) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">請先登入後查詢通知佇列</td></tr>';
-  }
+  renderEmptyRow(document.getElementById("notificationRows"), 6, "請先登入後查詢通知佇列");
   updateBatchRetryButton();
 }
 
@@ -108,7 +113,7 @@ export async function loadNotifications() {
             : "";
           const retryBtn =
             allowRetry && isRetryableStatus(n.status)
-              ? `<button type="button" class="info" data-action="retry-queue-notification" data-notification-id="${id}" data-case-id="${caseId}">重送通知</button>`
+              ? `<button type="button" class="info" data-action="retry-queue-notification" data-notification-id="${id}">重送通知</button>`
               : "";
           const msgSnippet = String(n.message || "").slice(0, 60);
           const timeLabel = n.sent_at
@@ -146,13 +151,7 @@ export async function retrySingleNotification(notificationId, onSuccess = null) 
     out("權限不足，無法手動重送通知");
     return false;
   }
-  const { ok, data } = await fetchJson(
-    `/api/v1/notifications/${encodeURIComponent(notificationId)}/retry`,
-    {
-      method: "POST",
-      headers: authHeaders(),
-    }
-  );
+  const { ok, data } = await postNotificationRetry(notificationId);
   out(data);
   if (ok) {
     await loadNotifications();
@@ -184,13 +183,7 @@ export async function batchRetryVisibleNotifications() {
   try {
     for (const item of targets) {
       if (!getJwtToken()) break;
-      const { ok, status, data } = await fetchJson(
-        `/api/v1/notifications/${encodeURIComponent(item.id)}/retry`,
-        {
-          method: "POST",
-          headers: authHeaders(),
-        }
-      );
+      const { ok, status, data } = await postNotificationRetry(item.id);
       if (ok) {
         succeeded += 1;
       } else {

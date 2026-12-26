@@ -93,7 +93,7 @@ pub struct EvalCaseRepos {
 }
 
 /// Seeds isolated in-memory repositories for `case`.
-pub async fn seed_eval_case_repos(case: &EvalCase) -> Result<EvalCaseRepos, String> {
+async fn seed_eval_case_repos(case: &EvalCase) -> Result<EvalCaseRepos, String> {
     let orders = Arc::new(InMemoryOrderRepository::new());
     let cases = Arc::new(InMemoryRefundCaseRepository::new());
     let audit_logs = Arc::new(InMemoryAuditLogRepository::new());
@@ -126,7 +126,7 @@ pub async fn seed_eval_case_repos(case: &EvalCase) -> Result<EvalCaseRepos, Stri
 }
 
 /// Evaluates a single [`EvalCase`] against an already-constructed [`RefundAgent`].
-pub async fn evaluate_case(agent: &dyn RefundAgent, case: &EvalCase) -> EvalCaseResult {
+async fn evaluate_case(agent: &dyn RefundAgent, case: &EvalCase) -> EvalCaseResult {
     let input = AgentAnalysisInput {
         customer_line_id: case.customer_line_id.clone(),
         trace_id: format!("eval-{}", case.id),

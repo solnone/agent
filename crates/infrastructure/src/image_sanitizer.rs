@@ -294,7 +294,6 @@ fn sanitize_webp(bytes: &[u8]) -> Result<SanitizedImage, DomainError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

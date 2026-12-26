@@ -387,26 +387,14 @@ async fn update_tx_in_tx(
     next_status: RefundTxStatus,
     cmd: &TransitionRefundTxCommand,
 ) -> Result<domain::RefundTransaction, DomainError> {
-    let attempt_count = if cmd.increment_attempt {
-        current.attempt_count.saturating_add(1)
-    } else {
-        current.attempt_count
-    };
-    let mut active = refund_transactions::ActiveModel {
-        id: Set(current.id),
-        status: Set(next_status.as_str().to_owned()),
-        attempt_count: Set(attempt_count),
-        updated_at: Set(Utc::now().fixed_offset()),
-        ..Default::default()
-    };
-    if let Some(reason) = &cmd.failure_reason {
-        active.failure_reason = Set(Some(reason.clone()));
-    } else if next_status.clears_failure_reason() {
-        active.failure_reason = Set(None);
-    }
-    if let Some(ts) = cmd.reconciled_at {
-        active.last_reconciled_at = Set(Some(ts.fixed_offset()));
-    }
+    let active = refund_tx_repo::build_tx_status_active_model(
+        current,
+        next_status,
+        cmd.increment_attempt,
+        None,
+        cmd.failure_reason.clone(),
+        cmd.reconciled_at,
+    );
     let updated = active
         .update(db_tx)
         .await
@@ -452,14 +440,7 @@ async fn persist_order_refund_in_tx(
     domain_order: &Order,
     refund_amount: domain::Money,
 ) -> Result<Order, DomainError> {
-    let (new_refunded, next_status) = domain_order.apply_refund(refund_amount)?;
-    let active = orders::ActiveModel {
-        id: Set(domain_order.id),
-        refunded_minor: Set(new_refunded.minor()),
-        status: Set(next_status.as_str().to_owned()),
-        updated_at: Set(Utc::now().fixed_offset()),
-        ..Default::default()
-    };
+    let active = order_repo::build_order_refund_active_model(domain_order, refund_amount)?;
     let updated = active
         .update(db_tx)
         .await

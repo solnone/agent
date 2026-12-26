@@ -23,3 +23,20 @@ pub async fn shutdown_signal() {
         tracing::error!(error = %err, "failed to listen for shutdown signal");
     }
 }
+
+/// Awaits an optional background task up to `timeout`, logging a warning if it does not finish.
+pub async fn await_shutdown_task(
+    name: &'static str,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    timeout: std::time::Duration,
+) {
+    if let Some(handle) = handle
+        && tokio::time::timeout(timeout, handle).await.is_err()
+    {
+        tracing::warn!(
+            task = name,
+            timeout_secs = timeout.as_secs(),
+            "background task did not shut down within timeout"
+        );
+    }
+}

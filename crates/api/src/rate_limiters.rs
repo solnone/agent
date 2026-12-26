@@ -123,6 +123,46 @@ impl FixedWindowLimiter {
     }
 }
 
+macro_rules! impl_fixed_window_limiter_ctors {
+    ($name:ident, $default_max:expr, $default_window_secs:expr) => {
+        impl Default for $name {
+            fn default() -> Self {
+                Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
+            }
+        }
+
+        impl $name {
+            /// Creates an in-memory limiter allowing `max_requests` per `window`.
+            pub fn new(max_requests: u32, window: Duration) -> Self {
+                Self::with_store(
+                    Arc::new(InMemoryRateLimitStore::new()),
+                    max_requests,
+                    window,
+                )
+            }
+
+            /// Creates a limiter backed by a shared [`RateLimitStore`] using default limits.
+            pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
+                Self::with_store(
+                    store,
+                    $default_max,
+                    Duration::from_secs($default_window_secs),
+                )
+            }
+
+            fn with_store(
+                store: Arc<dyn RateLimitStore>,
+                max_requests: u32,
+                window: Duration,
+            ) -> Self {
+                Self {
+                    inner: FixedWindowLimiter::new(store, max_requests, window),
+                }
+            }
+        }
+    };
+}
+
 /// Pluggable fixed-window rate limiter protecting login endpoints against brute-force attempts.
 ///
 /// Uses `InMemoryRateLimitStore` in tests and `PgRateLimitStore` in multi-replica production.
@@ -131,38 +171,13 @@ pub struct LoginRateLimiter {
     inner: FixedWindowLimiter,
 }
 
-impl Default for LoginRateLimiter {
-    fn default() -> Self {
-        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
-    }
-}
+impl_fixed_window_limiter_ctors!(
+    LoginRateLimiter,
+    DEFAULT_LOGIN_MAX_ATTEMPTS,
+    DEFAULT_LOGIN_WINDOW_SECS
+);
 
 impl LoginRateLimiter {
-    /// Creates an in-memory [`LoginRateLimiter`] allowing `max_attempts` per `window`.
-    pub fn new(max_attempts: u32, window: Duration) -> Self {
-        Self::with_store(
-            Arc::new(InMemoryRateLimitStore::new()),
-            max_attempts,
-            window,
-        )
-    }
-
-    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`] using default limits.
-    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
-        Self::with_store(
-            store,
-            DEFAULT_LOGIN_MAX_ATTEMPTS,
-            Duration::from_secs(DEFAULT_LOGIN_WINDOW_SECS),
-        )
-    }
-
-    /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`].
-    pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
-        Self {
-            inner: FixedWindowLimiter::new(store, max_attempts, window),
-        }
-    }
-
     /// Records an attempt for `key`; returns [`RateLimitError`] when limited or store fails.
     #[cfg(test)]
     pub async fn check_and_record(&self, key: &str) -> Result<(), RateLimitError> {
@@ -208,34 +223,13 @@ pub struct CustomerWebhookRateLimiter {
     inner: FixedWindowLimiter,
 }
 
-impl Default for CustomerWebhookRateLimiter {
-    fn default() -> Self {
-        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
-    }
-}
+impl_fixed_window_limiter_ctors!(
+    CustomerWebhookRateLimiter,
+    DEFAULT_WEBHOOK_MAX_EVENTS,
+    DEFAULT_WEBHOOK_WINDOW_SECS
+);
 
 impl CustomerWebhookRateLimiter {
-    /// Creates an in-memory [`CustomerWebhookRateLimiter`] allowing `max_events` per `window`.
-    pub fn new(max_events: u32, window: Duration) -> Self {
-        Self::with_store(Arc::new(InMemoryRateLimitStore::new()), max_events, window)
-    }
-
-    /// Creates a [`CustomerWebhookRateLimiter`] backed by a shared [`RateLimitStore`] using defaults.
-    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
-        Self::with_store(
-            store,
-            DEFAULT_WEBHOOK_MAX_EVENTS,
-            Duration::from_secs(DEFAULT_WEBHOOK_WINDOW_SECS),
-        )
-    }
-
-    /// Creates a [`CustomerWebhookRateLimiter`] backed by a shared [`RateLimitStore`].
-    pub fn with_store(store: Arc<dyn RateLimitStore>, max_events: u32, window: Duration) -> Self {
-        Self {
-            inner: FixedWindowLimiter::new(store, max_events, window),
-        }
-    }
-
     /// Checks and records one inbound message event for `customer_line_id`.
     pub async fn check_and_record_customer(
         &self,
@@ -254,38 +248,13 @@ pub struct MfaRateLimiter {
     inner: FixedWindowLimiter,
 }
 
-impl Default for MfaRateLimiter {
-    fn default() -> Self {
-        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
-    }
-}
+impl_fixed_window_limiter_ctors!(
+    MfaRateLimiter,
+    DEFAULT_MFA_MAX_ATTEMPTS,
+    DEFAULT_MFA_WINDOW_SECS
+);
 
 impl MfaRateLimiter {
-    /// Creates an in-memory [`MfaRateLimiter`] allowing `max_attempts` per `window`.
-    pub fn new(max_attempts: u32, window: Duration) -> Self {
-        Self::with_store(
-            Arc::new(InMemoryRateLimitStore::new()),
-            max_attempts,
-            window,
-        )
-    }
-
-    /// Creates an [`MfaRateLimiter`] backed by a shared [`RateLimitStore`] using default limits.
-    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
-        Self::with_store(
-            store,
-            DEFAULT_MFA_MAX_ATTEMPTS,
-            Duration::from_secs(DEFAULT_MFA_WINDOW_SECS),
-        )
-    }
-
-    /// Creates an [`MfaRateLimiter`] backed by a shared [`RateLimitStore`].
-    pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
-        Self {
-            inner: FixedWindowLimiter::new(store, max_attempts, window),
-        }
-    }
-
     /// Applies composite rate limiting on `user_id` (`max_attempts`) and `client_ip`
     /// (`3 * max_attempts`) without incrementing any bucket when a request is rejected.
     pub async fn check_and_record_mfa(

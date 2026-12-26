@@ -205,6 +205,9 @@ export async function openMfaDialog() {
 
 export function closeMfaDialog() {
   const { dialog } = getMfaElements();
-  resetMfaForms();
-  if (dialog?.open) dialog.close("cancel");
+  if (dialog?.open) {
+    dialog.close("cancel");
+  } else {
+    resetMfaForms();
+  }
 }

@@ -36,10 +36,9 @@ use crate::{
     },
     middleware::{record_http_metrics, request_timeout, trace_and_security_headers},
     openapi::ApiDoc,
+    state::AppState,
 };
 
-pub use handlers::health::HealthResponse;
-pub use state::AppState;
 #[cfg(any(test, feature = "test-support"))]
 pub use state::InMemoryTestContext;
 pub use workflow_port::{
@@ -86,6 +85,16 @@ pub fn build_router(state: AppState) -> Router {
         if !state.enable_line_simulator {
             openapi.paths.paths.remove("/dev/line-simulator/send");
             openapi.paths.paths.remove("/dev/line-simulator/send-image");
+            if let Some(components) = openapi.components.as_mut() {
+                for schema in [
+                    "LineSimulatorRequest",
+                    "LineSimulatorResponse",
+                    "LineSimulatorImageRequest",
+                    "LineSimulatorImageResponse",
+                ] {
+                    components.schemas.remove(schema);
+                }
+            }
         }
         router = router.merge(SwaggerUi::new("/swagger-ui").url("/api-docs/openapi.json", openapi));
     }
@@ -275,7 +284,7 @@ mod tests {
         let body_bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
-        let parsed: HealthResponse = serde_json::from_slice(&body_bytes).unwrap();
+        let parsed: handlers::health::HealthResponse = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(parsed.status, "ok");
         assert_eq!(parsed.service, "refund-api");
     }

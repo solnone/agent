@@ -21,7 +21,7 @@ use crate::{
             verify_and_consume_user_totp,
         },
     },
-    middleware::{AuthenticatedUser, ClientIp, TraceId},
+    middleware::{AuthenticatedOperator, ClientIp, TraceId},
     state::AppState,
 };
 
@@ -89,21 +89,6 @@ impl fmt::Debug for MfaDisableRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MfaToggleResponse {
     pub mfa_enabled: bool,
-}
-
-async fn load_current_user(
-    state: &AppState,
-    user_id: uuid::Uuid,
-    trace_id: &str,
-) -> Result<domain::User, ApiError> {
-    state
-        .users
-        .find_by_id(user_id)
-        .await
-        .map_api_err(trace_id)?
-        .ok_or_else(|| {
-            ApiError::unauthorized("authenticated user no longer exists").with_trace_id(trace_id)
-        })
 }
 
 async fn enforce_mfa_rate_limit(
@@ -184,10 +169,8 @@ fn invalid_mfa_credentials_error(trace_id: &str) -> ApiError {
 )]
 pub async fn mfa_status(
     State(state): State<AppState>,
-    AuthenticatedUser(claims): AuthenticatedUser,
-    TraceId(trace_id): TraceId,
+    AuthenticatedOperator { user, .. }: AuthenticatedOperator,
 ) -> Result<Json<MfaStatusResponse>, ApiError> {
-    let user = load_current_user(&state, claims.sub, &trace_id).await?;
     let mfa_setup_required = state.is_mfa_setup_required(&user);
     Ok(Json(MfaStatusResponse {
         mfa_enabled: user.mfa_enabled,
@@ -209,7 +192,7 @@ pub async fn mfa_status(
 )]
 pub async fn mfa_enroll(
     State(state): State<AppState>,
-    AuthenticatedUser(claims): AuthenticatedUser,
+    AuthenticatedOperator { claims, .. }: AuthenticatedOperator,
     TraceId(trace_id): TraceId,
 ) -> Result<Json<MfaEnrollResponse>, ApiError> {
     let secret = generate_totp_secret();
@@ -257,25 +240,19 @@ pub async fn mfa_enroll(
 )]
 pub async fn mfa_verify(
     State(state): State<AppState>,
-    AuthenticatedUser(claims): AuthenticatedUser,
+    AuthenticatedOperator { claims, user }: AuthenticatedOperator,
     TraceId(trace_id): TraceId,
     ClientIp(client_ip): ClientIp,
     Json(req): Json<MfaVerifyRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
     enforce_mfa_rate_limit(&state, &client_ip, claims.sub, "verify", &trace_id).await?;
-    let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if user.mfa_enabled {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "CONFLICT",
-            "MFA is already enabled for this account",
-        )
-        .with_trace_id(&trace_id));
+        return Err(
+            ApiError::conflict("MFA is already enabled for this account").with_trace_id(&trace_id),
+        );
     }
     if user.mfa_totp_secret_enc.is_none() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "CONFLICT",
+        return Err(ApiError::conflict(
             "MFA enrollment has not been started; call /api/v1/auth/mfa/enroll first",
         )
         .with_trace_id(&trace_id));
@@ -336,21 +313,15 @@ pub async fn mfa_verify(
 )]
 pub async fn mfa_disable(
     State(state): State<AppState>,
-    AuthenticatedUser(claims): AuthenticatedUser,
+    AuthenticatedOperator { claims, user }: AuthenticatedOperator,
     TraceId(trace_id): TraceId,
     ClientIp(client_ip): ClientIp,
     Json(req): Json<MfaDisableRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
     enforce_mfa_rate_limit(&state, &client_ip, claims.sub, "disable", &trace_id).await?;
     validate_password_max_len(&req.password, &trace_id)?;
-    let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if !user.mfa_enabled {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "CONFLICT",
-            "MFA is not currently enabled",
-        )
-        .with_trace_id(&trace_id));
+        return Err(ApiError::conflict("MFA is not currently enabled").with_trace_id(&trace_id));
     }
     let valid_pw = verify_password_guarded(
         SecretString::from(req.password),
@@ -358,20 +329,12 @@ pub async fn mfa_disable(
         &trace_id,
     )
     .await?;
-    if !valid_pw {
-        record_mfa_failure(
-            &state,
-            &trace_id,
-            &user,
-            "disable",
-            "invalid_credentials",
-            &client_ip,
-            "USER_MFA_DISABLE_FAILED",
-        )
-        .await;
-        return Err(invalid_mfa_credentials_error(&trace_id));
-    }
-    if !verify_and_consume_user_totp(&state, &user, &req.totp_code, &trace_id).await? {
+    let valid_totp = if valid_pw {
+        verify_and_consume_user_totp(&state, &user, &req.totp_code, &trace_id).await?
+    } else {
+        false
+    };
+    if !valid_pw || !valid_totp {
         record_mfa_failure(
             &state,
             &trace_id,

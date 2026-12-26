@@ -59,6 +59,43 @@ pub struct RefundActivities {
     pub policy: RefundPolicyConfig,
 }
 
+impl RefundActivities {
+    pub(super) fn attachment_ingestion_service(
+        &self,
+    ) -> infrastructure::AttachmentIngestionService {
+        infrastructure::AttachmentIngestionService::new(
+            Arc::clone(&self.attachments),
+            Arc::clone(&self.attachment_storage),
+            Arc::clone(&self.audit_logs),
+        )
+    }
+
+    pub(super) fn refund_execution_service(&self) -> infrastructure::RefundExecutionService {
+        infrastructure::RefundExecutionService::new(
+            Arc::clone(&self.orders),
+            Arc::clone(&self.cases),
+            Arc::clone(&self.refund_txs),
+            Arc::clone(&self.settlement),
+            Arc::clone(&self.audit_logs),
+            Arc::clone(&self.payment_gateway),
+        )
+        .with_notification_max_attempts(self.notification_config.max_attempts)
+    }
+
+    pub(super) fn notification_outbox_service(
+        &self,
+        worker_id: String,
+    ) -> infrastructure::NotificationOutboxService {
+        infrastructure::NotificationOutboxService::new(
+            Arc::clone(&self.notification_outbox),
+            Arc::clone(&self.line_notifier),
+            Arc::clone(&self.audit_logs),
+            worker_id,
+            self.notification_config,
+        )
+    }
+}
+
 #[activities]
 impl RefundActivities {
     /// Downloads, validates, stores, and audits a customer-uploaded `LINE` image evidence message.
@@ -74,11 +111,10 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = ?input.case_id,
         );
-        let tp = input.traceparent.clone();
         run_traced(
             span,
-            tp.as_deref(),
-            intake::run_ingest_line_image(&self, input),
+            input.traceparent.as_deref(),
+            intake::run_ingest_line_image(&self, &input),
         )
         .await
     }
@@ -272,11 +308,10 @@ impl RefundActivities {
             case_id = %input.case_id,
             target_status = input.target_status.as_str(),
         );
-        let tp = input.traceparent.clone();
         run_traced(
             span,
-            tp.as_deref(),
-            lifecycle::run_mark_case_terminal(&self, input),
+            input.traceparent.as_deref(),
+            lifecycle::run_mark_case_terminal(&self, &input),
         )
         .await
     }

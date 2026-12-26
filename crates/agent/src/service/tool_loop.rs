@@ -21,6 +21,19 @@ fn json_tool_result(call: &ToolCall, payload: serde_json::Value) -> UserContent 
     )
 }
 
+fn reject_decision_calls(
+    results: &mut Vec<UserContent>,
+    decision_calls: &[&ToolCall],
+    reason: &str,
+) {
+    for call in decision_calls {
+        results.push(json_tool_result(
+            call,
+            serde_json::json!({ "error": reason }),
+        ));
+    }
+}
+
 pub(super) async fn execute_turn_tool_calls(
     lookup_tool: &LookupOrderTool,
     policy_tool: &CheckRefundPolicyTool,
@@ -41,26 +54,20 @@ pub(super) async fn execute_turn_tool_calls(
     let mut accepted = None;
 
     if !read_calls.is_empty() && !decision_calls.is_empty() {
-        for call in decision_calls {
-            results.push(json_tool_result(
-                call,
-                serde_json::json!({
-                    "error": "cannot call submit_refund_decision in the same turn as read-only tools; review the tool results first and submit your decision on the next turn"
-                }),
-            ));
-        }
+        reject_decision_calls(
+            &mut results,
+            &decision_calls,
+            "cannot call submit_refund_decision in the same turn as read-only tools; review the tool results first and submit your decision on the next turn",
+        );
         return Ok((results, None));
     }
 
     if decision_calls.len() > 1 {
-        for call in decision_calls {
-            results.push(json_tool_result(
-                call,
-                serde_json::json!({
-                    "error": "submit_refund_decision must be called only once per turn"
-                }),
-            ));
-        }
+        reject_decision_calls(
+            &mut results,
+            &decision_calls,
+            "submit_refund_decision must be called only once per turn",
+        );
         return Ok((results, None));
     }
 

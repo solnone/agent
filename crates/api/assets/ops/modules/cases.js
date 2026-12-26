@@ -14,6 +14,7 @@ import {
   bindPagerControls,
   createPagerState,
   loadPaginatedTable,
+  renderEmptyRow,
   resetPager,
 } from "./pagination.js";
 import {
@@ -38,10 +39,7 @@ export function onCaseStatusFilterChange() {
 
 export function resetCasesView() {
   resetPager("cases", casesPager);
-  const tbody = document.getElementById("manualReviewRows");
-  if (tbody) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
-  }
+  renderEmptyRow(document.getElementById("manualReviewRows"), 5, "請先登入後查詢案件");
 }
 
 export async function loadCases() {
@@ -118,12 +116,15 @@ function getManualDialogEls() {
 }
 
 export function closeManualResolveDialog() {
-  pendingManualResolve = null;
   const { dialog, refInput, noteInput, errorEl } = getManualDialogEls();
-  if (refInput) refInput.value = "";
-  if (noteInput) noteInput.value = "";
-  if (errorEl) errorEl.textContent = "";
-  if (dialog && dialog.open) dialog.close("cancel");
+  if (dialog && dialog.open) {
+    dialog.close("cancel");
+  } else {
+    pendingManualResolve = null;
+    if (refInput) refInput.value = "";
+    if (noteInput) noteInput.value = "";
+    if (errorEl) errorEl.textContent = "";
+  }
 }
 
 export function initManualResolveDialog() {

@@ -55,7 +55,7 @@ futures = "0.3"
 # Observability & configuration
 tracing = "0.1"
 tracing-appender = "0.2"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = [
@@ -66,17 +66,14 @@ opentelemetry-otlp = { version = "0.33.1", default-features = false, features = 
 ] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 dotenvy = "0.15"
-secrecy = { version = "0.10", features = ["serde"] }
+secrecy = "0.10"
 
 # Web API (Axum 0.8)
-axum = { version = "0.8.9", features = ["macros"] }
-tower = { version = "0.5", features = ["util", "limit", "timeout"] }
+axum = "0.8.9"
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = [
     "trace",
     "cors",
-    "request-id",
-    "set-header",
-    "limit",
     "catch-panic",
     "compression-gzip",
 ] }
@@ -111,7 +108,7 @@ jsonwebtoken = "9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 # LLM Agent (Rig 0.47)
-rig-core = { version = "0.47.2", default-features = true, features = ["reqwest"] }
+rig-core = { version = "0.47.2", features = ["reqwest"] }
 schemars = "1"
 unicode-normalization = "0.1"
 

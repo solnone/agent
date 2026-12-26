@@ -13,13 +13,23 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import json
-import os
 import sys
 import time
 from typing import Any, Sequence
 import urllib.error
 import urllib.request
 import uuid
+
+try:
+    from _common import ANSI_CYAN, ANSI_GREEN, ANSI_YELLOW, color as _color, configure_stdout
+except ImportError:
+    from scripts._common import (  # type: ignore[no-redef]
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_YELLOW,
+        color as _color,
+        configure_stdout,
+    )
 
 DEFAULT_BASE_URL = "http://localhost:3000"
 TEMPORAL_UI_URL = "http://localhost:8080"
@@ -32,10 +42,6 @@ DEMO_CUSTOMER_LINE_ID = "U-DEMO-CUSTOMER"
 DEMO_INITIAL_MESSAGE = "不好意思，這筆訂單還能退款嗎？"
 DEMO_FOLLOWUP_MESSAGE = "訂單編號 ORD-2026-001，已經出貨但想取消退款"
 DEMO_ORDER_NUMBERS = ("ORD-2026-001", "ORD-2026-002", "ORD-2026-003")
-
-ANSI_GREEN = "32"
-ANSI_YELLOW = "33"
-ANSI_CYAN = "36"
 
 
 @dataclass(frozen=True)
@@ -126,23 +132,8 @@ def bearer_headers(token: str, **extra: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}", **extra}
 
 
-def _supports_color() -> bool:
-    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
-
-
-def _color(text: str, code: str) -> str:
-    if not _supports_color():
-        return text
-    return f"\033[{code}m{text}\033[0m"
-
-
 def print_section(title: str) -> None:
     print(_color(f"\n=== {title} ===", ANSI_CYAN))
-
-
-def configure_stdout() -> None:
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
 
 
 def parse_args(argv: Sequence[str] | None = None) -> DemoConfig:
@@ -297,8 +288,6 @@ def run_workflow_and_approvals_demo(
         )
 
     approvals = client.get("/api/v1/approvals", headers=headers) or []
-    if not isinstance(approvals, list):
-        approvals = [approvals]
     print(f"Pending / Escalated Approval Tasks: {len(approvals)}")
 
     if approve_pending_task and approvals:

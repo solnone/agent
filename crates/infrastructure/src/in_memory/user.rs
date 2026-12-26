@@ -26,13 +26,25 @@ impl InMemoryUserRepository {
 
     /// Updates `is_active` for an existing user (used in tests for immediate JWT revocation checks).
     pub fn set_active(&self, id: Uuid, is_active: bool) -> Result<(), DomainError> {
+        let _ = self.update_user(id, |user| {
+            user.is_active = is_active;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    fn update_user(
+        &self,
+        id: Uuid,
+        mutate: impl FnOnce(&mut User) -> Result<(), DomainError>,
+    ) -> Result<User, DomainError> {
         let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
         let user = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        user.is_active = is_active;
+        mutate(user)?;
         user.updated_at = Utc::now();
-        Ok(())
+        Ok(user.clone())
     }
 }
 
@@ -141,40 +153,31 @@ impl UserRepository for InMemoryUserRepository {
         id: Uuid,
         encrypted_secret: String,
     ) -> Result<User, DomainError> {
-        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        let user = guard
-            .get_mut(&id)
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        user.ensure_can_start_mfa_enrollment()?;
-        user.mfa_totp_secret_enc = Some(encrypted_secret);
-        user.updated_at = Utc::now();
-        Ok(user.clone())
+        self.update_user(id, |user| {
+            user.ensure_can_start_mfa_enrollment()?;
+            user.mfa_totp_secret_enc = Some(encrypted_secret);
+            Ok(())
+        })
     }
 
     async fn enable_mfa(&self, id: Uuid, verified_step: i64) -> Result<User, DomainError> {
-        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        let user = guard
-            .get_mut(&id)
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        user.ensure_can_enable_mfa()?;
-        user.mfa_enabled = true;
-        user.mfa_last_used_step = Some(verified_step);
-        user.token_version = user.token_version.saturating_add(1);
-        user.updated_at = Utc::now();
-        Ok(user.clone())
+        self.update_user(id, |user| {
+            user.ensure_can_enable_mfa()?;
+            user.mfa_enabled = true;
+            user.mfa_last_used_step = Some(verified_step);
+            user.token_version = user.token_version.saturating_add(1);
+            Ok(())
+        })
     }
 
     async fn disable_mfa(&self, id: Uuid) -> Result<User, DomainError> {
-        let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        let user = guard
-            .get_mut(&id)
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        user.mfa_enabled = false;
-        user.mfa_totp_secret_enc = None;
-        user.mfa_last_used_step = None;
-        user.token_version = user.token_version.saturating_add(1);
-        user.updated_at = Utc::now();
-        Ok(user.clone())
+        self.update_user(id, |user| {
+            user.mfa_enabled = false;
+            user.mfa_totp_secret_enc = None;
+            user.mfa_last_used_step = None;
+            user.token_version = user.token_version.saturating_add(1);
+            Ok(())
+        })
     }
 
     async fn consume_mfa_step(&self, id: Uuid, step: i64) -> Result<bool, DomainError> {

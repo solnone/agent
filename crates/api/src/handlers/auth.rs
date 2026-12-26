@@ -1,9 +1,6 @@
 //! Operator and service-account authentication endpoint.
 
-use std::{
-    fmt,
-    sync::{Arc, OnceLock},
-};
+use std::{fmt, sync::OnceLock};
 
 use axum::{Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Duration, Utc};
@@ -59,31 +56,30 @@ pub struct LoginResponse {
 }
 
 static DUMMY_ARGON2_HASH: OnceLock<String> = OnceLock::new();
-static ARGON2_SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static ARGON2_SEMAPHORE: OnceLock<Semaphore> = OnceLock::new();
 
-fn argon2_semaphore() -> &'static Arc<Semaphore> {
+fn argon2_semaphore() -> &'static Semaphore {
     ARGON2_SEMAPHORE.get_or_init(|| {
         let permits = std::thread::available_parallelism()
             .map_or(4, |n| n.get().saturating_mul(2))
             .clamp(4, 32);
-        Arc::new(Semaphore::new(permits))
+        Semaphore::new(permits)
     })
 }
 
-fn acquire_argon2_permit(trace_id: &str) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-    Arc::clone(argon2_semaphore())
-        .try_acquire_owned()
-        .map_err(|_| {
-            metrics::counter!("auth_login_failures_total", "reason" => "argon2_saturated")
-                .increment(1);
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "AUTH_BUSY",
-                "authentication service busy; please retry shortly",
-            )
-            .with_trace_id(trace_id)
-            .with_retry_after(1)
-        })
+fn acquire_argon2_permit(
+    trace_id: &str,
+) -> Result<tokio::sync::SemaphorePermit<'static>, ApiError> {
+    argon2_semaphore().try_acquire().map_err(|_| {
+        metrics::counter!("auth_login_failures_total", "reason" => "argon2_saturated").increment(1);
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "AUTH_BUSY",
+            "authentication service busy; please retry shortly",
+        )
+        .with_trace_id(trace_id)
+        .with_retry_after(1)
+    })
 }
 
 fn record_login_failure(reason: &'static str, client_ip: &str, trace_id: &str) {
@@ -134,6 +130,28 @@ pub(crate) async fn verify_password_guarded(
         .map_api_err(trace_id)
 }
 
+async fn reject_login_for_user(
+    state: &AppState,
+    user: &domain::User,
+    reason: &'static str,
+    audit_action: &'static str,
+    client_ip: &str,
+    trace_id: &str,
+    error: ApiError,
+) -> ApiError {
+    record_login_failure(reason, client_ip, trace_id);
+    audit_user_event(
+        state,
+        trace_id,
+        user.id,
+        user.role,
+        audit_action,
+        json!({ "client_ip": client_ip }),
+    )
+    .await;
+    error.with_trace_id(trace_id)
+}
+
 async fn verify_login_mfa(
     state: &AppState,
     user: &domain::User,
@@ -144,44 +162,38 @@ async fn verify_login_mfa(
     if !user.mfa_enabled {
         return Ok(false);
     }
-    let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
-        record_login_failure("mfa_required", client_ip, trace_id);
-        audit_user_event(
+    let Some(code) = crate::handlers::common::trim_non_empty(totp_code) else {
+        return Err(reject_login_for_user(
             state,
-            trace_id,
-            user.id,
-            user.role,
+            user,
+            "mfa_required",
             "USER_LOGIN_MFA_REQUIRED",
-            json!({ "client_ip": client_ip }),
+            client_ip,
+            trace_id,
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "MFA_REQUIRED",
+                "multi-factor authentication code is required",
+            ),
         )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "MFA_REQUIRED",
-            "multi-factor authentication code is required",
-        )
-        .with_trace_id(trace_id));
+        .await);
     };
 
-    let accepted = verify_and_consume_user_totp(state, user, code, trace_id).await?;
-
-    if !accepted {
-        record_login_failure("invalid_mfa", client_ip, trace_id);
-        audit_user_event(
+    if !verify_and_consume_user_totp(state, user, code, trace_id).await? {
+        return Err(reject_login_for_user(
             state,
-            trace_id,
-            user.id,
-            user.role,
+            user,
+            "invalid_mfa",
             "USER_LOGIN_MFA_FAILED",
-            json!({ "client_ip": client_ip }),
+            client_ip,
+            trace_id,
+            ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "INVALID_MFA_CODE",
+                "invalid or already used multi-factor authentication code",
+            ),
         )
-        .await;
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "INVALID_MFA_CODE",
-            "invalid or already used multi-factor authentication code",
-        )
-        .with_trace_id(trace_id));
+        .await);
     }
     Ok(true)
 }
@@ -234,31 +246,29 @@ pub async fn login(
         verify_password_guarded(password_secret, user.password_hash.clone(), &trace_id).await?;
 
     if !valid {
-        record_login_failure("invalid_credentials", &client_ip, &trace_id);
-        audit_user_event(
+        return Err(reject_login_for_user(
             &state,
-            &trace_id,
-            user.id,
-            user.role,
+            &user,
+            "invalid_credentials",
             "USER_LOGIN_FAILED",
-            json!({ "client_ip": client_ip }),
+            &client_ip,
+            &trace_id,
+            ApiError::unauthorized("invalid email or password"),
         )
-        .await;
-        return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
+        .await);
     }
 
     if !user.is_active {
-        record_login_failure("account_disabled", &client_ip, &trace_id);
-        audit_user_event(
+        return Err(reject_login_for_user(
             &state,
-            &trace_id,
-            user.id,
-            user.role,
+            &user,
+            "account_disabled",
             "USER_LOGIN_DISABLED",
-            json!({ "client_ip": client_ip }),
+            &client_ip,
+            &trace_id,
+            ApiError::forbidden("account is disabled"),
         )
-        .await;
-        return Err(ApiError::forbidden("account is disabled").with_trace_id(&trace_id));
+        .await);
     }
 
     let mfa_verified = verify_login_mfa(

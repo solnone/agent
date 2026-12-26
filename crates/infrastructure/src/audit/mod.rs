@@ -6,7 +6,7 @@ mod verify;
 
 pub use crypto::{
     AuditHashInput, GENESIS_HASH, MAX_AUDIT_CHAIN_SHARDS, MIN_AUDIT_HMAC_KEY_LEN,
-    canonicalize_json, compute_audit_shard_id, compute_entry_hash, compute_entry_hash_for_shard,
+    canonicalize_json, compute_audit_shard_id, compute_entry_hash,
     compute_entry_hash_for_shard_with_key, redact_pii,
 };
 pub use pg_repo::PgAuditLogRepository;

@@ -29,5 +29,4 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 temporalio-sdk = { workspace = true, features = ["testing"] }

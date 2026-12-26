@@ -171,53 +171,80 @@ pub fn evaluate_refund_eligibility(
     now: DateTime<Utc>,
     customer_recent_refund_count: u32,
 ) -> Result<EligibilityOutcome, DomainError> {
+    if let Some(ineligible) = check_hard_eligibility(config, order, requested_amount, now)? {
+        return Ok(ineligible);
+    }
+
+    Ok(evaluate_risk_triggers(
+        config,
+        order,
+        requested_amount,
+        customer_recent_refund_count,
+    ))
+}
+
+fn check_hard_eligibility(
+    config: &RefundPolicyConfig,
+    order: &Order,
+    requested_amount: Money,
+    now: DateTime<Utc>,
+) -> Result<Option<EligibilityOutcome>, DomainError> {
     if requested_amount.is_zero() {
-        return Ok(EligibilityOutcome::Ineligible {
+        return Ok(Some(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::InvalidAmount,
             reason: "requested refund amount must be greater than zero".to_owned(),
-        });
+        }));
     }
 
     if requested_amount.currency() != order.currency() {
-        return Ok(EligibilityOutcome::Ineligible {
+        return Ok(Some(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::CurrencyMismatch,
             reason: format!(
                 "requested currency {} does not match order currency {}",
                 requested_amount.currency(),
                 order.currency()
             ),
-        });
+        }));
     }
 
     if !order.status.is_refundable() {
-        return Ok(EligibilityOutcome::Ineligible {
+        return Ok(Some(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::OrderStatusNotRefundable,
             reason: format!("order status '{}' is not eligible for refund", order.status),
-        });
+        }));
     }
 
     let remaining = order.remaining_refundable()?;
     if requested_amount.minor() > remaining.minor() {
-        return Ok(EligibilityOutcome::Ineligible {
+        return Ok(Some(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::ExceedsRefundableBalance,
             reason: format!(
                 "requested {requested_amount} exceeds remaining refundable balance {remaining}"
             ),
-        });
+        }));
     }
 
     let age = now - order.created_at;
     if age > chrono::Duration::days(config.refund_window_days) {
         let age_days = age.num_days();
-        return Ok(EligibilityOutcome::Ineligible {
+        return Ok(Some(EligibilityOutcome::Ineligible {
             code: IneligibilityCode::RefundWindowExpired,
             reason: format!(
                 "order age of {age_days} days exceeds {}-day refund window",
                 config.refund_window_days
             ),
-        });
+        }));
     }
 
+    Ok(None)
+}
+
+fn evaluate_risk_triggers(
+    config: &RefundPolicyConfig,
+    order: &Order,
+    requested_amount: Money,
+    customer_recent_refund_count: u32,
+) -> EligibilityOutcome {
     let mut triggers = Vec::new();
     let mut risk_level = RiskLevel::Low;
     let mut required_role: Option<UserRole> = None;
@@ -256,16 +283,16 @@ pub fn evaluate_refund_eligibility(
     }
 
     if let Some(role) = required_role {
-        Ok(EligibilityOutcome::EligibleNeedsHumanReview {
+        EligibilityOutcome::EligibleNeedsHumanReview {
             risk_level,
             required_role: role,
             reasons: triggers,
-        })
+        }
     } else {
-        Ok(EligibilityOutcome::EligibleAutoApprove {
+        EligibilityOutcome::EligibleAutoApprove {
             risk_level: RiskLevel::Low,
             reasons: vec!["low-risk order within auto-approve policy".to_owned()],
-        })
+        }
     }
 }
 

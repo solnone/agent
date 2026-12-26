@@ -152,7 +152,6 @@ impl AuditChainMonitor {
             }
         }
 
-        let previous_cursors = self.shard_cursors.clone();
         let mut next_cursors = self.shard_cursors.clone();
 
         match verify_audit_shards_incremental(
@@ -165,8 +164,7 @@ impl AuditChainMonitor {
         .await
         {
             Ok(report) => {
-                self.persist_changed_checkpoints(&previous_cursors, &next_cursors)
-                    .await;
+                self.persist_changed_checkpoints(&next_cursors).await;
                 self.shard_cursors = next_cursors;
                 if let Some(max_id) = self.shard_cursors.values().map(|s| s.last_id).max() {
                     self.last_verified_id = max_id;
@@ -214,17 +212,13 @@ impl AuditChainMonitor {
         }
     }
 
-    async fn persist_changed_checkpoints(
-        &self,
-        previous: &HashMap<i16, ShardVerifyState>,
-        next: &HashMap<i16, ShardVerifyState>,
-    ) {
+    async fn persist_changed_checkpoints(&self, next: &HashMap<i16, ShardVerifyState>) {
         let Some(store) = self.checkpoint_store.as_ref() else {
             return;
         };
         let changed: HashMap<i16, ShardVerifyState> = next
             .iter()
-            .filter(|(shard, state)| previous.get(*shard) != Some(*state))
+            .filter(|(shard, state)| self.shard_cursors.get(*shard) != Some(*state))
             .map(|(&shard, state)| (shard, state.clone()))
             .collect();
         if changed.is_empty() {

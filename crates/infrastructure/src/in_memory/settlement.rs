@@ -253,21 +253,18 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             .status
             .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
 
+        let now = Utc::now();
         let updated_order = match case.order_id {
             Some(oid) => {
                 let order = orders_guard
                     .get_mut(&oid)
                     .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))?;
-                let (new_refunded, next_status) = order.apply_refund(tx.amount)?;
-                order.refunded = new_refunded;
-                order.status = next_status;
-                order.updated_at = Utc::now();
+                apply_order_refund_in_memory(order, tx.amount, now)?;
                 Some(order.clone())
             }
             None => None,
         };
 
-        let now = Utc::now();
         tx.status = next_tx_status;
         tx.provider_tx_id = Some(cmd.provider_tx_id);
         tx.failure_reason = None;
@@ -373,10 +370,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                     amount,
                     reserved_refund_minor(&txs_guard, &cases_guard, oid, None),
                 )?;
-                let (new_refunded, next_order_status) = order.apply_refund(amount)?;
-                order.refunded = new_refunded;
-                order.status = next_order_status;
-                order.updated_at = now;
+                apply_order_refund_in_memory(order, amount, now)?;
                 Some(order.clone())
             }
             ManualResolutionKind::CloseRejected => {
@@ -384,9 +378,11 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             }
         };
 
-        let mut case = case.clone();
-        set_case_status(&mut case, next_status, now)?;
-        cases_guard.insert(case.id, case.clone());
+        let case = cases_guard.get_mut(&cmd.case_id).ok_or_else(|| {
+            DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
+        })?;
+        set_case_status(case, next_status, now)?;
+        let case = case.clone();
 
         let outbox_notification =
             self.finalize_tx_side_effects(cmd.outbox_notification, cmd.audit_entry)?;
@@ -397,4 +393,16 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             outbox_notification,
         })
     }
+}
+
+fn apply_order_refund_in_memory(
+    order: &mut domain::Order,
+    amount: domain::Money,
+    now: chrono::DateTime<Utc>,
+) -> Result<(), DomainError> {
+    let (new_refunded, next_order_status) = order.apply_refund(amount)?;
+    order.refunded = new_refunded;
+    order.status = next_order_status;
+    order.updated_at = now;
+    Ok(())
 }

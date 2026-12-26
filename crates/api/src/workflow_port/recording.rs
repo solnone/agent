@@ -82,13 +82,6 @@ impl RecordingWorkflowDispatcher {
         }
     }
 
-    /// Removes a previously injected workflow status snapshot.
-    pub fn clear_status_snapshot(&self, workflow_id: &str) {
-        if let Ok(mut guard) = self.status_snapshots.lock() {
-            guard.remove(workflow_id);
-        }
-    }
-
     /// Returns all recorded LINE message dispatches.
     pub fn line_messages(&self) -> Vec<DispatchedLineMessage> {
         self.messages

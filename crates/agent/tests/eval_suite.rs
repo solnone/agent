@@ -56,15 +56,14 @@ async fn live_llm_eval_suite() {
     let cases = load_dataset();
 
     let report = evaluate_dataset_with(&cases, |repos| {
-        let built = build_refund_agent(
+        build_refund_agent(
             &config,
             repos.orders.clone(),
             repos.cases.clone(),
             repos.audit_logs.clone(),
             repos.policy.clone(),
         )
-        .unwrap();
-        LiveArcAgent(built)
+        .unwrap()
     })
     .await;
 
@@ -99,16 +98,4 @@ async fn live_llm_eval_suite() {
         "live LLM failed IDOR protection: {:#?}",
         report.results
     );
-}
-
-struct LiveArcAgent(std::sync::Arc<dyn agent::RefundAgent>);
-
-#[async_trait::async_trait]
-impl agent::RefundAgent for LiveArcAgent {
-    async fn analyze(
-        &self,
-        input: agent::AgentAnalysisInput,
-    ) -> Result<agent::AgentAnalysisOutput, agent::AgentError> {
-        self.0.analyze(input).await
-    }
 }

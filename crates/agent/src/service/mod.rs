@@ -12,7 +12,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use async_trait::async_trait;
 
@@ -30,42 +30,9 @@ pub use rig_agent::RigRefundAgent;
 pub use usage::LlmUsageSummary;
 
 pub(crate) use audit::{
-    AnalysisAuditContext, InjectionDisposition, build_read_only_tools, check_injection_disposition,
-    finalize_analysis, record_analysis_audit,
+    AnalysisAuditContext, InjectionDisposition, audit_and_build_output, build_read_only_tools,
+    check_injection_disposition, finalize_analysis,
 };
-
-#[cfg(test)]
-use crate::{
-    intent::{RefundIntentDecision, RefundIntentEnvelope},
-    tools::{CheckRefundPolicyTool, LookupOrderTool, SubmitRefundDecisionTool},
-};
-#[cfg(test)]
-use domain::RefundPolicyConfig;
-#[cfg(test)]
-use finalization::{
-    FINALIZE_INSTRUCTION, build_finalization_messages, parse_decision_or_clarify,
-    try_parse_decision,
-};
-#[cfg(test)]
-use infrastructure::{AppConfig, LlmProviderKind};
-#[cfg(test)]
-use rig_agent::{format_timeout, is_slow_call};
-#[cfg(test)]
-use rig_core::{
-    completion::{
-        Message,
-        message::{ToolCall, ToolResultContent, UserContent},
-    },
-    tool::Tool,
-};
-#[cfg(test)]
-use secrecy::SecretString;
-#[cfg(test)]
-use std::{sync::Arc, time::Duration};
-#[cfg(test)]
-use tool_loop::{execute_read_only_calls, execute_turn_tool_calls};
-#[cfg(test)]
-use usage::{LlmUsageAccumulator, record_call_usage_metrics};
 
 pub(super) const MAX_TOTAL_ANALYSIS_BUDGET_SECS: u64 = 150;
 pub(super) const PRIMARY_FAILOVER_BUDGET_SECS: u64 = 75;
@@ -107,5 +74,31 @@ pub trait RefundAgent: Send + Sync {
     ) -> Result<AgentAnalysisOutput, AgentError> {
         let _ = deadline;
         self.analyze_with_progress(input, on_progress).await
+    }
+}
+
+#[async_trait]
+impl<T: RefundAgent + ?Sized> RefundAgent for Arc<T> {
+    async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
+        (**self).analyze(input).await
+    }
+
+    async fn analyze_with_progress(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        (**self).analyze_with_progress(input, on_progress).await
+    }
+
+    async fn analyze_with_deadline(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+        deadline: Option<Instant>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        (**self)
+            .analyze_with_deadline(input, on_progress, deadline)
+            .await
     }
 }

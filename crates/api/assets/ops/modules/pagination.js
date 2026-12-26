@@ -1,7 +1,7 @@
 import { authHeaders, fetchJson, out } from "./api.js";
 import { getCurrentUserRole, getJwtToken, isCurrentSeq, nextSeq } from "./state.js";
 
-export const DEFAULT_PAGE_SIZE = 20;
+const DEFAULT_PAGE_SIZE = 20;
 
 export function createPagerState(initialPageSize = DEFAULT_PAGE_SIZE) {
   return {
@@ -11,18 +11,23 @@ export function createPagerState(initialPageSize = DEFAULT_PAGE_SIZE) {
   };
 }
 
+export function renderEmptyRow(tbody, colspan, text) {
+  if (!tbody) return;
+  tbody.innerHTML = `<tr><td colspan="${colspan}" class="muted">${text}</td></tr>`;
+}
+
 /**
  * Computes `limit + 1` lookahead parameters so pagination works without changing
  * existing array-returning API endpoints.
  */
-export function buildPageParams(pager) {
+function buildPageParams(pager) {
   return {
     fetchLimit: pager.pageSize + 1,
     offset: pager.page * pager.pageSize,
   };
 }
 
-export function slicePageResult(items, pager) {
+function slicePageResult(items, pager) {
   const list = Array.isArray(items) ? items : [];
   const hasNext = list.length > pager.pageSize;
   pager.hasNext = hasNext;
@@ -32,7 +37,7 @@ export function slicePageResult(items, pager) {
   };
 }
 
-export function updatePagerControls(prefix, pager, rowCount) {
+function updatePagerControls(prefix, pager, rowCount) {
   const prevBtn = document.getElementById(`${prefix}PrevBtn`);
   const nextBtn = document.getElementById(`${prefix}NextBtn`);
   const infoEl = document.getElementById(`${prefix}PageInfo`);
@@ -84,19 +89,20 @@ export function resetPager(prefix, pager) {
  * Shared loader for lookahead-paginated Ops tables: checks auth/role, tracks request
  * sequence, fetches data, handles errors and empty-page backstep, and delegates rendering.
  */
-export async function loadPaginatedTable({
-  tbodyId,
-  colspan,
-  prefix,
-  pager,
-  seqChannel,
-  canLoad,
-  buildUrl,
-  errorText,
-  emptyText,
-  onError,
-  renderRows,
-}) {
+export async function loadPaginatedTable(options) {
+  const {
+    tbodyId,
+    colspan,
+    prefix,
+    pager,
+    seqChannel,
+    canLoad,
+    buildUrl,
+    errorText,
+    emptyText,
+    onError,
+    renderRows,
+  } = options;
   const tbody = document.getElementById(tbodyId);
   const role = getCurrentUserRole();
   if (!tbody || !getJwtToken() || (typeof canLoad === "function" && !canLoad(role))) {
@@ -112,7 +118,7 @@ export async function loadPaginatedTable({
 
   if (!ok || !Array.isArray(data)) {
     out(data);
-    tbody.innerHTML = `<tr><td colspan="${colspan}" class="muted">${errorText}</td></tr>`;
+    renderEmptyRow(tbody, colspan, errorText);
     updatePagerControls(prefix, pager, 0);
     if (typeof onError === "function") onError();
     return;
@@ -121,25 +127,13 @@ export async function loadPaginatedTable({
   const { rows } = slicePageResult(data, pager);
   if (rows.length === 0 && pager.page > 0) {
     pager.page -= 1;
-    await loadPaginatedTable({
-      tbodyId,
-      colspan,
-      prefix,
-      pager,
-      seqChannel,
-      canLoad,
-      buildUrl,
-      errorText,
-      emptyText,
-      onError,
-      renderRows,
-    });
+    await loadPaginatedTable(options);
     return;
   }
 
   updatePagerControls(prefix, pager, rows.length);
   if (rows.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="${colspan}" class="muted">${emptyText}</td></tr>`;
+    renderEmptyRow(tbody, colspan, emptyText);
   }
   renderRows({ tbody, rows, role });
 }

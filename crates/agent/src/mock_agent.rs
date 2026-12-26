@@ -15,7 +15,7 @@ use crate::{
     intent::{AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, TurnRole},
     service::{
         AnalysisAuditContext, InjectionDisposition, RefundAgent, build_read_only_tools,
-        check_injection_disposition, finalize_analysis, record_analysis_audit,
+        check_injection_disposition, finalize_analysis,
     },
     tools::{
         CheckRefundPolicyArgs, CheckRefundPolicyTool, LookupOrderArgs, LookupOrderTool,
@@ -93,12 +93,12 @@ impl RefundAgent for MockRefundAgent {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
                     .to_owned(),
             };
-            record_analysis_audit(audit_ctx, &decision, &[], history_flagged, None).await;
-            return Ok(AgentAnalysisOutput {
+            return Ok(crate::service::audit_and_build_output(
+                audit_ctx,
                 decision,
-                tool_calls: Vec::new(),
-                injection_flagged: history_flagged,
-            });
+                history_flagged,
+            )
+            .await);
         }
 
         let (trace, lookup_tool, policy_tool) = build_read_only_tools(

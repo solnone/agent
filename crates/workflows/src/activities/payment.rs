@@ -1,12 +1,10 @@
 //! Two-phase refund payment execution and reconcile-before-retry activities
 //! delegating to the shared `infrastructure::RefundExecutionService`.
 
-use std::sync::Arc;
-
 use domain::ActorType;
 use infrastructure::{
     ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileCaseLatestCommand, ReconcileRefundCommand,
-    ReconcileRefundOutcome, RefundExecutionService,
+    ReconcileRefundOutcome,
 };
 use temporalio_sdk::activities::ActivityError;
 
@@ -17,23 +15,12 @@ use crate::types::{
 
 use super::{RefundActivities, WORKFLOW_ACTOR_ID, errors::map_refund_execution_error};
 
-fn build_executor(act: &RefundActivities) -> RefundExecutionService {
-    RefundExecutionService::new(
-        Arc::clone(&act.orders),
-        Arc::clone(&act.cases),
-        Arc::clone(&act.refund_txs),
-        Arc::clone(&act.settlement),
-        Arc::clone(&act.audit_logs),
-        Arc::clone(&act.payment_gateway),
-    )
-    .with_notification_max_attempts(act.notification_config.max_attempts)
-}
-
 pub(super) async fn run_execute_refund_payment(
     act: &RefundActivities,
     input: &ExecuteRefundActivityInput,
 ) -> Result<ExecuteRefundActivityOutput, ActivityError> {
-    let outcome = build_executor(act)
+    let outcome = act
+        .refund_execution_service()
         .execute_refund(ExecuteRefundCommand {
             trace_id: input.trace_id.clone(),
             case_id: input.case_id,
@@ -74,7 +61,8 @@ pub(super) async fn run_reconcile_refund_payment(
     act: &RefundActivities,
     input: &ReconcileRefundActivityInput,
 ) -> Result<ReconcileRefundActivityOutput, ActivityError> {
-    let outcome = build_executor(act)
+    let outcome = act
+        .refund_execution_service()
         .reconcile_refund(ReconcileRefundCommand {
             trace_id: input.trace_id.clone(),
             tx_id: input.tx_id,
@@ -94,7 +82,8 @@ pub(super) async fn run_reconcile_case_payment_on_exhaustion(
     act: &RefundActivities,
     input: &ReconcileCasePaymentInput,
 ) -> Result<Option<ReconcileRefundActivityOutput>, ActivityError> {
-    let outcome = build_executor(act)
+    let outcome = act
+        .refund_execution_service()
         .reconcile_latest_open_for_case(ReconcileCaseLatestCommand {
             trace_id: input.trace_id.clone(),
             case_id: input.case_id,

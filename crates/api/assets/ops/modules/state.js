@@ -43,18 +43,6 @@ export const isCurrentInspectSeq = (seq) => isCurrentSeq("inspect", seq);
 export const nextOrderLoadSeq = () => nextSeq("orders");
 export const isCurrentOrderLoadSeq = (seq) => isCurrentSeq("orders", seq);
 
-export const nextApprovalsSeq = () => nextSeq("approvals");
-export const isCurrentApprovalsSeq = (seq) => isCurrentSeq("approvals", seq);
-
-export const nextCasesSeq = () => nextSeq("cases");
-export const isCurrentCasesSeq = (seq) => isCurrentSeq("cases", seq);
-
-export const nextNotificationsSeq = () => nextSeq("notifications");
-export const isCurrentNotificationsSeq = (seq) => isCurrentSeq("notifications", seq);
-
-export const nextUsersSeq = () => nextSeq("users");
-export const isCurrentUsersSeq = (seq) => isCurrentSeq("users", seq);
-
 export const getActiveDetailTaskId = () => activeDetailTaskId;
 export const setActiveDetailTaskId = (taskId) => {
   activeDetailTaskId = taskId || "";

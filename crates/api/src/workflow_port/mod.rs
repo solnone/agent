@@ -15,9 +15,7 @@ pub use temporal::TemporalWorkflowDispatcher;
 #[async_trait]
 pub trait WorkflowDispatcher: Send + Sync {
     /// Returns `true` when this dispatcher delegates LINE image downloads to a durable worker activity.
-    fn supports_async_image_ingestion(&self) -> bool {
-        false
-    }
+    fn supports_async_image_ingestion(&self) -> bool;
 
     /// Starts (or signals) the target customer refund workflow with an incoming LINE message.
     async fn dispatch_line_message(
@@ -37,17 +35,7 @@ pub trait WorkflowDispatcher: Send + Sync {
         customer_line_id: &str,
         message_id: &str,
         reply_token: Option<&str>,
-    ) -> Result<String, DomainError> {
-        let fallback_text = format!("[顧客已上傳佐證圖片] line_message_id={message_id}");
-        self.dispatch_line_message(
-            workflow_id,
-            event_id,
-            customer_line_id,
-            &fallback_text,
-            reply_token,
-        )
-        .await
-    }
+    ) -> Result<String, DomainError>;
 
     /// Submits a validated human-in-the-loop approval decision to a waiting workflow.
     async fn dispatch_human_decision(

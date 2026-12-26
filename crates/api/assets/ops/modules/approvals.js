@@ -9,13 +9,20 @@ import {
   withButtonBusy,
 } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
-import { initModalDialog, renderDecisionButtons } from "./dialog.js";
+import { initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
   createPagerState,
   loadPaginatedTable,
+  renderEmptyRow,
   resetPager,
 } from "./pagination.js";
+
+export function renderDecisionButtons(safeTaskId) {
+  return `<button type="button" class="approve" data-action="decide" data-task-id="${safeTaskId}" data-decision="APPROVE">核准</button>
+    <button type="button" class="reject" data-action="decide" data-task-id="${safeTaskId}" data-decision="REJECT">拒絕</button>
+    <button type="button" class="info" data-action="decide" data-task-id="${safeTaskId}" data-decision="REQUEST_INFO">要求補件</button>`;
+}
 import {
   canDecideTask,
   canReadApprovals,
@@ -33,10 +40,7 @@ export function initApprovalsPagination() {
 
 export function resetApprovalsView() {
   resetPager("approvals", approvalsPager);
-  const tbody = document.getElementById("approvalRows");
-  if (tbody) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
-  }
+  renderEmptyRow(document.getElementById("approvalRows"), 6, "已登出，請重新登入");
 }
 
 export async function loadApprovals() {
@@ -107,11 +111,14 @@ function getDecisionDialogEls() {
 }
 
 export function closeDecisionDialog() {
-  pendingDecision = null;
   const { dialog, noteEl, errorEl } = getDecisionDialogEls();
-  if (noteEl) noteEl.value = "";
-  if (errorEl) errorEl.textContent = "";
-  if (dialog && dialog.open) dialog.close("cancel");
+  if (dialog && dialog.open) {
+    dialog.close("cancel");
+  } else {
+    pendingDecision = null;
+    if (noteEl) noteEl.value = "";
+    if (errorEl) errorEl.textContent = "";
+  }
 }
 
 export function initDecisionDialog() {

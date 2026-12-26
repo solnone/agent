@@ -4,7 +4,10 @@ use domain::DownloadedLineContent;
 use infrastructure::{IngestImageCommand, format_image_evidence_summary, sha256_hex};
 use serde_json::json;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::{ApiError, ResultExt as _},
+    state::AppState,
+};
 
 use super::{
     IngestedEvent,
@@ -23,7 +26,7 @@ pub(super) struct ImageEventInput<'a> {
 pub(super) async fn ingest_line_image_event(
     state: &AppState,
     trace_id: &str,
-    input: &ImageEventInput<'_>,
+    input: ImageEventInput<'_>,
 ) -> Result<IngestedEvent, ApiError> {
     let fingerprint = sha256_hex(
         format!(
@@ -37,7 +40,7 @@ pub(super) async fn ingest_line_image_event(
         trace_id,
         input.event_id,
         &fingerprint,
-        Some(input.customer_line_id),
+        input.customer_line_id,
         input.require_completion,
         || process_acquired_image_event(state, trace_id, input),
     )
@@ -47,13 +50,13 @@ pub(super) async fn ingest_line_image_event(
 async fn process_acquired_image_event(
     state: &AppState,
     trace_id: &str,
-    input: &ImageEventInput<'_>,
+    input: ImageEventInput<'_>,
 ) -> Result<(IngestedEvent, serde_json::Value), ApiError> {
     // Offload LINE media download and storage to the durable Temporal worker activity
     // so webhook ingress responds immediately without risking LINE retry timeouts.
     if input.inline_content.is_none() && state.workflow_dispatcher.supports_async_image_ingestion()
     {
-        process_async_image_event(state, trace_id, input).await
+        process_async_image_event(state, trace_id, &input).await
     } else {
         process_sync_image_event(state, trace_id, input).await
     }
@@ -80,7 +83,7 @@ async fn process_async_image_event(
                     input.reply_token,
                 )
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+                .map_api_err(trace_id)
         },
     )
     .await?;
@@ -98,17 +101,17 @@ async fn process_async_image_event(
 async fn process_sync_image_event(
     state: &AppState,
     trace_id: &str,
-    input: &ImageEventInput<'_>,
+    input: ImageEventInput<'_>,
 ) -> Result<(IngestedEvent, serde_json::Value), ApiError> {
     // Download media before acquiring the DB advisory lock so external HTTP I/O
     // never holds a PostgreSQL transaction open.
-    let downloaded = match input.inline_content.clone() {
+    let downloaded = match input.inline_content {
         Some(inline) => inline,
         None => state
             .line_content_fetcher
             .fetch_message_content(input.message_id)
             .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?,
+            .map_api_err(trace_id)?,
     };
 
     let (dispatched_workflow_id, attachment_id) = with_customer_session_workflow(
@@ -121,7 +124,7 @@ async fn process_sync_image_event(
                 .cases
                 .find_by_workflow_id(&workflow_id)
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+                .map_api_err(trace_id)?
                 .filter(|c| !c.status.is_terminal())
                 .map(|c| c.id);
 
@@ -137,7 +140,7 @@ async fn process_sync_image_event(
                     downloaded,
                 })
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+                .map_api_err(trace_id)?;
 
             let summary_text = format_image_evidence_summary(&attachment);
             let dispatched_workflow_id = state
@@ -150,7 +153,7 @@ async fn process_sync_image_event(
                     input.reply_token,
                 )
                 .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+                .map_api_err(trace_id)?;
             Ok((dispatched_workflow_id, attachment.id))
         },
     )

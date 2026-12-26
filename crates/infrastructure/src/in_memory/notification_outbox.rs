@@ -15,6 +15,26 @@ use uuid::Uuid;
 
 use super::{lock_err, paginate};
 
+fn get_fenced_entry_mut<'a>(
+    entries: &'a mut HashMap<Uuid, NotificationOutboxEntry>,
+    id: Uuid,
+    worker_id: &str,
+) -> Result<&'a mut NotificationOutboxEntry, DomainError> {
+    let Some(entry) = entries.get_mut(&id) else {
+        return Err(DomainError::Conflict(format!(
+            "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
+        )));
+    };
+    if entry.status != NotificationStatus::Processing
+        || entry.locked_by.as_deref() != Some(worker_id)
+    {
+        return Err(DomainError::Conflict(format!(
+            "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
+        )));
+    }
+    Ok(entry)
+}
+
 /// Thread-safe in-memory [`NotificationOutboxRepository`] matching PostgreSQL semantics.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryNotificationOutboxRepository {
@@ -199,18 +219,7 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         sent_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
-        let Some(entry) = guard.get_mut(&id) else {
-            return Err(DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            )));
-        };
-        if entry.status != NotificationStatus::Processing
-            || entry.locked_by.as_deref() != Some(worker_id)
-        {
-            return Err(DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            )));
-        }
+        let entry = get_fenced_entry_mut(&mut guard, id, worker_id)?;
         entry.status = NotificationStatus::Sent;
         entry.attempt_count = entry.attempt_count.saturating_add(1);
         entry.delivered_via = Some(delivered_via.to_owned());
@@ -232,18 +241,7 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         failed_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
-        let Some(entry) = guard.get_mut(&id) else {
-            return Err(DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            )));
-        };
-        if entry.status != NotificationStatus::Processing
-            || entry.locked_by.as_deref() != Some(worker_id)
-        {
-            return Err(DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            )));
-        }
+        let entry = get_fenced_entry_mut(&mut guard, id, worker_id)?;
         entry.attempt_count = entry.attempt_count.saturating_add(1);
         entry.status = if permanent || entry.attempt_count >= entry.max_attempts {
             NotificationStatus::DeadLetter
@@ -299,24 +297,9 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         batch_limit: u64,
     ) -> Result<u64, DomainError> {
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
-        let mut candidates: Vec<(DateTime<Utc>, Uuid)> = guard
-            .values()
-            .filter(|e| {
-                matches!(
-                    e.status,
-                    NotificationStatus::Sent | NotificationStatus::DeadLetter
-                ) && e.updated_at <= cutoff
-            })
-            .map(|e| (e.updated_at, e.id))
-            .collect();
-        candidates.sort_by_key(|(updated_at, id)| (*updated_at, *id));
-        let limit = usize::try_from(batch_limit.max(1)).unwrap_or(usize::MAX);
-        let mut purged = 0_u64;
-        for (_, id) in candidates.into_iter().take(limit) {
-            if guard.remove(&id).is_some() {
-                purged += 1;
-            }
-        }
+        let purged = crate::internal::purge_expired_map(&mut guard, batch_limit, |_, e| {
+            (e.status.is_terminal() && e.updated_at <= cutoff).then_some((e.updated_at, e.id))
+        });
         Ok(purged)
     }
 }

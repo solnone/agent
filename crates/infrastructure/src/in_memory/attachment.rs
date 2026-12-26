@@ -23,6 +23,17 @@ impl InMemoryCaseAttachmentRepository {
     pub fn new() -> Self {
         Self::default()
     }
+
+    fn list_matching(
+        &self,
+        predicate: impl Fn(&domain::CaseAttachment) -> bool,
+    ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
+        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
+        let mut items: Vec<domain::CaseAttachment> =
+            guard.values().filter(|a| predicate(a)).cloned().collect();
+        items.sort_by_key(|a| (a.created_at, a.id));
+        Ok(items)
+    }
 }
 
 #[async_trait]
@@ -83,14 +94,7 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
         &self,
         case_id: Uuid,
     ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
-        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
-        let mut items: Vec<domain::CaseAttachment> = guard
-            .values()
-            .filter(|a| a.case_id == Some(case_id))
-            .cloned()
-            .collect();
-        items.sort_by_key(|a| (a.created_at, a.id));
-        Ok(items)
+        self.list_matching(|a| a.case_id == Some(case_id))
     }
 
     async fn list_by_case_ids(
@@ -101,28 +105,14 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
             return Ok(Vec::new());
         }
         let id_set: HashSet<Uuid> = case_ids.iter().copied().collect();
-        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
-        let mut items: Vec<domain::CaseAttachment> = guard
-            .values()
-            .filter(|a| a.case_id.is_some_and(|cid| id_set.contains(&cid)))
-            .cloned()
-            .collect();
-        items.sort_by_key(|a| (a.created_at, a.id));
-        Ok(items)
+        self.list_matching(|a| a.case_id.is_some_and(|cid| id_set.contains(&cid)))
     }
 
     async fn list_by_workflow(
         &self,
         workflow_id: &str,
     ) -> Result<Vec<domain::CaseAttachment>, DomainError> {
-        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
-        let mut items: Vec<domain::CaseAttachment> = guard
-            .values()
-            .filter(|a| a.workflow_id == workflow_id)
-            .cloned()
-            .collect();
-        items.sort_by_key(|a| (a.created_at, a.id));
-        Ok(items)
+        self.list_matching(|a| a.workflow_id == workflow_id)
     }
 
     async fn list_by_workflow_ids(
@@ -133,14 +123,7 @@ impl domain::CaseAttachmentRepository for InMemoryCaseAttachmentRepository {
             return Ok(Vec::new());
         }
         let wf_set: HashSet<&str> = workflow_ids.iter().map(String::as_str).collect();
-        let guard = self.attachments.lock().map_err(|e| lock_err(&e))?;
-        let mut items: Vec<domain::CaseAttachment> = guard
-            .values()
-            .filter(|a| wf_set.contains(a.workflow_id.as_str()))
-            .cloned()
-            .collect();
-        items.sort_by_key(|a| (a.created_at, a.id));
-        Ok(items)
+        self.list_matching(|a| wf_set.contains(a.workflow_id.as_str()))
     }
 
     async fn link_workflow_attachments_to_case(

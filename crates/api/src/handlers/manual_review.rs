@@ -20,7 +20,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::{ApiError, ErrorEnvelope},
+    error::{ApiError, ErrorEnvelope, ResultExt as _},
     handlers::{
         cases_audit::RefundCaseDto,
         common::{
@@ -164,16 +164,16 @@ async fn process_manual_resolution(
     let validated = validate_manual_request(req, trace_id)?;
     let case = load_case(state, case_id, trace_id).await?;
 
-    if case.initiator_user_id == Some(actor.sub) {
-        return Err(ApiError::forbidden(
-            "maker-checker violation: cannot resolve own initiated case",
-        )
-        .with_trace_id(trace_id));
-    }
+    crate::handlers::common::ensure_not_self_approval(
+        &case,
+        actor.sub,
+        "maker-checker violation: cannot resolve own initiated case",
+        trace_id,
+    )?;
 
     case.status
         .resolve_manually(req.resolution)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+        .map_api_err(trace_id)?;
 
     let audit_entry = NewAuditLog {
         trace_id: trace_id.to_owned(),
@@ -203,11 +203,11 @@ async fn process_manual_resolution(
         Some(NewNotificationOutbox {
             dedupe_key: canonical_case_notification_dedupe_key(case.id, event_kind),
             case_id: Some(case.id),
-            workflow_id: Some(case.workflow_id.clone()),
+            workflow_id: Some(case.workflow_id),
             trace_id: trace_id.to_owned(),
             channel: NotificationChannel::Line,
             event_kind,
-            recipient_id: case.customer_line_id.clone(),
+            recipient_id: case.customer_line_id,
             message,
             max_attempts: state.notification_outbox_config.max_attempts.max(1),
             next_attempt_at: Utc::now() + Duration::seconds(5),
@@ -225,7 +225,7 @@ async fn process_manual_resolution(
             outbox_notification,
         })
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+        .map_api_err(trace_id)?;
 
     // Settlement and outbox row are already committed atomically; attempt fast-path delivery
     // without failing the HTTP response if LINE is temporarily unavailable.

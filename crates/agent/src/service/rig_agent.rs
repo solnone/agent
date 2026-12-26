@@ -114,8 +114,23 @@ fn is_model_not_found_error(err: &rig_core::error::ProviderError) -> bool {
         || lower_msg.contains("does not exist")
 }
 
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn estimate_prompt_bytes(messages: &[Message]) -> usize {
-    SYSTEM_PREAMBLE.len() + serde_json::to_string(messages).map_or(0, |s| s.len())
+    let mut counter = ByteCounter(0);
+    let _ = serde_json::to_writer(&mut counter, messages);
+    SYSTEM_PREAMBLE.len() + counter.0
 }
 
 /// Production `rig-core` agent backed by `OpenAI`, Gemini, or Sidrune AI completion models.
@@ -169,6 +184,25 @@ impl RigRefundAgent {
         self
     }
 
+    fn build_for_provider(
+        provider: &'static str,
+        model_name: &str,
+        model: DynModel<Completion>,
+        orders: Arc<dyn OrderRepository>,
+        cases: Arc<dyn RefundCaseRepository>,
+        audit_logs: Arc<dyn AuditLogRepository>,
+        policy: RefundPolicyConfig,
+    ) -> Self {
+        Self::with_model(
+            model,
+            ModelMetadata::new(provider, model_name),
+            orders,
+            cases,
+            audit_logs,
+            policy,
+        )
+    }
+
     /// Constructs a `RigRefundAgent` using an `OpenAI` (or OpenAI-compatible) completion model.
     pub fn from_openai(
         api_key: &SecretString,
@@ -181,13 +215,8 @@ impl RigRefundAgent {
         let model = openai::OpenAI::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self::with_model(
-            model,
-            ModelMetadata::new("openai", model_name),
-            orders,
-            cases,
-            audit_logs,
-            policy,
+        Self::build_for_provider(
+            "openai", model_name, model, orders, cases, audit_logs, policy,
         )
     }
 
@@ -203,13 +232,8 @@ impl RigRefundAgent {
         let model = gemini::Gemini::new(api_key.expose_secret())
             .completion(model_name)
             .erase();
-        Self::with_model(
-            model,
-            ModelMetadata::new("gemini", model_name),
-            orders,
-            cases,
-            audit_logs,
-            policy,
+        Self::build_for_provider(
+            "gemini", model_name, model, orders, cases, audit_logs, policy,
         )
     }
 
@@ -228,13 +252,8 @@ impl RigRefundAgent {
             .client()
             .chat(model_name)
             .erase();
-        Self::with_model(
-            model,
-            ModelMetadata::new("sidrune", model_name),
-            orders,
-            cases,
-            audit_logs,
-            policy,
+        Self::build_for_provider(
+            "sidrune", model_name, model, orders, cases, audit_logs, policy,
         )
     }
 
@@ -251,6 +270,13 @@ impl RigRefundAgent {
         log_ctx: &CallLogContext<'_>,
         elapsed_ms: u64,
     ) -> (&'static str, AgentError) {
+        let detail = format!("{} failed: {err}", log_ctx.stage);
+        let message_count = log_ctx.messages.len();
+        let prompt_bytes = if is_auth_error(err) {
+            None
+        } else {
+            Some(estimate_prompt_bytes(log_ctx.messages))
+        };
         if is_auth_error(err) {
             error!(
                 provider = self.meta.provider,
@@ -271,13 +297,12 @@ impl RigRefundAgent {
                 "auth_error",
                 AgentError::Authentication {
                     provider: self.meta.provider,
-                    detail: format!("{} failed: {err}", log_ctx.stage),
+                    detail,
                 },
             );
         }
 
-        let message_count = log_ctx.messages.len();
-        let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
+        let prompt_bytes = prompt_bytes.unwrap_or(0);
         if is_model_not_found_error(err) {
             error!(
                 provider = self.meta.provider,
@@ -301,7 +326,7 @@ impl RigRefundAgent {
                 AgentError::ModelNotFound {
                     provider: self.meta.provider,
                     model: self.meta.model_name.clone(),
-                    detail: format!("{} failed: {err}", log_ctx.stage),
+                    detail,
                 },
             );
         }
@@ -317,10 +342,7 @@ impl RigRefundAgent {
             error = %err,
             "LLM provider call failed"
         );
-        (
-            "error",
-            AgentError::Provider(format!("{} failed: {err}", log_ctx.stage)),
-        )
+        ("error", AgentError::Provider(detail))
     }
 
     fn remaining_call_timeout(
@@ -340,6 +362,52 @@ impl RigRefundAgent {
         Ok(self.meta.call_timeout.min(remaining))
     }
 
+    fn record_call_success(
+        &self,
+        log_ctx: &CallLogContext<'_>,
+        usage: &rig_core::completion::Usage,
+        elapsed: Duration,
+        elapsed_ms: u64,
+        effective_timeout: Duration,
+    ) {
+        record_call_usage_metrics(
+            self.meta.provider,
+            &self.meta.model_name,
+            log_ctx.stage,
+            usage,
+        );
+        info!(
+            provider = self.meta.provider,
+            model = %self.meta.model_name,
+            stage = log_ctx.stage,
+            turn = log_ctx.turn,
+            elapsed_ms,
+            usage_reported = has_token_counts(usage),
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cached_input_tokens = usage.cached_input_tokens,
+            total_tokens = effective_total_tokens(usage),
+            "LLM provider call succeeded"
+        );
+        if is_slow_call(elapsed, effective_timeout) {
+            warn!(
+                provider = self.meta.provider,
+                model = %self.meta.model_name,
+                stage = log_ctx.stage,
+                turn = log_ctx.turn,
+                elapsed_ms,
+                timeout_secs = effective_timeout.as_secs_f64(),
+                "LLM provider call succeeded slowly (>=50% of timeout budget)"
+            );
+            metrics::counter!(
+                "llm_slow_calls_total",
+                "provider" => self.meta.provider,
+                "stage" => log_ctx.stage
+            )
+            .increment(1);
+        }
+    }
+
     async fn call_model_with_timeout(
         &self,
         request: CompletionRequest,
@@ -354,42 +422,13 @@ impl RigRefundAgent {
         let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
         let (label, result) = match outcome {
             Ok(Ok(resp)) => {
-                record_call_usage_metrics(
-                    self.meta.provider,
-                    &self.meta.model_name,
-                    log_ctx.stage,
+                self.record_call_success(
+                    &log_ctx,
                     &resp.usage,
-                );
-                info!(
-                    provider = self.meta.provider,
-                    model = %self.meta.model_name,
-                    stage = log_ctx.stage,
-                    turn = log_ctx.turn,
+                    elapsed,
                     elapsed_ms,
-                    usage_reported = has_token_counts(&resp.usage),
-                    input_tokens = resp.usage.input_tokens,
-                    output_tokens = resp.usage.output_tokens,
-                    cached_input_tokens = resp.usage.cached_input_tokens,
-                    total_tokens = effective_total_tokens(&resp.usage),
-                    "LLM provider call succeeded"
+                    effective_timeout,
                 );
-                if is_slow_call(elapsed, effective_timeout) {
-                    warn!(
-                        provider = self.meta.provider,
-                        model = %self.meta.model_name,
-                        stage = log_ctx.stage,
-                        turn = log_ctx.turn,
-                        elapsed_ms,
-                        timeout_secs = effective_timeout.as_secs_f64(),
-                        "LLM provider call succeeded slowly (>=50% of timeout budget)"
-                    );
-                    metrics::counter!(
-                        "llm_slow_calls_total",
-                        "provider" => self.meta.provider,
-                        "stage" => log_ctx.stage
-                    )
-                    .increment(1);
-                }
                 ("ok", Ok(resp))
             }
             Ok(Err(err)) => {
@@ -597,7 +636,6 @@ impl RefundAgent for RigRefundAgent {
         self.analyze_with_progress(input, None).await
     }
 
-    #[tracing::instrument(skip_all, fields(trace_id = %input.trace_id, customer_line_id = %input.customer_line_id))]
     async fn analyze_with_progress(
         &self,
         input: AgentAnalysisInput,

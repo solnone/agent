@@ -118,41 +118,8 @@ pub(crate) fn record_call_usage_metrics(
         return;
     }
 
-    if let Some(input) = usage.input_tokens {
-        metrics::counter!(
-            "llm_tokens_total",
-            "provider" => provider,
-            "model" => model.to_owned(),
-            "stage" => stage,
-            "token_type" => "input"
-        )
-        .increment(input);
-        metrics::histogram!(
-            "llm_call_tokens",
-            "provider" => provider,
-            "stage" => stage,
-            "token_type" => "input"
-        )
-        .record(tokens_to_f64(input));
-    }
-
-    if let Some(output) = usage.output_tokens {
-        metrics::counter!(
-            "llm_tokens_total",
-            "provider" => provider,
-            "model" => model.to_owned(),
-            "stage" => stage,
-            "token_type" => "output"
-        )
-        .increment(output);
-        metrics::histogram!(
-            "llm_call_tokens",
-            "provider" => provider,
-            "stage" => stage,
-            "token_type" => "output"
-        )
-        .record(tokens_to_f64(output));
-    }
+    record_token_direction_metrics(provider, model, stage, "input", usage.input_tokens);
+    record_token_direction_metrics(provider, model, stage, "output", usage.output_tokens);
 
     if let Some(cached) = usage.cached_input_tokens
         && cached > 0
@@ -166,4 +133,31 @@ pub(crate) fn record_call_usage_metrics(
         )
         .increment(cached);
     }
+}
+
+fn record_token_direction_metrics(
+    provider: &'static str,
+    model: &str,
+    stage: &'static str,
+    token_type: &'static str,
+    count: Option<u64>,
+) {
+    let Some(count) = count else {
+        return;
+    };
+    metrics::counter!(
+        "llm_tokens_total",
+        "provider" => provider,
+        "model" => model.to_owned(),
+        "stage" => stage,
+        "token_type" => token_type
+    )
+    .increment(count);
+    metrics::histogram!(
+        "llm_call_tokens",
+        "provider" => provider,
+        "stage" => stage,
+        "token_type" => token_type
+    )
+    .record(tokens_to_f64(count));
 }

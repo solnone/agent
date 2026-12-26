@@ -58,7 +58,7 @@ pub(super) fn push_history_turn(history: &mut Vec<ConversationTurn>, turn: Conve
 #[workflow]
 pub struct RefundWorkflow {
     pub(super) workflow_id: String,
-    /// `run_id` kept for diagnostics / future replay-safe usage.
+    /// Execution run ID used to derive deterministic case numbers on replay.
     run_id: String,
     pub(super) customer_line_id: String,
     pub(super) trace_id: String,
@@ -233,14 +233,14 @@ impl RefundWorkflow {
                 EligibilityOutcome::Ineligible { reason, .. } => {
                     return finish_with_notification(
                         ctx,
-                        WorkflowCompletion {
-                            phase: RefundCaseStatus::AutoRejected,
-                            case_id: Some(eval.case_id),
-                            order_no: Some(eval.order_no.clone()),
-                            provider_tx_id: None,
-                            customer_message: &eval.customer_message,
-                            summary: reason.clone(),
-                        },
+                        WorkflowCompletion::for_case(
+                            RefundCaseStatus::AutoRejected,
+                            eval.case_id,
+                            &eval.order_no,
+                            None,
+                            &eval.customer_message,
+                            reason.clone(),
+                        ),
                     )
                     .await;
                 }
@@ -269,30 +269,37 @@ pub(super) fn standard_activity_options(start_to_close_secs: u64) -> ActivityOpt
         .build()
 }
 
+fn build_exponential_retry_policy(
+    initial_secs: u64,
+    max_interval_secs: u64,
+    max_attempts: u32,
+) -> RetryPolicy {
+    RetryPolicy::builder()
+        .initial_interval(Duration::from_secs(initial_secs))
+        .backoff_coefficient(2.0)
+        .maximum_interval(Duration::from_secs(max_interval_secs))
+        .maximum_attempts(max_attempts)
+        .build()
+}
+
 pub(super) fn db_activity_options(start_to_close_secs: u64) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(start_to_close_secs))
-        .retry_policy(
-            RetryPolicy::builder()
-                .initial_interval(Duration::from_secs(DB_ACTIVITY_RETRY_INITIAL_SECS))
-                .backoff_coefficient(2.0)
-                .maximum_interval(Duration::from_secs(DB_ACTIVITY_RETRY_MAX_INTERVAL_SECS))
-                .maximum_attempts(DB_ACTIVITY_RETRY_MAX_ATTEMPTS)
-                .build(),
-        )
+        .retry_policy(build_exponential_retry_policy(
+            DB_ACTIVITY_RETRY_INITIAL_SECS,
+            DB_ACTIVITY_RETRY_MAX_INTERVAL_SECS,
+            DB_ACTIVITY_RETRY_MAX_ATTEMPTS,
+        ))
         .build()
 }
 
 pub(super) fn llm_activity_options() -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(LLM_ACTIVITY_TIMEOUT_SECS))
         .heartbeat_timeout(Duration::from_secs(LLM_ACTIVITY_HEARTBEAT_TIMEOUT_SECS))
-        .retry_policy(
-            RetryPolicy::builder()
-                .initial_interval(Duration::from_secs(LLM_ACTIVITY_RETRY_INITIAL_SECS))
-                .backoff_coefficient(2.0)
-                .maximum_interval(Duration::from_secs(LLM_ACTIVITY_RETRY_MAX_INTERVAL_SECS))
-                .maximum_attempts(LLM_ACTIVITY_RETRY_MAX_ATTEMPTS)
-                .build(),
-        )
+        .retry_policy(build_exponential_retry_policy(
+            LLM_ACTIVITY_RETRY_INITIAL_SECS,
+            LLM_ACTIVITY_RETRY_MAX_INTERVAL_SECS,
+            LLM_ACTIVITY_RETRY_MAX_ATTEMPTS,
+        ))
         .build()
 }
 

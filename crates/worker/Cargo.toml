@@ -11,9 +11,7 @@ workspace = true
 [dependencies]
 agent.workspace = true
 anyhow.workspace = true
-async-trait.workspace = true
 axum.workspace = true
-domain.workspace = true
 infrastructure.workspace = true
 metrics-exporter-prometheus.workspace = true
 migration.workspace = true

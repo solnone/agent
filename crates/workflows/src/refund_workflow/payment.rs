@@ -17,7 +17,10 @@ use crate::{
 
 use super::{
     RefundWorkflow, STANDARD_ACTIVITY_TIMEOUT_SECS,
-    notify::{WorkflowCompletion, complete_case_terminal, finish_with_notification},
+    notify::{
+        WorkflowCompletion, complete_case_terminal, finish_with_notification,
+        warn_non_replay_activity_error,
+    },
     standard_activity_options,
 };
 
@@ -53,14 +56,14 @@ pub(super) async fn execute_and_reconcile_refund(
                 );
                 return finish_with_notification(
                     ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::Refunded,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: Some(provider_tx_id),
-                        customer_message: &msg,
-                        summary: "refund executed".to_owned(),
-                    },
+                    WorkflowCompletion::for_case(
+                        RefundCaseStatus::Refunded,
+                        eval.case_id,
+                        &eval.order_no,
+                        Some(provider_tx_id),
+                        &msg,
+                        "refund executed".to_owned(),
+                    ),
                 )
                 .await;
             }
@@ -69,14 +72,14 @@ pub(super) async fn execute_and_reconcile_refund(
                     notification_templates::refund_hard_declined_message(&eval.order_no, &reason);
                 return finish_with_notification(
                     ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::FailedManualReview,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: None,
-                        customer_message: &msg,
-                        summary: reason,
-                    },
+                    WorkflowCompletion::for_case(
+                        RefundCaseStatus::FailedManualReview,
+                        eval.case_id,
+                        &eval.order_no,
+                        None,
+                        &msg,
+                        reason,
+                    ),
                 )
                 .await;
             }
@@ -163,15 +166,11 @@ async fn reconcile_before_manual_review(
         Ok(res) => res,
         Err(err @ ActivityExecutionError::Cancelled(_)) => return Err(err.into()),
         Err(err) => {
-            if !ctx.is_replaying() {
-                let workflow_id = ctx.state(|s| s.workflow_id.clone());
-                tracing::warn!(
-                    workflow_id = %workflow_id,
-                    case_id = %eval.case_id,
-                    error = %err,
-                    "post-exhaustion payment reconciliation failed; escalating to manual review"
-                );
-            }
+            warn_non_replay_activity_error(
+                ctx,
+                &err,
+                "post-exhaustion payment reconciliation failed; escalating to manual review",
+            );
             None
         }
     };
@@ -205,14 +204,14 @@ async fn complete_from_reconcile_outcome(
             Ok(Some(
                 finish_with_notification(
                     ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::Refunded,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: Some(provider_tx_id),
-                        customer_message: &msg,
-                        summary: succeeded_summary.to_owned(),
-                    },
+                    WorkflowCompletion::for_case(
+                        RefundCaseStatus::Refunded,
+                        eval.case_id,
+                        &eval.order_no,
+                        Some(provider_tx_id),
+                        &msg,
+                        succeeded_summary.to_owned(),
+                    ),
                 )
                 .await?,
             ))
@@ -223,14 +222,14 @@ async fn complete_from_reconcile_outcome(
             Ok(Some(
                 finish_with_notification(
                     ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::FailedManualReview,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: None,
-                        customer_message: &msg,
-                        summary: reason,
-                    },
+                    WorkflowCompletion::for_case(
+                        RefundCaseStatus::FailedManualReview,
+                        eval.case_id,
+                        &eval.order_no,
+                        None,
+                        &msg,
+                        reason,
+                    ),
                 )
                 .await?,
             ))

@@ -9,7 +9,7 @@ use axum::{
 use domain::{GatewayError, RefundTransaction, UserRole};
 use infrastructure::{
     AuthClaims, ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileRefundCommand,
-    ReconcileRefundOutcome, RefundExecutionError,
+    ReconcileRefundOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,7 +17,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::{ApiError, ErrorEnvelope},
+    error::{ApiError, ErrorEnvelope, ResultExt as _},
     handlers::common::{
         REFUND_INTERNAL_ROLES, REFUND_RECONCILE_ROLES, actor_type_for_role, load_case, parse_money,
     },
@@ -87,15 +87,6 @@ fn timeout_reconcile_required_error(
     }))
 }
 
-fn map_execution_error(err: RefundExecutionError, trace_id: &str) -> ApiError {
-    match err {
-        RefundExecutionError::Domain(domain_err) => {
-            ApiError::from(domain_err).with_trace_id(trace_id)
-        }
-        RefundExecutionError::Gateway(gw_err) => ApiError::from(gw_err).with_trace_id(trace_id),
-    }
-}
-
 /// Executes a deterministic refund against the payment gateway using two-phase tracking and `Idempotency-Key`.
 #[utoipa::path(
     post,
@@ -142,12 +133,12 @@ async fn execute_refund_inner(
 ) -> Result<RefundExecutionResponse, ApiError> {
     if user.role == UserRole::Admin {
         let case = load_case(state, req.case_id, trace_id).await?;
-        if case.initiator_user_id == Some(user.sub) {
-            return Err(ApiError::forbidden(
-                "maker-checker violation: initiator cannot execute their own refund",
-            )
-            .with_trace_id(trace_id));
-        }
+        crate::handlers::common::ensure_not_self_approval(
+            &case,
+            user.sub,
+            "maker-checker violation: initiator cannot execute their own refund",
+            trace_id,
+        )?;
     }
     let amount = parse_money(req.amount_minor, &req.currency, trace_id)?;
     let outcome = state
@@ -163,7 +154,7 @@ async fn execute_refund_inner(
             actor_id: user.sub.to_string(),
         })
         .await
-        .map_err(|err| map_execution_error(err, trace_id))?;
+        .map_api_err(trace_id)?;
 
     match outcome {
         ExecuteRefundOutcome::Succeeded {
@@ -187,11 +178,10 @@ async fn execute_refund_inner(
             already_failed,
         } => {
             if already_failed {
-                Err(ApiError::new(
-                    StatusCode::CONFLICT,
-                    "CONFLICT",
-                    format!("refund transaction {} already failed permanently", tx.id),
-                )
+                Err(ApiError::conflict(format!(
+                    "refund transaction {} already failed permanently",
+                    tx.id
+                ))
                 .with_trace_id(trace_id))
             } else {
                 Err(ApiError::from(GatewayError::PermanentDecline(reason)).with_trace_id(trace_id))
@@ -233,7 +223,7 @@ pub async fn reconcile_refund(
             fail_on_not_found: false,
         })
         .await
-        .map_err(|err| map_execution_error(err, &trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let response = match outcome {
         ReconcileRefundOutcome::AlreadySucceeded {

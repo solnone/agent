@@ -134,19 +134,9 @@ impl TokenRevocationStore for InMemoryTokenRevocationStore {
         let mut guard = self.entries.lock().map_err(|err| {
             DomainError::Infrastructure(format!("token revocation lock poisoned: {err}"))
         })?;
-        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX).max(1);
-        let mut expired: Vec<(Uuid, DateTime<Utc>)> = guard
-            .iter()
-            .filter(|(_, exp)| **exp <= now)
-            .map(|(jti, exp)| (*jti, *exp))
-            .collect();
-        expired.sort_by_key(|(_, exp)| *exp);
-        let mut removed = 0_u64;
-        for (jti, _) in expired.into_iter().take(max_remove) {
-            if guard.remove(&jti).is_some() {
-                removed += 1;
-            }
-        }
+        let removed = crate::internal::purge_expired_map(&mut guard, batch_limit, |_, exp| {
+            (*exp <= now).then_some(*exp)
+        });
         Ok(removed)
     }
 }

@@ -89,6 +89,11 @@ impl ApiError {
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "NOT_FOUND", message)
     }
+
+    /// Convenience constructor for `409 Conflict`.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, "CONFLICT", message)
+    }
 }
 
 /// Extension trait attaching request `trace_id` when converting errors into [`ApiError`].
@@ -102,6 +107,15 @@ where
 {
     fn map_api_err(self, trace_id: &str) -> Result<T, ApiError> {
         self.map_err(|err| err.into().with_trace_id(trace_id))
+    }
+}
+
+impl From<infrastructure::RefundExecutionError> for ApiError {
+    fn from(err: infrastructure::RefundExecutionError) -> Self {
+        match err {
+            infrastructure::RefundExecutionError::Domain(domain_err) => Self::from(domain_err),
+            infrastructure::RefundExecutionError::Gateway(gw_err) => Self::from(gw_err),
+        }
     }
 }
 

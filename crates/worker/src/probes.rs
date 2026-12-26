@@ -12,15 +12,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-pub use infrastructure::{CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe};
-use infrastructure::{PROMETHEUS_CONTENT_TYPE, verify_bearer_secret};
+use infrastructure::{PROMETHEUS_CONTENT_TYPE, ReadinessProbe, verify_bearer_secret};
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 use serde::Serialize;
 
 /// Shared state served by the worker probe router.
 #[derive(Clone)]
-pub struct WorkerProbeState {
+pub(crate) struct WorkerProbeState {
     pub ready: Arc<AtomicBool>,
     pub readiness: Arc<dyn ReadinessProbe>,
     pub metrics_handle: PrometheusHandle,
@@ -41,7 +40,7 @@ struct ReadyBody {
 }
 
 /// Builds the Axum router serving `/healthz`, `/readyz`, and `/metrics` for `refund-worker`.
-pub fn build_worker_probe_router(state: WorkerProbeState) -> Router {
+pub(crate) fn build_worker_probe_router(state: WorkerProbeState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -343,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn readyz_returns_503_when_any_composite_dependency_fails() {
         let recorder = PrometheusBuilder::new().build_recorder();
-        let composite = CompositeReadinessProbe::new([
+        let composite = infrastructure::CompositeReadinessProbe::new([
             (
                 "postgres",
                 Arc::new(StubReadinessProbe::ok()) as Arc<dyn ReadinessProbe>,

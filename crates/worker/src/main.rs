@@ -13,24 +13,22 @@ use std::{
 use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
-    AUDIT_MONITOR_LEADER_LOCK_KEY, AppConfig, AuditChainMonitor, CoreInfrastructure,
-    NotificationOutboxService, PgAdvisoryLeaderLock, PgAuditVerifyCheckpointStore,
-    connect_database, init_telemetry, install_prometheus_recorder, wait_for_shutdown_signal,
+    AUDIT_MONITOR_LEADER_LOCK_KEY, AppConfig, AuditChainMonitor, CompositeReadinessProbe,
+    CoreInfrastructure, PgAdvisoryLeaderLock, PgAuditVerifyCheckpointStore, PgReadinessProbe,
+    ReadinessProbe, await_shutdown_task, connect_database, init_telemetry,
+    install_prometheus_recorder, spawn_notification_outbox_relay, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use migration::run_locked_migrations;
 use sea_orm::DatabaseConnection;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tokio::{net::TcpListener, sync::watch};
-use tracing::{error, info, warn};
+use tracing::{error, info};
 use workflows::{
     RefundActivities, RefundWorkflow, TemporalReadinessProbe, connect_temporal_client,
 };
 
-use probes::{
-    CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe, WorkerProbeState,
-    build_worker_probe_router,
-};
+use probes::{WorkerProbeState, build_worker_probe_router};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -133,22 +131,6 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn await_shutdown_task(
-    name: &'static str,
-    handle: Option<tokio::task::JoinHandle<()>>,
-    timeout: Duration,
-) {
-    if let Some(handle) = handle
-        && tokio::time::timeout(timeout, handle).await.is_err()
-    {
-        warn!(
-            task = name,
-            timeout_secs = timeout.as_secs(),
-            "worker task did not shut down within timeout"
-        );
-    }
-}
-
 async fn await_shutdown_tasks(
     relay_task: Option<tokio::task::JoinHandle<()>>,
     audit_monitor_task: Option<tokio::task::JoinHandle<()>>,
@@ -173,25 +155,14 @@ fn spawn_background_tasks(
     activities: &RefundActivities,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> BackgroundTasks {
-    let relay_task = if config.notification_outbox.enabled {
-        let relay_service = Arc::new(NotificationOutboxService::new(
-            Arc::clone(&activities.notification_outbox),
-            Arc::clone(&activities.line_notifier),
-            Arc::clone(&activities.audit_logs),
-            format!("worker-outbox-relay-{}", uuid::Uuid::now_v7()),
-            config.notification_outbox,
-        ));
-        info!(
-            poll_interval_secs = config.notification_outbox.poll_interval_secs,
-            batch_size = config.notification_outbox.batch_size,
-            max_attempts = config.notification_outbox.max_attempts,
-            "starting worker notification outbox relay loop"
-        );
-        Some(relay_service.spawn_relay_loop(shutdown_rx.clone()))
-    } else {
-        info!("NOTIFICATION_OUTBOX_ENABLED=false; skipping worker notification outbox relay");
-        None
-    };
+    let relay_task = spawn_notification_outbox_relay(
+        config.notification_outbox,
+        "worker",
+        Arc::clone(&activities.notification_outbox),
+        Arc::clone(&activities.line_notifier),
+        Arc::clone(&activities.audit_logs),
+        shutdown_rx.clone(),
+    );
 
     let audit_monitor_task = if config.audit_monitor.enabled {
         info!(

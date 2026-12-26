@@ -132,6 +132,36 @@ async fn verify_single_shard_budget(
     page_size: u64,
     hmac_key: Option<&SecretString>,
 ) -> Result<(usize, Option<i64>, bool), DomainError> {
+    let mut cursor = state.last_id;
+    let (checked, last_checked_id, has_more) = verify_paginated_window(
+        &mut cursor,
+        max_entries,
+        page_size,
+        |after_id, limit| repo.list_shard_after_id(shard_id, after_id, limit),
+        |batch| {
+            verify_audit_chain_from_with_key(batch, &state.last_hash, hmac_key)?;
+            if let Some(last) = batch.last() {
+                state.last_id = last.id;
+                state.last_hash.clone_from(&last.entry_hash);
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    Ok((checked, last_checked_id, has_more))
+}
+
+async fn verify_paginated_window<F, Fut>(
+    cursor: &mut i64,
+    max_entries: u64,
+    page_size: u64,
+    fetch_batch: F,
+    mut verify_batch: impl FnMut(&[AuditLogEntry]) -> Result<(), DomainError>,
+) -> Result<(usize, Option<i64>, bool), DomainError>
+where
+    F: Fn(i64, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<AuditLogEntry>, DomainError>>,
+{
     let mut checked = 0usize;
     let mut last_checked_id: Option<i64> = None;
     let mut has_more = false;
@@ -140,25 +170,19 @@ async fn verify_single_shard_budget(
         let checked_u64 = u64::try_from(checked).unwrap_or(u64::MAX);
         let remaining = max_entries.saturating_sub(checked_u64);
         if remaining == 0 {
-            has_more = !repo
-                .list_shard_after_id(shard_id, state.last_id, 1)
-                .await?
-                .is_empty();
+            has_more = !fetch_batch(*cursor, 1).await?.is_empty();
             break;
         }
         let fetch_limit = remaining.min(page_size);
-        let batch = repo
-            .list_shard_after_id(shard_id, state.last_id, fetch_limit)
-            .await?;
+        let batch = fetch_batch(*cursor, fetch_limit).await?;
         if batch.is_empty() {
             break;
         }
-        verify_audit_chain_from_with_key(&batch, &state.last_hash, hmac_key)?;
+        verify_batch(&batch)?;
         checked += batch.len();
         if let Some(last) = batch.last() {
-            state.last_id = last.id;
+            *cursor = last.id;
             last_checked_id = Some(last.id);
-            state.last_hash.clone_from(&last.entry_hash);
         }
         if (batch.len() as u64) < fetch_limit {
             break;
@@ -289,32 +313,14 @@ pub async fn verify_audit_log_window_with_key(
     } else {
         HashMap::new()
     };
-    let mut total_checked = 0usize;
-    let mut last_checked_id: Option<i64> = None;
-    let mut has_more = false;
-
-    loop {
-        let checked_u64 = u64::try_from(total_checked).unwrap_or(u64::MAX);
-        let remaining = cap.saturating_sub(checked_u64);
-        if remaining == 0 {
-            has_more = !repo.list_after_id(cursor, 1).await?.is_empty();
-            break;
-        }
-        let fetch_limit = remaining.min(page_size);
-        let batch = repo.list_after_id(cursor, fetch_limit).await?;
-        if batch.is_empty() {
-            break;
-        }
-        verify_audit_batch_sharded(&batch, &mut expected_prev_by_shard, hmac_key)?;
-        total_checked += batch.len();
-        if let Some(last) = batch.last() {
-            cursor = last.id;
-            last_checked_id = Some(last.id);
-        }
-        if (batch.len() as u64) < fetch_limit {
-            break;
-        }
-    }
+    let (total_checked, last_checked_id, has_more) = verify_paginated_window(
+        &mut cursor,
+        cap,
+        page_size,
+        |after_id, limit| repo.list_after_id(after_id, limit),
+        |batch| verify_audit_batch_sharded(batch, &mut expected_prev_by_shard, hmac_key),
+    )
+    .await?;
 
     Ok(AuditVerifyReport {
         checked_entries: total_checked,

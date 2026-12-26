@@ -37,7 +37,6 @@ pub fn install_prometheus_recorder() -> Result<PrometheusHandle, BuildError> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

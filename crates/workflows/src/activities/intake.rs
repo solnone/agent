@@ -4,9 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use agent::{AgentAnalysisProgress, AgentProgressCallback};
 use domain::DomainError;
-use infrastructure::{
-    AttachmentIngestionService, IngestImageCommand, format_image_evidence_summary,
-};
+use infrastructure::{IngestImageCommand, format_image_evidence_summary};
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use tracing::warn;
 
@@ -23,7 +21,7 @@ const LLM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
 pub(super) async fn run_ingest_line_image(
     activities: &RefundActivities,
-    input: IngestLineImageInput,
+    input: &IngestLineImageInput,
 ) -> Result<IngestLineImageOutput, ActivityError> {
     let downloaded = match activities
         .line_content_fetcher
@@ -37,11 +35,7 @@ pub(super) async fn run_ingest_line_image(
         Err(err) => return Err(map_domain_error(err)),
     };
 
-    let ingestion = AttachmentIngestionService::new(
-        Arc::clone(&activities.attachments),
-        Arc::clone(&activities.attachment_storage),
-        Arc::clone(&activities.audit_logs),
-    );
+    let ingestion = activities.attachment_ingestion_service();
     match ingestion
         .store_or_reuse_image(IngestImageCommand {
             trace_id: &input.trace_id,

@@ -220,13 +220,6 @@ impl_str_enum!(RefundTxStatus, "refund transaction status", {
     Failed => "FAILED",
 });
 
-impl RefundTxStatus {
-    /// Returns `true` when the refund transaction has reached a final state.
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Succeeded | Self::Failed)
-    }
-}
-
 /// Refund case tracking the end-to-end customer refund workflow.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefundCase {

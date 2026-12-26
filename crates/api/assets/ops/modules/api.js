@@ -43,10 +43,20 @@ const NON_SESSION_401_CODES = new Set([
   "MFA_REQUIRED",
 ]);
 
+function maybeHandleUnauthorized(res, fetchOptions, errCode = null) {
+  if (
+    res.status === 401 &&
+    hasAuthorizationHeader(fetchOptions) &&
+    !NON_SESSION_401_CODES.has(errCode) &&
+    unauthorizedHandler
+  ) {
+    unauthorizedHandler();
+  }
+}
+
 export async function fetchJson(url, options = {}) {
-  const { skipUnauthorizedHandler = false, ...fetchOptions } = options;
   try {
-    const res = await fetch(url, fetchOptions);
+    const res = await fetch(url, options);
     const rawText = await res.text();
     let data = null;
     if (rawText) {
@@ -56,16 +66,7 @@ export async function fetchJson(url, options = {}) {
         data = { status: res.status, message: rawText };
       }
     }
-    const errCode = data?.error?.code;
-    if (
-      res.status === 401 &&
-      hasAuthorizationHeader(fetchOptions) &&
-      !skipUnauthorizedHandler &&
-      !NON_SESSION_401_CODES.has(errCode) &&
-      unauthorizedHandler
-    ) {
-      unauthorizedHandler();
-    }
+    maybeHandleUnauthorized(res, options, data?.error?.code);
     return { ok: res.ok, status: res.status, data };
   } catch (err) {
     return {
@@ -77,17 +78,9 @@ export async function fetchJson(url, options = {}) {
 }
 
 export async function fetchBlob(url, options = {}) {
-  const { skipUnauthorizedHandler = false, ...fetchOptions } = options;
   try {
-    const res = await fetch(url, fetchOptions);
-    if (
-      res.status === 401 &&
-      hasAuthorizationHeader(fetchOptions) &&
-      !skipUnauthorizedHandler &&
-      unauthorizedHandler
-    ) {
-      unauthorizedHandler();
-    }
+    const res = await fetch(url, options);
+    maybeHandleUnauthorized(res, options);
     if (!res.ok) {
       return { ok: false, status: res.status, blob: null };
     }

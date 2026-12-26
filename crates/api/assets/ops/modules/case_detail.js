@@ -8,8 +8,8 @@ import {
   out,
   riskBadge,
 } from "./api.js";
-import { renderDecisionButtons } from "./dialog.js";
-import { retrySingleNotification } from "./notifications.js";
+import { renderDecisionButtons } from "./approvals.js";
+import { isRetryableStatus, retrySingleNotification, statusBadge } from "./notifications.js";
 import {
   canDecideTask,
   canReconcileTransactions,
@@ -123,14 +123,14 @@ function renderCaseNotifications(el, caseId, notifResOk, items) {
   const allowRetry = canRetryNotifications(getCurrentUserRole());
   const rows = items
     .map((n) => {
-      const retryable = allowRetry && (n.status === "PENDING" || n.status === "DEAD_LETTER");
+      const retryable = allowRetry && isRetryableStatus(n.status);
       const retryBtn = retryable
         ? `<button type="button" class="secondary" data-action="retry-notification" data-notification-id="${escapeHtml(n.id)}" data-case-id="${escapeHtml(caseId)}">重送通知</button>`
         : "—";
       return `
       <tr>
         <td><code>${escapeHtml(n.event_kind)}</code></td>
-        <td><strong>${escapeHtml(n.status)}</strong></td>
+        <td>${statusBadge(n.status)}</td>
         <td>${escapeHtml(String(n.attempt_count ?? 0))} / ${escapeHtml(String(n.max_attempts ?? 0))}</td>
         <td><code>${escapeHtml(n.delivered_via || "—")}</code></td>
         <td><span class="muted">${escapeHtml(n.last_error || "—")}</span></td>

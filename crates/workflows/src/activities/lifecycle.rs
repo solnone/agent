@@ -1,10 +1,8 @@
 //! Customer notification delivery and terminal case marking activity implementations.
 
-use std::sync::Arc;
-
 use chrono::Utc;
 use domain::{LineNotifier, NewNotificationOutbox, NotificationChannel};
-use infrastructure::{DeliveryAttemptResult, NotificationOutboxService};
+use infrastructure::DeliveryAttemptResult;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
 use tracing::warn;
 use uuid::Uuid;
@@ -40,13 +38,8 @@ pub(super) async fn run_notify_line_customer(
         .await;
     };
 
-    let outbox_service = NotificationOutboxService::new(
-        Arc::clone(&activities.notification_outbox),
-        Arc::clone(&activities.line_notifier),
-        Arc::clone(&activities.audit_logs),
-        format!("temporal-notify-activity-{}", Uuid::now_v7()),
-        activities.notification_config,
-    );
+    let outbox_service = activities
+        .notification_outbox_service(format!("temporal-notify-activity-{}", Uuid::now_v7()));
     let new_entry = NewNotificationOutbox {
         dedupe_key: meta.dedupe_key,
         case_id: meta.case_id,
@@ -83,8 +76,14 @@ pub(super) async fn run_notify_line_customer(
 
 pub(super) async fn run_mark_case_terminal(
     activities: &RefundActivities,
-    input: MarkCaseTerminalInput,
+    input: &MarkCaseTerminalInput,
 ) -> Result<(), ActivityError> {
+    if !input.target_status.is_terminal() {
+        return Err(non_retryable(format!(
+            "target status {} is not terminal for case {}",
+            input.target_status, input.case_id
+        )));
+    }
     let case = load_case(&activities.cases, input.case_id).await?;
     if case.status == input.target_status || case.status.is_terminal() {
         if case.status != input.target_status {
@@ -127,13 +126,11 @@ pub(super) async fn run_mark_case_terminal(
         }),
     )
     .await;
-    if input.target_status.is_terminal() {
-        activities
-            .approvals
-            .expire_open_by_case_id(case.id)
-            .await
-            .map_err(map_domain_error)?;
-    }
+    activities
+        .approvals
+        .expire_open_by_case_id(case.id)
+        .await
+        .map_err(map_domain_error)?;
     Ok(())
 }
 
