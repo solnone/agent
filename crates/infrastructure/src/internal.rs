@@ -2,7 +2,10 @@
 
 use std::{collections::HashSet, time::Duration};
 
+use chrono::{DateTime, Utc};
+use domain::DomainError;
 use reqwest::Client;
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, Statement};
 use secrecy::SecretString;
 
 const HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
@@ -59,6 +62,26 @@ pub(crate) fn normalize_rotated_keys<E>(
         normalized.push((trimmed_kid.to_owned(), secret));
     }
     Ok((trimmed_primary, normalized))
+}
+
+/// Executes a bounded PostgreSQL batch purge query taking `($1: cutoff, $2: limit)` and returns rows affected.
+pub(crate) async fn pg_purge_batch(
+    db: &DatabaseConnection,
+    sql: &str,
+    cutoff: DateTime<Utc>,
+    batch_limit: u64,
+    label: &str,
+) -> Result<u64, DomainError> {
+    let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
+    let res = db
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            [cutoff.fixed_offset().into(), limit.into()],
+        ))
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("{label}: {err}")))?;
+    Ok(res.rows_affected())
 }
 
 /// Removes up to `batch_limit` (at least 1) entries from `map` matching `sort_key`,

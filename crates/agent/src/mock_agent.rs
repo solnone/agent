@@ -88,7 +88,8 @@ impl RefundAgent for MockRefundAgent {
 
         let safe_turns = collect_safe_customer_turns(&input);
         let combined = safe_turns.join("\n");
-        if !has_refund_intent(&combined) && !is_order_inquiry(&combined) {
+        let combined_lower = combined.to_ascii_lowercase();
+        if !has_refund_intent(&combined_lower) && !is_order_inquiry(&combined_lower) {
             let decision = RefundIntentDecision::OutOfScope {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
                     .to_owned(),
@@ -116,6 +117,10 @@ impl RefundAgent for MockRefundAgent {
     }
 }
 
+fn map_tool_err(err: &rig_core::tool::ToolExecutionError) -> AgentError {
+    AgentError::ToolExecution(err.to_string())
+}
+
 async fn run_mock_reasoning(
     lookup_tool: &LookupOrderTool,
     policy_tool: &CheckRefundPolicyTool,
@@ -130,7 +135,7 @@ async fn run_mock_reasoning(
         let lookup = lookup_tool
             .call(&mut ctx, LookupOrderArgs { order_no: None })
             .await
-            .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+            .map_err(|e| map_tool_err(&e))?;
         return Ok(RefundIntentDecision::NeedClarification {
             missing_fields: if reason.is_some() {
                 vec!["order_no".to_owned()]
@@ -149,7 +154,7 @@ async fn run_mock_reasoning(
             },
         )
         .await
-        .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+        .map_err(|e| map_tool_err(&e))?;
 
     let Some(summary) = lookup.orders.into_iter().next() else {
         return Ok(RefundIntentDecision::NeedClarification {
@@ -185,7 +190,7 @@ async fn run_mock_reasoning(
             },
         )
         .await
-        .map_err(|err| AgentError::ToolExecution(err.to_string()))?;
+        .map_err(|e| map_tool_err(&e))?;
 
     let summary_note = if preview.requires_human_review {
         format!(
@@ -249,45 +254,46 @@ fn format_missing_order_reply(orders: &[OrderSummary], has_reason: bool) -> Stri
     format!("為您查詢到以下訂單：\n{}\n\n{follow_up}", lines.join("\n"))
 }
 
-fn is_order_inquiry(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "查訂單",
-        "查詢訂單",
-        "現有訂單",
-        "我的訂單",
-        "哪些訂單",
-        "所有訂單",
-        "訂單列表",
-        "訂單查詢",
-        "my orders",
-        "list orders",
-        "check orders",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+fn contains_any_keyword(lower_text: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|kw| lower_text.contains(kw))
 }
 
-fn has_refund_intent(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    [
-        "退貨",
-        "退款",
-        "退費",
-        "取消訂單",
-        "refund",
-        "cancel",
-        "ord-",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
+fn is_order_inquiry(lower_text: &str) -> bool {
+    contains_any_keyword(
+        lower_text,
+        &[
+            "查訂單",
+            "查詢訂單",
+            "現有訂單",
+            "我的訂單",
+            "哪些訂單",
+            "所有訂單",
+            "訂單列表",
+            "訂單查詢",
+            "my orders",
+            "list orders",
+            "check orders",
+        ],
+    )
+}
+
+fn has_refund_intent(lower_text: &str) -> bool {
+    contains_any_keyword(
+        lower_text,
+        &[
+            "退貨",
+            "退款",
+            "退費",
+            "取消訂單",
+            "refund",
+            "cancel",
+            "ord-",
+        ],
+    )
 }
 
 fn extract_refund_reason_from_turn(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
-    REASON_KEYWORDS
-        .iter()
-        .any(|kw| lower.contains(kw))
+    contains_any_keyword(&text.to_ascii_lowercase(), &REASON_KEYWORDS)
         .then(|| text.trim().to_owned())
 }
 
@@ -299,14 +305,13 @@ fn extract_refund_reason_from_turns(safe_turns: &[&str]) -> Option<String> {
 }
 
 #[cfg(test)]
-fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String> {
-    let safe_turns = collect_safe_customer_turns(input);
-    extract_refund_reason_from_turns(&safe_turns)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String> {
+        let safe_turns = collect_safe_customer_turns(input);
+        extract_refund_reason_from_turns(&safe_turns)
+    }
 
     #[test]
     fn extract_order_no_and_reason_handle_casing_and_short_tokens() {

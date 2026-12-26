@@ -14,7 +14,7 @@ use crate::{error::AgentError, intent::ToolCallAuditRecord};
 
 pub use check_policy::{CheckRefundPolicyArgs, CheckRefundPolicyTool, PolicyPreviewOutput};
 pub use lookup_order::{LookupOrderArgs, LookupOrderOutput, LookupOrderTool, OrderSummary};
-pub use submit_decision::SubmitRefundDecisionTool;
+pub(crate) use submit_decision::SubmitRefundDecisionTool;
 
 /// Shared per-request recorder capturing executed tool calls for audit trails.
 pub type ToolTraceRecorder = Arc<Mutex<Vec<ToolCallAuditRecord>>>;
@@ -48,7 +48,7 @@ pub(super) fn read_only_tool_annotations(title: &str) -> ToolAnnotations {
         .with_open_world(false)
 }
 
-pub(super) fn parse_tool_args_or_record<T: DeserializeOwned>(
+fn parse_tool_args_or_record<T: DeserializeOwned>(
     trace: &ToolTraceRecorder,
     tool_name: &str,
     args_val: serde_json::Value,
@@ -65,7 +65,7 @@ pub(super) fn parse_tool_args_or_record<T: DeserializeOwned>(
     })
 }
 
-pub(super) fn serialize_tool_output<T: Serialize>(
+fn serialize_tool_output<T: Serialize>(
     tool_name: &str,
     output: &T,
 ) -> Result<serde_json::Value, AgentError> {

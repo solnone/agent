@@ -35,6 +35,7 @@ fn map_ingested_to_outcome(
             workflow_id,
             attachment_id,
         } => Ok((workflow_id, attachment_id, false)),
+        IngestedEvent::Followed => Ok((default_workflow_id(customer_line_id), None, false)),
         IngestedEvent::Deduplicated {
             workflow_id,
             attachment_id,

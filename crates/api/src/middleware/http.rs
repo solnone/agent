@@ -31,6 +31,15 @@ pub(super) fn extract_or_generate_trace_id(headers: &HeaderMap) -> String {
         .map_or_else(|| Uuid::new_v4().to_string(), str::to_owned)
 }
 
+pub(super) fn trace_id_from_extensions(
+    extensions: &axum::http::Extensions,
+    headers: &HeaderMap,
+) -> String {
+    extensions
+        .get::<TraceId>()
+        .map_or_else(|| extract_or_generate_trace_id(headers), |t| t.0.clone())
+}
+
 /// Request trace identifier extracted from `x-request-id` or generated per request.
 #[derive(Debug, Clone)]
 pub struct TraceId(pub String);
@@ -45,11 +54,7 @@ where
         parts: &mut axum::http::request::Parts,
         _state: &S,
     ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
-        let value = parts
-            .extensions
-            .get::<Self>()
-            .cloned()
-            .unwrap_or_else(|| Self(extract_or_generate_trace_id(&parts.headers)));
+        let value = Self(trace_id_from_extensions(&parts.extensions, &parts.headers));
         std::future::ready(Ok(value))
     }
 }
@@ -67,6 +72,24 @@ fn method_label(method: &Method) -> SharedString {
     }
 }
 
+fn status_label(status: StatusCode) -> SharedString {
+    match status {
+        StatusCode::OK => SharedString::const_str("200"),
+        StatusCode::CREATED => SharedString::const_str("201"),
+        StatusCode::NO_CONTENT => SharedString::const_str("204"),
+        StatusCode::BAD_REQUEST => SharedString::const_str("400"),
+        StatusCode::UNAUTHORIZED => SharedString::const_str("401"),
+        StatusCode::FORBIDDEN => SharedString::const_str("403"),
+        StatusCode::NOT_FOUND => SharedString::const_str("404"),
+        StatusCode::CONFLICT => SharedString::const_str("409"),
+        StatusCode::TOO_MANY_REQUESTS => SharedString::const_str("429"),
+        StatusCode::INTERNAL_SERVER_ERROR => SharedString::const_str("500"),
+        StatusCode::SERVICE_UNAVAILABLE => SharedString::const_str("503"),
+        StatusCode::GATEWAY_TIMEOUT => SharedString::const_str("504"),
+        other => SharedString::from_owned(other.as_str().to_owned()),
+    }
+}
+
 /// Route-layer middleware recording Prometheus request counters and latency histograms
 /// keyed by matched route template.
 pub async fn record_http_metrics(req: Request, next: Next) -> Response {
@@ -78,7 +101,7 @@ pub async fn record_http_metrics(req: Request, next: Next) -> Response {
     );
 
     let response = next.run(req).await;
-    let status = SharedString::from_owned(response.status().as_str().to_owned());
+    let status = status_label(response.status());
     let duration_secs = start.elapsed().as_secs_f64();
 
     metrics::counter!(
@@ -160,10 +183,7 @@ pub async fn trace_and_security_headers(mut req: Request, next: Next) -> Respons
 
 /// Middleware enforcing an upper bound on HTTP request execution latency.
 pub async fn request_timeout(req: Request, next: Next) -> Response {
-    let trace_id = req.extensions().get::<TraceId>().map_or_else(
-        || extract_or_generate_trace_id(req.headers()),
-        |t| t.0.clone(),
-    );
+    let trace_id = trace_id_from_extensions(req.extensions(), req.headers());
 
     match tokio::time::timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS), next.run(req)).await {
         Ok(resp) => resp,

@@ -272,11 +272,6 @@ impl RigRefundAgent {
     ) -> (&'static str, AgentError) {
         let detail = format!("{} failed: {err}", log_ctx.stage);
         let message_count = log_ctx.messages.len();
-        let prompt_bytes = if is_auth_error(err) {
-            None
-        } else {
-            Some(estimate_prompt_bytes(log_ctx.messages))
-        };
         if is_auth_error(err) {
             error!(
                 provider = self.meta.provider,
@@ -302,7 +297,7 @@ impl RigRefundAgent {
             );
         }
 
-        let prompt_bytes = prompt_bytes.unwrap_or(0);
+        let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
         if is_model_not_found_error(err) {
             error!(
                 provider = self.meta.provider,
@@ -693,27 +688,12 @@ impl RefundAgent for RigRefundAgent {
                 effective_deadline,
             )
             .await?;
-        let mut decision = sanitize_agent_decision(raw_decision);
-        if let RefundIntentDecision::ReadyForEvaluation { ref order_no, .. } = decision {
-            let owned = self
-                .orders
-                .find_by_order_no_for_customer(order_no, &input.customer_line_id)
-                .await
-                .map_err(AgentError::Domain)?;
-            if owned.is_none() {
-                warn!(
-                    customer_line_id = %input.customer_line_id,
-                    order_no = %order_no,
-                    "downgrading ReadyForEvaluation with unowned or unknown order_no to NeedClarification"
-                );
-                decision = sanitize_agent_decision(RefundIntentDecision::NeedClarification {
-                    missing_fields: vec!["order_no".to_owned()],
-                    reply_text: format!(
-                        "查無屬於您帳號的訂單編號「{order_no}」，請確認訂單編號是否正確，或直接回覆「查詢現有訂單」。"
-                    ),
-                });
-            }
-        }
+        let decision = self
+            .verify_ready_order_ownership(
+                sanitize_agent_decision(raw_decision),
+                &input.customer_line_id,
+            )
+            .await?;
 
         Ok(finalize_analysis(
             audit_ctx,
@@ -723,5 +703,38 @@ impl RefundAgent for RigRefundAgent {
             llm_usage.as_ref(),
         )
         .await)
+    }
+}
+
+impl RigRefundAgent {
+    async fn verify_ready_order_ownership(
+        &self,
+        decision: RefundIntentDecision,
+        customer_line_id: &str,
+    ) -> Result<RefundIntentDecision, AgentError> {
+        let RefundIntentDecision::ReadyForEvaluation { ref order_no, .. } = decision else {
+            return Ok(decision);
+        };
+        let owned = self
+            .orders
+            .find_by_order_no_for_customer(order_no, customer_line_id)
+            .await
+            .map_err(AgentError::Domain)?;
+        if owned.is_some() {
+            return Ok(decision);
+        }
+        warn!(
+            customer_line_id = %customer_line_id,
+            order_no = %order_no,
+            "downgrading ReadyForEvaluation with unowned or unknown order_no to NeedClarification"
+        );
+        Ok(sanitize_agent_decision(
+            RefundIntentDecision::NeedClarification {
+                missing_fields: vec!["order_no".to_owned()],
+                reply_text: format!(
+                    "查無屬於您帳號的訂單編號「{order_no}」，請確認訂單編號是否正確，或直接回覆「查詢現有訂單」。"
+                ),
+            },
+        ))
     }
 }

@@ -17,7 +17,6 @@ use crate::config::NotificationOutboxConfig;
 const MAX_ERROR_CHARS: usize = 1_024;
 const MAX_BATCHES_PER_TICK: usize = 5;
 
-/// Outcome of a single immediate delivery attempt against an outbox record.
 /// Conditionally starts the background notification outbox relay loop when `config.enabled` is true.
 pub fn spawn_notification_outbox_relay(
     config: NotificationOutboxConfig,
@@ -51,6 +50,7 @@ pub fn spawn_notification_outbox_relay(
     Some(relay_service.spawn_relay_loop(shutdown_rx))
 }
 
+/// Outcome of a single immediate delivery attempt against an outbox record.
 #[derive(Debug, Clone)]
 pub enum DeliveryAttemptResult {
     /// Entry was successfully delivered and transitioned to `SENT`.

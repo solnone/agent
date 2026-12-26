@@ -23,7 +23,7 @@ use super::finalization::{
 };
 use super::rig_agent::{format_timeout, is_slow_call};
 use super::tool_loop::{execute_read_only_calls, execute_turn_tool_calls};
-use super::usage::{LlmUsageAccumulator, record_call_usage_metrics};
+use super::usage::{LlmUsageAccumulator, LlmUsageSummary, record_call_usage_metrics};
 use super::*;
 use crate::{
     intent::{RefundIntentDecision, RefundIntentEnvelope},

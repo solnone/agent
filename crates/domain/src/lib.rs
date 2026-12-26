@@ -16,7 +16,7 @@ pub use error::DomainError;
 pub use model::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTask, AuditLogEntry, CaseAttachment,
     CreateCaseAttachment, DEFAULT_NOTIFICATION_MAX_ATTEMPTS, DownloadedLineContent,
-    IdempotencyRecord, IdempotencyStatus, MAX_ATTACHMENT_BYTES, ManualResolutionKind, NewAuditLog,
+    IdempotencyStatus, MAX_ATTACHMENT_BYTES, ManualResolutionKind, NewAuditLog,
     NewNotificationOutbox, NotificationChannel, NotificationEventKind, NotificationListFilter,
     NotificationOutboxEntry, NotificationStatus, NotificationStatusCounts, Order, OrderStatus,
     RateLimitDecision, RefundCase, RefundCaseStatus, RefundTransaction, RefundTxStatus, RiskLevel,

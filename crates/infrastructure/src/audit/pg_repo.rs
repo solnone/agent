@@ -198,12 +198,13 @@ impl AuditLogRepository for PgAuditLogRepository {
         if up_to_id <= 0 {
             return Ok(HashMap::new());
         }
+        let max_shard = i32::from(MAX_AUDIT_CHAIN_SHARDS - 1);
         let rows = self
             .db
             .query_all_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "SELECT s.shard_id::smallint AS shard_id, latest.entry_hash \
-                 FROM generate_series(0, 63) AS s(shard_id) \
+                 FROM generate_series(0, $2) AS s(shard_id) \
                  CROSS JOIN LATERAL ( \
                      SELECT entry_hash \
                      FROM audit_logs \
@@ -211,7 +212,7 @@ impl AuditLogRepository for PgAuditLogRepository {
                      ORDER BY id DESC \
                      LIMIT 1 \
                  ) AS latest",
-                [up_to_id.into()],
+                [up_to_id.into(), max_shard.into()],
             ))
             .await
             .map_err(|err| {
@@ -232,17 +233,18 @@ impl AuditLogRepository for PgAuditLogRepository {
     }
 
     async fn distinct_shard_ids(&self) -> Result<Vec<i16>, DomainError> {
+        let max_shard = i32::from(MAX_AUDIT_CHAIN_SHARDS - 1);
         let rows = self
             .db
             .query_all_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "SELECT s.shard_id::smallint AS shard_id \
-                 FROM generate_series(0, 63) AS s(shard_id) \
+                 FROM generate_series(0, $1) AS s(shard_id) \
                  WHERE EXISTS ( \
                      SELECT 1 FROM audit_logs WHERE shard_id = s.shard_id::smallint \
                  ) \
                  ORDER BY s.shard_id ASC",
-                [],
+                [max_shard.into()],
             ))
             .await
             .map_err(|err| {
@@ -291,7 +293,7 @@ impl AuditLogRepository for PgAuditLogRepository {
             return Ok(Vec::new());
         }
         let mut query = audit_logs::Entity::find()
-            .filter(audit_logs::Column::Action.is_in(actions.iter().cloned()));
+            .filter(audit_logs::Column::Action.is_in(actions.iter().map(String::as_str)));
         if after_id > 0 {
             query = query.filter(audit_logs::Column::Id.gt(after_id));
         }

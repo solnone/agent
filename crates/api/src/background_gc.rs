@@ -4,15 +4,15 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use domain::{
-    AttachmentStorage, AuditLogRepository, CaseAttachmentRepository, DomainError, IdempotencyStore,
-    NotificationOutboxRepository, RateLimitStore, TokenRevocationStore,
+    DomainError, IdempotencyStore, NotificationOutboxRepository, RateLimitStore,
+    TokenRevocationStore,
 };
 use infrastructure::{AttachmentIngestionService, BackgroundLeaderLock};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
-pub(crate) const BACKGROUND_GC_INTERVAL_SECS: u64 = 900;
-pub(crate) const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
+const BACKGROUND_GC_INTERVAL_SECS: u64 = 900;
+const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
 const BACKGROUND_GC_MAX_BATCHES_PER_TICK: usize = 10;
 
 pub(crate) struct BackgroundGcTargets {
@@ -21,9 +21,7 @@ pub(crate) struct BackgroundGcTargets {
     pub(crate) rate_limits: Arc<dyn RateLimitStore>,
     pub(crate) token_revocations: Arc<dyn TokenRevocationStore>,
     pub(crate) notification_outbox: Arc<dyn NotificationOutboxRepository>,
-    pub(crate) attachments: Arc<dyn CaseAttachmentRepository>,
-    pub(crate) attachment_storage: Arc<dyn AttachmentStorage>,
-    pub(crate) audit_logs: Arc<dyn AuditLogRepository>,
+    pub(crate) attachment_gc: AttachmentIngestionService,
     pub(crate) outbox_retention_days: u64,
     pub(crate) orphan_attachment_retention_days: u64,
 }
@@ -57,7 +55,7 @@ where
     }
 }
 
-pub(crate) async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
+async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
     let lease = match targets.leader_lock.try_acquire().await {
         Ok(Some(lease)) => lease,
         Ok(None) => {
@@ -101,13 +99,10 @@ pub(crate) async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: 
 
     let orphan_days = i64::try_from(targets.orphan_attachment_retention_days).unwrap_or(7);
     let orphan_cutoff = now - ChronoDuration::days(orphan_days);
-    let attachment_gc = AttachmentIngestionService::new(
-        Arc::clone(&targets.attachments),
-        Arc::clone(&targets.attachment_storage),
-        Arc::clone(&targets.audit_logs),
-    );
     drain_gc_table("orphan_case_attachments", || {
-        attachment_gc.purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
+        targets
+            .attachment_gc
+            .purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
     })
     .await;
 
@@ -138,6 +133,8 @@ pub(crate) fn spawn_background_gc_task(
 
 #[cfg(test)]
 mod tests {
+    use domain::{AttachmentStorage, CaseAttachmentRepository};
+
     use super::*;
 
     #[tokio::test]
@@ -181,9 +178,11 @@ mod tests {
             notification_outbox: Arc::new(
                 infrastructure::InMemoryNotificationOutboxRepository::new(),
             ),
-            attachments: Arc::clone(&attachments) as Arc<dyn CaseAttachmentRepository>,
-            attachment_storage: Arc::clone(&storage) as Arc<dyn AttachmentStorage>,
-            audit_logs: Arc::new(infrastructure::InMemoryAuditLogRepository::new()),
+            attachment_gc: AttachmentIngestionService::new(
+                Arc::clone(&attachments) as Arc<dyn CaseAttachmentRepository>,
+                Arc::clone(&storage) as Arc<dyn AttachmentStorage>,
+                Arc::new(infrastructure::InMemoryAuditLogRepository::new()),
+            ),
             outbox_retention_days: 30,
             orphan_attachment_retention_days: 7,
         };

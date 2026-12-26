@@ -1,4 +1,4 @@
-import { authHeaders, fetchJson, out } from "./api.js";
+import { authHeaders, escapeHtml, fetchJson, out } from "./api.js";
 import { getCurrentUserRole, getJwtToken, isCurrentSeq, nextSeq } from "./state.js";
 
 const DEFAULT_PAGE_SIZE = 20;
@@ -13,7 +13,17 @@ export function createPagerState(initialPageSize = DEFAULT_PAGE_SIZE) {
 
 export function renderEmptyRow(tbody, colspan, text) {
   if (!tbody) return;
-  tbody.innerHTML = `<tr><td colspan="${colspan}" class="muted">${text}</td></tr>`;
+  tbody.innerHTML = `<tr><td colspan="${colspan}" class="muted">${escapeHtml(text)}</td></tr>`;
+}
+
+export function buildStatusPagedUrl(basePath, status, { fetchLimit, offset }) {
+  const params = new URLSearchParams();
+  if (status && status !== "ALL") {
+    params.set("status", status);
+  }
+  params.set("limit", String(fetchLimit));
+  params.set("offset", String(offset));
+  return `${basePath}?${params.toString()}`;
 }
 
 /**

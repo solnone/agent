@@ -235,9 +235,10 @@ pub async fn login(
     let password_secret = SecretString::from(req.password);
     let Some(user) = maybe_user else {
         // Equalize Argon2id CPU work off the async executor even when the email does not exist.
+        // Propagate AUTH_BUSY (503) identically for known and unknown emails to avoid enumeration.
         let _ =
             verify_password_guarded(password_secret, dummy_password_hash().to_owned(), &trace_id)
-                .await;
+                .await?;
         record_login_failure("invalid_credentials", &client_ip, &trace_id);
         return Err(ApiError::unauthorized("invalid email or password").with_trace_id(&trace_id));
     };

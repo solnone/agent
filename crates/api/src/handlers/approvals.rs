@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::{
     error::{ApiError, ErrorEnvelope, ResultExt as _},
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, MAX_REVIEW_NOTE_CHARS, append_audit_logged,
-        load_case, paginate_params, validate_bounded_text,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, ListPaginationQuery, MAX_REVIEW_NOTE_CHARS,
+        append_audit_logged, load_case, paginate_params, validate_bounded_text,
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -30,8 +30,6 @@ use crate::{
 };
 
 const APPROVAL_DECISION_SCOPE: &str = "api:approval:decision";
-
-use crate::handlers::common::ListPaginationQuery;
 
 /// Serialized HITL approval task returned by approval APIs.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -151,7 +149,7 @@ pub async fn list_pending_approvals(
         state.attachments.list_by_case_ids(&loaded_case_ids),
         state.attachments.list_by_workflow_ids(&workflow_ids),
     )
-    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    .map_api_err(&trace_id)?;
 
     let attachment_counts =
         count_attachments_by_case(&cases_by_id, &case_attachments, &workflow_attachments);
@@ -336,7 +334,7 @@ async fn process_approval_decision(
                 }
             }
         }
-        Err(err) => return Err(ApiError::from(err).with_trace_id(trace_id)),
+        Err(err) => return Err(err).map_api_err(trace_id),
     };
 
     append_audit_logged(

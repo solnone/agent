@@ -83,11 +83,10 @@ impl LookupOrderTool {
             .order_no
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+            .filter(|s| !s.is_empty());
 
         let res = match trimmed {
-            Some(ref no) => self
+            Some(no) => self
                 .orders
                 .find_by_order_no_for_customer(no, &self.customer_line_id)
                 .await

@@ -135,6 +135,12 @@ export function riskBadge(risk) {
   return `<span class="badge ${escapeHtml(label.toLowerCase())}">${escapeHtml(label)}</span>`;
 }
 
+export function renderDecisionButtons(safeTaskId) {
+  return `<button type="button" class="approve" data-action="decide" data-task-id="${safeTaskId}" data-decision="APPROVE">核准</button>
+    <button type="button" class="reject" data-action="decide" data-task-id="${safeTaskId}" data-decision="REJECT">拒絕</button>
+    <button type="button" class="info" data-action="decide" data-task-id="${safeTaskId}" data-decision="REQUEST_INFO">要求補件</button>`;
+}
+
 export function generateOrderNo() {
   const suffix = String(Date.now()).slice(-6);
   const rand = Math.floor(Math.random() * 90 + 10);

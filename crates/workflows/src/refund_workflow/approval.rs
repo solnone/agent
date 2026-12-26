@@ -26,7 +26,7 @@ use super::{
     push_history_turn,
 };
 
-pub(super) enum HumanStepOutcome {
+enum HumanStepOutcome {
     Approved,
     Rejected(Option<String>),
     RequestInfo(Option<String>),
@@ -158,7 +158,7 @@ pub(super) async fn handle_human_review_step(
                 complete_case_terminal(
                     ctx,
                     eval.case_id,
-                    eval.order_no.clone(),
+                    &eval.order_no,
                     RefundCaseStatus::FailedManualReview,
                     timeout_reason,
                     &msg,

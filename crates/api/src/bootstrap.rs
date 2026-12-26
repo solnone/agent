@@ -46,10 +46,10 @@ enum PasswordSource {
 /// Parsed CLI options for `refund-api bootstrap-admin`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BootstrapCliArgs {
-    pub email: Option<String>,
-    pub role: UserRole,
-    pub password_source: PasswordSource,
-    pub update_existing: bool,
+    email: Option<String>,
+    role: UserRole,
+    password_source: PasswordSource,
+    update_existing: bool,
 }
 
 /// Parsed CLI action for `refund-api bootstrap-admin`.
@@ -60,12 +60,11 @@ enum BootstrapCliAction {
 }
 
 /// Request payload passed to [`bootstrap_user_with_repos`].
-#[derive(Clone)]
 struct BootstrapUserRequest {
-    pub email: String,
-    pub password: SecretString,
-    pub role: UserRole,
-    pub update_existing: bool,
+    email: String,
+    password: SecretString,
+    role: UserRole,
+    update_existing: bool,
 }
 
 /// Outcome of an idempotent bootstrap attempt.
@@ -78,14 +77,14 @@ enum BootstrapOutcome {
 
 impl BootstrapOutcome {
     /// Returns the resulting user record regardless of branch taken.
-    pub const fn user(&self) -> &User {
+    const fn user(&self) -> &User {
         match self {
             Self::Created(u) | Self::Updated(u) | Self::AlreadyExists(u) => u,
         }
     }
 
     /// Returns a concise machine-readable label for the action performed.
-    pub const fn action_label(&self) -> &'static str {
+    const fn action_label(&self) -> &'static str {
         match self {
             Self::Created(_) => "created",
             Self::Updated(_) => "updated",

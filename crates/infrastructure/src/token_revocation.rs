@@ -62,25 +62,20 @@ impl TokenRevocationStore for PgTokenRevocationStore {
         now: DateTime<Utc>,
         batch_limit: u64,
     ) -> Result<u64, DomainError> {
-        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX).max(1);
-        let res = self
-            .db
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM revoked_tokens \
-                 WHERE jti IN ( \
-                     SELECT jti FROM revoked_tokens \
-                     WHERE expires_at <= $1 \
-                     ORDER BY expires_at ASC \
-                     LIMIT $2 \
-                 )",
-                [now.fixed_offset().into(), limit.into()],
-            ))
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("token revocation purge failed: {err}"))
-            })?;
-        Ok(res.rows_affected())
+        crate::internal::pg_purge_batch(
+            &self.db,
+            "DELETE FROM revoked_tokens \
+             WHERE jti IN ( \
+                 SELECT jti FROM revoked_tokens \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC \
+                 LIMIT $2 \
+             )",
+            now,
+            batch_limit,
+            "token revocation purge failed",
+        )
+        .await
     }
 }
 

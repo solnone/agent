@@ -128,7 +128,7 @@ pub(crate) async fn finalize_analysis(
     }
 }
 
-pub(crate) async fn record_analysis_audit(
+async fn record_analysis_audit(
     ctx: AnalysisAuditContext<'_>,
     decision: &RefundIntentDecision,
     tool_calls: &[ToolCallAuditRecord],

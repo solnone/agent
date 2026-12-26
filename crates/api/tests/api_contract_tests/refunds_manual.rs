@@ -1,25 +1,14 @@
-#![allow(unused_imports)]
-
-use std::sync::Arc;
-
-use api::{InMemoryTestContext, build_router, state::AppState};
-use async_trait::async_trait;
 use axum::{
     Router,
-    body::Body,
-    http::{Method, Request, StatusCode},
+    http::{Method, StatusCode},
 };
-use chrono::{Duration, Utc};
 use domain::{
-    ApprovalTask, ApprovalTaskRepository, AuditLogRepository, CaseAttachmentRepository,
-    CreateRefundCase, Currency, DomainError, GatewayRefundRequest, Money, OrderRepository,
-    OrderStatus, PaymentGateway, RefundCase, RefundCaseRepository, RefundCaseStatus,
-    RefundTransactionRepository, RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
+    AuditLogRepository, CreateRefundCase, Currency, GatewayRefundRequest, Money, OrderRepository,
+    OrderStatus, PaymentGateway, RefundCaseRepository, RefundCaseStatus,
+    RefundTransactionRepository, RefundTxStatus, RiskLevel, UserRepository,
 };
-use infrastructure::{FaultMode, PasswordService, compute_line_signature, seed_demo_data};
-use secrecy::SecretString;
+use infrastructure::{FaultMode, seed_demo_data};
 use serde_json::{Value, json};
-use tower::ServiceExt;
 
 use crate::support::*;
 

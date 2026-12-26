@@ -19,7 +19,8 @@ use uuid::Uuid;
 use crate::{
     error::{ApiError, ResultExt as _},
     handlers::common::{
-        ADMIN_ONLY_ROLES, hash_password_blocking, paginate_params, parse_optional_from_str,
+        ADMIN_ONLY_ROLES, ListPaginationQuery, audit_user_event_as, hash_password_blocking,
+        paginate_params, parse_optional_from_str,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -51,8 +52,6 @@ impl From<User> for UserDto {
         }
     }
 }
-
-use crate::handlers::common::{ListPaginationQuery, audit_user_event_as};
 
 /// Request payload for creating a new internal operator account.
 #[derive(Clone, Deserialize, ToSchema)]
@@ -145,7 +144,7 @@ pub async fn create_user(
     require_role(&actor, ADMIN_ONLY_ROLES, &trace_id)?;
 
     let email = validate_user_email(&req.email).map_api_err(&trace_id)?;
-    let role = UserRole::from_str(&req.role).map_api_err(&trace_id)?;
+    let role = UserRole::from_str(req.role.trim()).map_api_err(&trace_id)?;
     let password = SecretString::from(req.password);
     validate_user_password(&password).map_api_err(&trace_id)?;
 
@@ -202,14 +201,16 @@ pub async fn update_user(
     require_role(&actor, ADMIN_ONLY_ROLES, &trace_id)?;
 
     let mfa_reset = req.reset_mfa == Some(true);
-    if req.role.is_none() && req.is_active.is_none() && req.password.is_none() && !mfa_reset {
+    let parsed_role = parse_optional_from_str::<UserRole>(req.role.as_deref(), "role", &trace_id)?;
+    if req.role.as_deref().is_some_and(|r| r.trim().is_empty()) {
+        return Err(ApiError::bad_request("role must not be empty").with_trace_id(&trace_id));
+    }
+    if parsed_role.is_none() && req.is_active.is_none() && req.password.is_none() && !mfa_reset {
         return Err(ApiError::bad_request(
             "at least one of role, is_active, password, or reset_mfa=true must be provided",
         )
         .with_trace_id(&trace_id));
     }
-
-    let parsed_role = parse_optional_from_str::<UserRole>(req.role.as_deref(), "role", &trace_id)?;
 
     if user_id == actor.sub && mfa_reset {
         return Err(ApiError::conflict(

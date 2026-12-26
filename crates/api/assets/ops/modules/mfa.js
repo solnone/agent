@@ -1,5 +1,5 @@
 import { authHeaders, fetchJson, out, withButtonBusy } from "./api.js";
-import { initModalDialog } from "./dialog.js";
+import { closeModalDialog, initModalDialog } from "./dialog.js";
 import { getJwtToken } from "./state.js";
 
 let mfaDialogInitialized = false;
@@ -204,10 +204,5 @@ export async function openMfaDialog() {
 }
 
 export function closeMfaDialog() {
-  const { dialog } = getMfaElements();
-  if (dialog?.open) {
-    dialog.close("cancel");
-  } else {
-    resetMfaForms();
-  }
+  closeModalDialog(getMfaElements().dialog, resetMfaForms);
 }

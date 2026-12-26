@@ -147,7 +147,7 @@ pub(crate) async fn enqueue_outbox_in_tx(
         })?;
 
     let inserted = exec_res.rows_affected() > 0;
-    let entry = find_outbox_by_dedupe_in_tx(db_tx, &input.dedupe_key)
+    let entry = find_outbox_by_dedupe(db_tx, &input.dedupe_key)
         .await?
         .ok_or_else(|| {
             DomainError::Infrastructure(format!(
@@ -159,19 +159,45 @@ pub(crate) async fn enqueue_outbox_in_tx(
     Ok((entry, inserted))
 }
 
-/// Loads an existing outbox entry by `dedupe_key` within an active transaction.
-pub(crate) async fn find_outbox_by_dedupe_in_tx(
-    db_tx: &DatabaseTransaction,
+/// Loads an existing outbox entry by `dedupe_key` using any `SeaORM` connection or transaction.
+pub(crate) async fn find_outbox_by_dedupe(
+    db: &impl ConnectionTrait,
     dedupe_key: &str,
 ) -> Result<Option<NotificationOutboxEntry>, DomainError> {
     let row = notification_outbox::Entity::find()
         .filter(notification_outbox::Column::DedupeKey.eq(dedupe_key))
-        .one(db_tx)
+        .one(db)
         .await
         .map_err(|err| {
             DomainError::Infrastructure(format!("notification outbox lookup failed: {err}"))
         })?;
     row.map(model_to_domain).transpose()
+}
+
+async fn apply_fenced_outbox_update(
+    db: &DatabaseConnection,
+    sql: &str,
+    params: impl IntoIterator<Item = sea_orm::Value>,
+    id: Uuid,
+    worker_id: &str,
+    op_label: &str,
+) -> Result<NotificationOutboxEntry, DomainError> {
+    let row = notification_outbox::Model::find_by_statement(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        sql,
+        params,
+    ))
+    .one(db)
+    .await
+    .map_err(|err| {
+        DomainError::Infrastructure(format!("notification outbox {op_label} failed: {err}"))
+    })?
+    .ok_or_else(|| {
+        DomainError::Conflict(format!(
+            "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
+        ))
+    })?;
+    model_to_domain(row)
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -210,16 +236,7 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
         &self,
         dedupe_key: &str,
     ) -> Result<Option<NotificationOutboxEntry>, DomainError> {
-        let row = notification_outbox::Entity::find()
-            .filter(notification_outbox::Column::DedupeKey.eq(dedupe_key))
-            .one(&self.db)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!(
-                    "notification outbox find_by_dedupe_key failed: {err}"
-                ))
-            })?;
-        row.map(model_to_domain).transpose()
+        find_outbox_by_dedupe(&self.db, dedupe_key).await
     }
 
     async fn list_filtered(
@@ -339,8 +356,8 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
         delivered_via: &str,
         sent_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
-        let row = notification_outbox::Model::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        apply_fenced_outbox_update(
+            &self.db,
             MARK_SENT_FENCED_SQL,
             [
                 id.into(),
@@ -348,18 +365,11 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
                 delivered_via.into(),
                 sent_at.fixed_offset().into(),
             ],
-        ))
-        .one(&self.db)
+            id,
+            worker_id,
+            "mark_sent",
+        )
         .await
-        .map_err(|err| {
-            DomainError::Infrastructure(format!("notification outbox mark_sent failed: {err}"))
-        })?
-        .ok_or_else(|| {
-            DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            ))
-        })?;
-        model_to_domain(row)
     }
 
     async fn mark_attempt_failed(
@@ -371,8 +381,8 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
         permanent: bool,
         failed_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
-        let row = notification_outbox::Model::find_by_statement(Statement::from_sql_and_values(
-            DbBackend::Postgres,
+        apply_fenced_outbox_update(
+            &self.db,
             MARK_ATTEMPT_FAILED_FENCED_SQL,
             [
                 id.into(),
@@ -382,20 +392,11 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
                 permanent.into(),
                 failed_at.fixed_offset().into(),
             ],
-        ))
-        .one(&self.db)
+            id,
+            worker_id,
+            "mark_attempt_failed",
+        )
         .await
-        .map_err(|err| {
-            DomainError::Infrastructure(format!(
-                "notification outbox mark_attempt_failed failed: {err}"
-            ))
-        })?
-        .ok_or_else(|| {
-            DomainError::Conflict(format!(
-                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
-            ))
-        })?;
-        model_to_domain(row)
     }
 
     async fn requeue_for_retry(
@@ -473,27 +474,20 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
         cutoff: DateTime<Utc>,
         batch_limit: u64,
     ) -> Result<u64, DomainError> {
-        let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
-        let res = self
-            .db
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM notification_outbox \
-                 WHERE id IN ( \
-                     SELECT id FROM notification_outbox \
-                     WHERE status IN ('SENT', 'DEAD_LETTER') AND updated_at <= $1 \
-                     ORDER BY updated_at ASC \
-                     LIMIT $2 \
-                 )",
-                [cutoff.fixed_offset().into(), limit.into()],
-            ))
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!(
-                    "notification outbox purge_terminal_before failed: {err}"
-                ))
-            })?;
-        Ok(res.rows_affected())
+        crate::internal::pg_purge_batch(
+            &self.db,
+            "DELETE FROM notification_outbox \
+             WHERE id IN ( \
+                 SELECT id FROM notification_outbox \
+                 WHERE status IN ('SENT', 'DEAD_LETTER') AND updated_at <= $1 \
+                 ORDER BY updated_at ASC \
+                 LIMIT $2 \
+             )",
+            cutoff,
+            batch_limit,
+            "notification outbox purge_terminal_before failed",
+        )
+        .await
     }
 }
 

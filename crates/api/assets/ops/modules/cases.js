@@ -9,9 +9,10 @@ import {
   withButtonBusy,
 } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
-import { initModalDialog } from "./dialog.js";
+import { closeModalDialog, initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
+  buildStatusPagedUrl,
   createPagerState,
   loadPaginatedTable,
   renderEmptyRow,
@@ -20,6 +21,7 @@ import {
 import {
   canReadApprovals,
   canResolveManualCases,
+  getActiveDetailCaseId,
   getCurrentUserRole,
   getJwtToken,
 } from "./state.js";
@@ -51,15 +53,7 @@ export async function loadCases() {
     pager: casesPager,
     seqChannel: "cases",
     canLoad: canReadApprovals,
-    buildUrl: ({ fetchLimit, offset }) => {
-      const params = new URLSearchParams();
-      if (filterVal && filterVal !== "ALL") {
-        params.set("status", filterVal);
-      }
-      params.set("limit", String(fetchLimit));
-      params.set("offset", String(offset));
-      return `/api/v1/cases?${params.toString()}`;
-    },
+    buildUrl: (pageParams) => buildStatusPagedUrl("/api/v1/cases", filterVal, pageParams),
     errorText: "載入案件失敗",
     emptyText: "目前無符合條件的案件",
     renderRows: ({ tbody, rows, role }) => {
@@ -115,16 +109,16 @@ function getManualDialogEls() {
   };
 }
 
+function resetManualDialogState() {
+  const { refInput, noteInput, errorEl } = getManualDialogEls();
+  pendingManualResolve = null;
+  if (refInput) refInput.value = "";
+  if (noteInput) noteInput.value = "";
+  if (errorEl) errorEl.textContent = "";
+}
+
 export function closeManualResolveDialog() {
-  const { dialog, refInput, noteInput, errorEl } = getManualDialogEls();
-  if (dialog && dialog.open) {
-    dialog.close("cancel");
-  } else {
-    pendingManualResolve = null;
-    if (refInput) refInput.value = "";
-    if (noteInput) noteInput.value = "";
-    if (errorEl) errorEl.textContent = "";
-  }
+  closeModalDialog(getManualDialogEls().dialog, resetManualDialogState);
 }
 
 export function initManualResolveDialog() {
@@ -136,12 +130,7 @@ export function initManualResolveDialog() {
 
   initModalDialog(dialog, {
     cancelBtn,
-    onClose: () => {
-      pendingManualResolve = null;
-      refInput.value = "";
-      noteInput.value = "";
-      if (errorEl) errorEl.textContent = "";
-    },
+    onClose: resetManualDialogState,
   });
 
   form.addEventListener("submit", async (event) => {
@@ -186,7 +175,9 @@ export function initManualResolveDialog() {
       out(data);
       if (ok) {
         dialog.close("submitted");
-        closeCaseDetail();
+        if (getActiveDetailCaseId() === caseId) {
+          closeCaseDetail();
+        }
         await loadCases();
       } else if (errorEl) {
         errorEl.textContent = "結案失敗，請查看下方執行結果";

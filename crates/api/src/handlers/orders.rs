@@ -90,9 +90,7 @@ fn parse_initial_order_status(
     trace_id: &str,
 ) -> Result<OrderStatus, ApiError> {
     let status = match raw_status {
-        Some(raw) => {
-            OrderStatus::from_str(raw).map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
-        }
+        Some(raw) => OrderStatus::from_str(raw).map_api_err(trace_id)?,
         None => OrderStatus::Paid,
     };
     if matches!(

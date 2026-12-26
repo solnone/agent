@@ -9,23 +9,44 @@ use crate::config::{
     types::{ConfigError, LlmProviderKind, PaymentGatewayKind},
 };
 
+fn reject_default_secret(
+    key: &'static str,
+    value: &str,
+    default: &str,
+    reason: &str,
+) -> Result<(), ConfigError> {
+    if value == default {
+        return Err(ConfigError::InsecureConfig {
+            key,
+            reason: reason.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 impl AppConfig {
     pub(super) fn validate_production(&self) -> Result<(), ConfigError> {
-        if self.jwt_secret.expose_secret() == DEV_JWT_DEFAULT {
-            return Err(ConfigError::InsecureConfig {
-                key: "JWT_SECRET",
-                reason: "default development JWT secret is forbidden in production".to_owned(),
-            });
-        }
-        if self
-            .jwt_previous_secrets
-            .iter()
-            .any(|(_, secret)| secret.expose_secret() == DEV_JWT_DEFAULT)
-        {
-            return Err(ConfigError::InsecureConfig {
-                key: "JWT_PREVIOUS_SECRETS",
-                reason: "default development JWT secret is forbidden in production".to_owned(),
-            });
+        self.validate_production_secrets()?;
+        self.validate_production_adapters()?;
+        self.validate_production_runtime_and_metrics()?;
+        self.validate_production_mfa_keys()?;
+        self.validate_production_llm_credentials()
+    }
+
+    fn validate_production_secrets(&self) -> Result<(), ConfigError> {
+        reject_default_secret(
+            "JWT_SECRET",
+            self.jwt_secret.expose_secret(),
+            DEV_JWT_DEFAULT,
+            "default development JWT secret is forbidden in production",
+        )?;
+        for (_, secret) in &self.jwt_previous_secrets {
+            reject_default_secret(
+                "JWT_PREVIOUS_SECRETS",
+                secret.expose_secret(),
+                DEV_JWT_DEFAULT,
+                "default development JWT secret is forbidden in production",
+            )?;
         }
         let line_secret = self.line_channel_secret.expose_secret();
         if line_secret.trim().is_empty() || line_secret == DEV_LINE_SECRET_DEFAULT {
@@ -34,6 +55,10 @@ impl AppConfig {
                 reason: "non-default LINE_CHANNEL_SECRET is required in production".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    fn validate_production_adapters(&self) -> Result<(), ConfigError> {
         if self.enable_line_simulator {
             return Err(ConfigError::InsecureConfig {
                 key: "ENABLE_LINE_SIMULATOR",
@@ -64,6 +89,10 @@ impl AppConfig {
                 reason: "mock payment gateway is forbidden in production".to_owned(),
             });
         }
+        Ok(())
+    }
+
+    fn validate_production_runtime_and_metrics(&self) -> Result<(), ConfigError> {
         if self
             .line_channel_access_token
             .expose_secret()
@@ -72,12 +101,12 @@ impl AppConfig {
         {
             return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
         }
-        if self.database_url.expose_secret() == crate::config::DEV_DATABASE_URL_DEFAULT {
-            return Err(ConfigError::InsecureConfig {
-                key: "DATABASE_URL",
-                reason: "default development DATABASE_URL is forbidden in production".to_owned(),
-            });
-        }
+        reject_default_secret(
+            "DATABASE_URL",
+            self.database_url.expose_secret(),
+            crate::config::DEV_DATABASE_URL_DEFAULT,
+            "default development DATABASE_URL is forbidden in production",
+        )?;
         let non_loopback_worker_metrics = self
             .worker_metrics_bind_addr
             .as_deref()
@@ -94,8 +123,7 @@ impl AppConfig {
         if self.audit_hmac_key.is_none() {
             return Err(ConfigError::MissingEnv("AUDIT_HMAC_KEY"));
         }
-        self.validate_production_mfa_keys()?;
-        self.validate_production_llm_credentials()
+        Ok(())
     }
 
     fn validate_production_mfa_keys(&self) -> Result<(), ConfigError> {
@@ -104,28 +132,25 @@ impl AppConfig {
             .encryption_key
             .as_ref()
             .ok_or(ConfigError::MissingEnv("MFA_ENCRYPTION_KEY"))?;
-        if mfa_key.expose_secret() == DEV_JWT_DEFAULT {
-            return Err(ConfigError::InsecureConfig {
-                key: "MFA_ENCRYPTION_KEY",
-                reason: "default development secret is forbidden in production".to_owned(),
-            });
-        }
+        reject_default_secret(
+            "MFA_ENCRYPTION_KEY",
+            mfa_key.expose_secret(),
+            DEV_JWT_DEFAULT,
+            "default development secret is forbidden in production",
+        )?;
         if mfa_key.expose_secret() == self.jwt_secret.expose_secret() {
             return Err(ConfigError::InsecureConfig {
                 key: "MFA_ENCRYPTION_KEY",
                 reason: "must differ from JWT_SECRET in production".to_owned(),
             });
         }
-        if self
-            .mfa
-            .previous_encryption_keys
-            .iter()
-            .any(|(_, secret)| secret.expose_secret() == DEV_JWT_DEFAULT)
-        {
-            return Err(ConfigError::InsecureConfig {
-                key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
-                reason: "default development secret is forbidden in production".to_owned(),
-            });
+        for (_, secret) in &self.mfa.previous_encryption_keys {
+            reject_default_secret(
+                "MFA_PREVIOUS_ENCRYPTION_KEYS",
+                secret.expose_secret(),
+                DEV_JWT_DEFAULT,
+                "default development secret is forbidden in production",
+            )?;
         }
         Ok(())
     }

@@ -100,40 +100,16 @@ pub async fn line_webhook(
             continue;
         };
 
-        let ingested = match event.event_type.as_str() {
-            "follow" => {
-                match ingest_line_follow_event(
-                    &state,
-                    &trace_id,
-                    webhook_event_id,
-                    customer_line_id,
-                )
-                .await?
-                {
-                    IngestedEvent::RateLimited { .. } => rate_limited += 1,
-                    IngestedEvent::Processed { .. } | IngestedEvent::Deduplicated { .. } => {}
-                }
-                continue;
-            }
-            "message" => {
-                let Some(message) = event.message.as_ref() else {
-                    continue;
-                };
-                match dispatch_line_message_event(
-                    &state,
-                    &trace_id,
-                    webhook_event_id,
-                    customer_line_id,
-                    message,
-                    event.reply_token.as_deref(),
-                )
-                .await?
-                {
-                    Some(res) => res,
-                    None => continue,
-                }
-            }
-            _ => continue,
+        let Some(ingested) = dispatch_line_event(
+            &state,
+            &trace_id,
+            webhook_event_id,
+            customer_line_id,
+            &event,
+        )
+        .await?
+        else {
+            continue;
         };
 
         match ingested {
@@ -141,6 +117,7 @@ pub async fn line_webhook(
                 processed += 1;
                 workflow_ids.push(workflow_id);
             }
+            IngestedEvent::Followed => {}
             IngestedEvent::Deduplicated { .. } => {
                 deduplicated += 1;
             }
@@ -156,6 +133,44 @@ pub async fn line_webhook(
         rate_limited,
         workflow_ids,
     }))
+}
+
+async fn dispatch_line_event(
+    state: &AppState,
+    trace_id: &str,
+    webhook_event_id: &str,
+    customer_line_id: &str,
+    event: &LineEvent,
+) -> Result<Option<IngestedEvent>, ApiError> {
+    match event.event_type.as_str() {
+        "follow" => {
+            let res = ingest_line_follow_event(state, trace_id, webhook_event_id, customer_line_id)
+                .await?;
+            Ok(Some(match res {
+                IngestedEvent::RateLimited { retry_after_secs } => {
+                    IngestedEvent::RateLimited { retry_after_secs }
+                }
+                IngestedEvent::Processed { .. }
+                | IngestedEvent::Followed
+                | IngestedEvent::Deduplicated { .. } => IngestedEvent::Followed,
+            }))
+        }
+        "message" => {
+            let Some(message) = event.message.as_ref() else {
+                return Ok(None);
+            };
+            dispatch_line_message_event(
+                state,
+                trace_id,
+                webhook_event_id,
+                customer_line_id,
+                message,
+                event.reply_token.as_deref(),
+            )
+            .await
+        }
+        _ => Ok(None),
+    }
 }
 
 async fn dispatch_line_message_event(
@@ -236,13 +251,7 @@ async fn ingest_line_follow_event(
                 .await
                 .map_api_err(trace_id)?;
 
-            Ok((
-                IngestedEvent::Processed {
-                    workflow_id: String::new(),
-                    attachment_id: None,
-                },
-                json!({ "followed": true }),
-            ))
+            Ok((IngestedEvent::Followed, json!({ "followed": true })))
         },
     )
     .await

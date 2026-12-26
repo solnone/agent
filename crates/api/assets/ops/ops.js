@@ -124,7 +124,8 @@ function updateAuthUi(roleLabel) {
     verifyAuditBtn?.classList.add("hidden");
     refreshLineUsersBtn?.classList.add("hidden");
     if (roleHint) {
-      roleHint.textContent = "請先登入；建立訂單與自動帶入最近 LINE 用戶需 ADMIN 角色";
+      roleHint.textContent =
+        "請先登入；建立訂單需 ADMIN / SERVICE_ACCOUNT，載入最近 LINE 用戶需 ADMIN / AUDITOR / FINANCE_APPROVER";
     }
   }
 }
@@ -147,7 +148,15 @@ function clearSessionUi(statusMessage = null) {
   resetNotificationsView();
   resetCasesView();
   resetUsersView();
-  for (const id of ["password", "totpCode", "orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
+  for (const id of [
+    "password",
+    "totpCode",
+    "newUserEmail",
+    "newUserPassword",
+    "orderCustomerLineId",
+    "orderNoInput",
+    "orderShippedAtInput",
+  ]) {
     const el = document.getElementById(id);
     if (el) el.value = "";
   }
@@ -257,15 +266,15 @@ document.addEventListener("DOMContentLoaded", () => {
     event.preventDefault();
     withButtonBusy(document.getElementById("createUserBtn"), createUser);
   });
-  document.getElementById("refreshBtn")?.addEventListener("click", loadApprovals);
-  document.getElementById("verifyAuditBtn")?.addEventListener("click", (event) => {
-    withButtonBusy(event.currentTarget, verifyAudit);
-  });
-  document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
   const bindBusyClick = (id, fn) => {
     const el = document.getElementById(id);
     el?.addEventListener("click", () => withButtonBusy(el, fn));
   };
+  bindBusyClick("refreshBtn", loadApprovals);
+  document.getElementById("verifyAuditBtn")?.addEventListener("click", (event) => {
+    withButtonBusy(event.currentTarget, verifyAudit);
+  });
+  document.getElementById("closeDetailBtn")?.addEventListener("click", closeCaseDetail);
   bindBusyClick("refreshNotificationsBtn", loadNotifications);
   document
     .getElementById("notificationStatusFilter")

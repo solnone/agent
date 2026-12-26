@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 use crate::{
     error::DomainError,
-    model::{ApprovalStatus, ApprovalTask, Order, OrderStatus, RiskLevel, UserRole},
+    model::{ApprovalTask, Order, OrderStatus, RiskLevel, UserRole},
     money::Money,
 };
 
@@ -303,15 +303,7 @@ pub fn validate_human_decision(
     actor_role: UserRole,
     initiator_user_id: Option<Uuid>,
 ) -> Result<(), DomainError> {
-    if !matches!(
-        task.status,
-        ApprovalStatus::Pending | ApprovalStatus::Escalated
-    ) {
-        return Err(DomainError::Conflict(format!(
-            "approval task {} is already finalized with status {}",
-            task.id, task.status
-        )));
-    }
+    task.status.ensure_open(task.id)?;
 
     if !actor_role.can_approve(task.required_role) {
         return Err(DomainError::Forbidden(format!(

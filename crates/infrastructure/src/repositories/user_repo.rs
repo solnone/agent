@@ -34,6 +34,11 @@ pub struct PgUserRepository {
 }
 
 impl PgUserRepository {
+    /// Creates a new `PgUserRepository`.
+    pub const fn new(db: DatabaseConnection) -> Self {
+        Self { db }
+    }
+
     async fn update_user_locked_in_tx(
         &self,
         id: Uuid,
@@ -52,13 +57,6 @@ impl PgUserRepository {
             DomainError::Infrastructure(format!("{op_label} tx commit failed: {err}"))
         })?;
         model_to_domain(updated)
-    }
-}
-
-impl PgUserRepository {
-    /// Creates a new `PgUserRepository`.
-    pub const fn new(db: DatabaseConnection) -> Self {
-        Self { db }
     }
 }
 

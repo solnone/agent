@@ -2,7 +2,7 @@
 """List configured LLM provider settings and available models from provider APIs.
 
 Reads configuration from environment variables and an optional `.env` file
-(matching `crates/infrastructure/src/config.rs`), masks API keys, displays the
+(matching `crates/infrastructure/src/config/mod.rs`), masks API keys, displays the
 current provider/model settings, and queries the provider's model listing API
 (`OpenAI`, `Gemini`, or `Sidrune`).
 
@@ -15,9 +15,7 @@ import argparse
 import json
 import os
 import sys
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -29,6 +27,7 @@ try:
         ANSI_YELLOW,
         color as _color,
         configure_stdout,
+        http_json_request,
     )
 except ImportError:
     from scripts._common import (  # type: ignore[no-redef]
@@ -38,6 +37,7 @@ except ImportError:
         ANSI_YELLOW,
         color as _color,
         configure_stdout,
+        http_json_request,
     )
 
 
@@ -157,24 +157,14 @@ def load_llm_config(env_path: Path) -> dict[str, Any]:
 
 
 def _http_get_json(url: str, headers: dict[str, str], timeout: int) -> Any:
-    request = urllib.request.Request(
+    return http_json_request(
         url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "refund-agent-list-llm-models/1.0",
-            **headers,
-        },
         method="GET",
+        headers={"User-Agent": "refund-agent-list-llm-models/1.0", **headers},
+        timeout=timeout,
+        empty_default={},
+        error_cls=RuntimeError,
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = response.read().decode("utf-8")
-            return json.loads(body) if body else {}
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"HTTP {exc.code} {exc.reason}: {err_body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Request failed: {exc.reason}") from exc
 
 
 def fetch_openai_compatible_models(
@@ -384,6 +374,60 @@ def resolve_targets(args: argparse.Namespace, config: dict[str, Any]) -> list[st
     return targets
 
 
+def _evaluate_provider(
+    name: str,
+    pcfg: dict[str, Any],
+    *,
+    timeout: int,
+    filter_lower: str,
+    check_mode: bool,
+) -> tuple[dict[str, Any], bool]:
+    try:
+        all_models = fetch_provider_models(name, pcfg, timeout)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "configured_model": pcfg["model"],
+            "model_available": False,
+            "error": str(exc),
+        }, True
+
+    available_ids = [m["id"] for m in all_models]
+    configured = pcfg["model"]
+    matched_model = next((m for m in all_models if m["id"] == configured), None)
+    model_available = matched_model is not None
+    unsupported_reason: str | None = None
+    if (
+        check_mode
+        and name == "gemini"
+        and matched_model is not None
+        and matched_model.get("methods")
+        and "generateContent" not in matched_model["methods"]
+    ):
+        model_available = False
+        supported = ", ".join(str(x) for x in matched_model["methods"])
+        unsupported_reason = (
+            f"model does not support generateContent (supported: {supported})"
+        )
+    filtered_models = (
+        [m for m in all_models if filter_lower in m["id"].lower()]
+        if filter_lower
+        else all_models
+    )
+    entry: dict[str, Any] = {
+        "configured_model": configured,
+        "model_available": model_available,
+        "total_available": len(all_models),
+        "models": filtered_models,
+    }
+    failed = check_mode and not model_available
+    if failed:
+        if unsupported_reason:
+            entry["reason"] = unsupported_reason
+        else:
+            entry["suggestions"] = _suggest_alternatives(configured, available_ids)
+    return entry, failed
+
+
 def query_targets(
     targets: list[str],
     config: dict[str, Any],
@@ -404,51 +448,16 @@ def query_targets(
                 "models": [{"id": "mock", "note": "Local deterministic mock agent"}],
             }
             continue
-        pcfg = config["providers"][name]
-        try:
-            all_models = fetch_provider_models(name, pcfg, timeout)
-            available_ids = [m["id"] for m in all_models]
-            configured = pcfg["model"]
-            matched_model = next((m for m in all_models if m["id"] == configured), None)
-            model_available = matched_model is not None
-            unsupported_reason: str | None = None
-            if (
-                check_mode
-                and name == "gemini"
-                and matched_model is not None
-                and matched_model.get("methods")
-                and "generateContent" not in matched_model["methods"]
-            ):
-                model_available = False
-                supported = ", ".join(str(x) for x in matched_model["methods"])
-                unsupported_reason = (
-                    f"model does not support generateContent (supported: {supported})"
-                )
-            filtered_models = (
-                [m for m in all_models if filter_lower in m["id"].lower()]
-                if filter_lower
-                else all_models
-            )
-            entry: dict[str, Any] = {
-                "configured_model": configured,
-                "model_available": model_available,
-                "total_available": len(all_models),
-                "models": filtered_models,
-            }
-            if check_mode and not model_available:
-                has_error = True
-                if unsupported_reason:
-                    entry["reason"] = unsupported_reason
-                else:
-                    entry["suggestions"] = _suggest_alternatives(configured, available_ids)
-            results[name] = entry
-        except Exception as exc:  # noqa: BLE001
+        entry, failed = _evaluate_provider(
+            name,
+            config["providers"][name],
+            timeout=timeout,
+            filter_lower=filter_lower,
+            check_mode=check_mode,
+        )
+        results[name] = entry
+        if failed:
             has_error = True
-            results[name] = {
-                "configured_model": pcfg["model"],
-                "model_available": False,
-                "error": str(exc),
-            }
     return results, has_error
 
 
@@ -554,7 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     targets = resolve_targets(args, config)
     results: dict[str, Any] = {}
-    has_error = args.check and not targets
+    has_error = args.check and not args.config_only and not targets
 
     if not args.config_only:
         results, has_error = query_targets(

@@ -31,14 +31,6 @@ impl NotificationStatus {
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Sent | Self::DeadLetter)
     }
-
-    /// Returns `true` when an operator may explicitly requeue the notification based on status alone.
-    ///
-    /// For lease-aware requeue checks (including expired `Processing` leases), use
-    /// [`NotificationOutboxEntry::plan_requeue`].
-    pub const fn can_manual_retry(self) -> bool {
-        matches!(self, Self::Pending | Self::DeadLetter)
-    }
 }
 
 /// Outbound delivery channel for customer notifications.

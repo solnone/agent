@@ -73,7 +73,7 @@ pub(super) async fn finish_with_notification(
     if let Some(case_id) = completion.case_id {
         let event_kind = notification_event_kind_for_terminal_phase(completion.phase);
         let dedupe_key = canonical_case_notification_dedupe_key(case_id, event_kind);
-        notify_customer_durable(ctx, &final_message, Some(case_id), event_kind, dedupe_key).await?;
+        notify_customer_durable(ctx, &final_message, case_id, event_kind, dedupe_key).await?;
     } else {
         notify_customer_best_effort(ctx, &final_message).await?;
     }
@@ -89,7 +89,7 @@ pub(super) async fn finish_with_notification(
 pub(super) async fn complete_case_terminal(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     case_id: Uuid,
-    order_no: String,
+    order_no: &str,
     phase: RefundCaseStatus,
     reason: &str,
     customer_message: &str,
@@ -100,7 +100,7 @@ pub(super) async fn complete_case_terminal(
         WorkflowCompletion::for_case(
             phase,
             case_id,
-            &order_no,
+            order_no,
             None,
             customer_message,
             reason.to_owned(),
@@ -159,19 +159,19 @@ pub(super) async fn notify_case_milestone(
     message: &str,
 ) -> WorkflowResult<()> {
     let dedupe_key = format!("case:{case_id}:{}:r{round}", event_kind.as_str());
-    notify_customer_durable(ctx, message, Some(case_id), event_kind, dedupe_key).await
+    notify_customer_durable(ctx, message, case_id, event_kind, dedupe_key).await
 }
 
 async fn notify_customer_durable(
     ctx: &mut WorkflowContext<RefundWorkflow>,
     message: &str,
-    case_id: Option<Uuid>,
+    case_id: Uuid,
     event_kind: NotificationEventKind,
     dedupe_key: String,
 ) -> WorkflowResult<()> {
     let outbox = ctx.state(|s| NotifyOutboxMeta {
         dedupe_key,
-        case_id,
+        case_id: Some(case_id),
         workflow_id: s.workflow_id.clone(),
         trace_id: s.trace_id.clone(),
         event_kind,

@@ -5,11 +5,12 @@ import {
   formatMoney,
   generateIdempotencyKey,
   out,
+  renderDecisionButtons,
   riskBadge,
   withButtonBusy,
 } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
-import { initModalDialog } from "./dialog.js";
+import { closeModalDialog, initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
   createPagerState,
@@ -17,12 +18,6 @@ import {
   renderEmptyRow,
   resetPager,
 } from "./pagination.js";
-
-export function renderDecisionButtons(safeTaskId) {
-  return `<button type="button" class="approve" data-action="decide" data-task-id="${safeTaskId}" data-decision="APPROVE">核准</button>
-    <button type="button" class="reject" data-action="decide" data-task-id="${safeTaskId}" data-decision="REJECT">拒絕</button>
-    <button type="button" class="info" data-action="decide" data-task-id="${safeTaskId}" data-decision="REQUEST_INFO">要求補件</button>`;
-}
 import {
   canDecideTask,
   canReadApprovals,
@@ -110,15 +105,15 @@ function getDecisionDialogEls() {
   };
 }
 
+function resetDecisionDialogState() {
+  const { noteEl, errorEl } = getDecisionDialogEls();
+  pendingDecision = null;
+  if (noteEl) noteEl.value = "";
+  if (errorEl) errorEl.textContent = "";
+}
+
 export function closeDecisionDialog() {
-  const { dialog, noteEl, errorEl } = getDecisionDialogEls();
-  if (dialog && dialog.open) {
-    dialog.close("cancel");
-  } else {
-    pendingDecision = null;
-    if (noteEl) noteEl.value = "";
-    if (errorEl) errorEl.textContent = "";
-  }
+  closeModalDialog(getDecisionDialogEls().dialog, resetDecisionDialogState);
 }
 
 export function initDecisionDialog() {
@@ -129,11 +124,7 @@ export function initDecisionDialog() {
 
   initModalDialog(dialog, {
     cancelBtn,
-    onClose: () => {
-      pendingDecision = null;
-      noteEl.value = "";
-      if (errorEl) errorEl.textContent = "";
-    },
+    onClose: resetDecisionDialogState,
   });
 
   form.addEventListener("submit", async (event) => {

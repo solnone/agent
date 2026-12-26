@@ -11,7 +11,7 @@ use super::{ToolTraceRecorder, read_only_tool_annotations, record_tool_call};
 
 /// Terminal structured decision tool allowing the LLM to emit a schema-validated
 /// [`RefundIntentDecision`] in a single round-trip without a follow-up JSON formatting call.
-pub struct SubmitRefundDecisionTool {
+pub(crate) struct SubmitRefundDecisionTool {
     trace: ToolTraceRecorder,
 }
 

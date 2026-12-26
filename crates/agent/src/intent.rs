@@ -90,7 +90,7 @@ impl RefundIntentDecision {
 /// Object-rooted wrapper schema required by strict OpenAI-compatible Structured Outputs
 /// (which reject root-level `anyOf` / `oneOf` enum schemas).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct RefundIntentEnvelope {
+pub(crate) struct RefundIntentEnvelope {
     pub decision: RefundIntentDecision,
 }
 

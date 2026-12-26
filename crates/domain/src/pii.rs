@@ -4,6 +4,8 @@
 //! All scanners operate strictly on ASCII byte positions so multi-byte UTF-8 text
 //! (such as Traditional Chinese customer notes) is always sliced on valid boundaries.
 
+use std::borrow::Cow;
+
 const REDACTED_EMAIL: &str = "[REDACTED_EMAIL]";
 const REDACTED_CARD: &str = "[REDACTED_CARD]";
 const REDACTED_PHONE: &str = "[REDACTED_PHONE]";
@@ -12,10 +14,10 @@ const REDACTED_ID: &str = "[REDACTED_ID]";
 /// Redacts common PII patterns (emails, Luhn-valid payment cards, Taiwan mobile phones,
 /// and Taiwan national/resident IDs) embedded inside free-text strings.
 pub fn redact_pii_string(input: &str) -> String {
-    let emails_redacted = redact_emails(input);
-    let cards_redacted = redact_payment_cards(&emails_redacted);
-    let phones_redacted = redact_tw_phones(&cards_redacted);
-    redact_tw_national_ids(&phones_redacted)
+    let emails = redact_emails(input);
+    let cards = redact_payment_cards(&emails);
+    let phones = redact_tw_phones(&cards);
+    redact_tw_national_ids(&phones).into_owned()
 }
 
 fn is_local_byte(b: u8) -> bool {
@@ -51,9 +53,9 @@ fn is_valid_email_parts(local: &[u8], domain: &[u8]) -> bool {
         .all(|label| !label.is_empty() && label[0] != b'-' && label[label.len() - 1] != b'-')
 }
 
-fn redact_emails(input: &str) -> String {
+fn redact_emails(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0usize;
     let mut i = 0usize;
 
@@ -74,8 +76,9 @@ fn redact_emails(input: &str) -> String {
             end -= 1;
         }
         if is_valid_email_parts(&bytes[start..i], &bytes[i + 1..end]) {
-            out.push_str(&input[cursor..start]);
-            out.push_str(REDACTED_EMAIL);
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..start]);
+            buf.push_str(REDACTED_EMAIL);
             cursor = end;
             i = end;
         } else {
@@ -83,11 +86,13 @@ fn redact_emails(input: &str) -> String {
         }
     }
 
-    if cursor == 0 {
-        return input.to_owned();
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
     }
-    out.push_str(&input[cursor..]);
-    out
 }
 
 fn passes_luhn(digits: &[u8]) -> bool {
@@ -165,9 +170,9 @@ fn scan_card_candidate(bytes: &[u8], start: usize) -> Option<usize> {
     .then_some(idx)
 }
 
-fn redact_payment_cards(input: &str) -> String {
+fn redact_payment_cards(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0usize;
     let mut i = 0usize;
 
@@ -176,8 +181,9 @@ fn redact_payment_cards(input: &str) -> String {
             && has_left_boundary(bytes, i)
             && let Some(end) = scan_card_candidate(bytes, i)
         {
-            out.push_str(&input[cursor..i]);
-            out.push_str(REDACTED_CARD);
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..i]);
+            buf.push_str(REDACTED_CARD);
             cursor = end;
             i = end;
             continue;
@@ -185,11 +191,13 @@ fn redact_payment_cards(input: &str) -> String {
         i += 1;
     }
 
-    if cursor == 0 {
-        return input.to_owned();
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
     }
-    out.push_str(&input[cursor..]);
-    out
 }
 
 fn match_optional_sep(bytes: &[u8], idx: usize) -> usize {
@@ -237,9 +245,9 @@ fn match_tw_phone_at(bytes: &[u8], start: usize) -> Option<usize> {
     has_right_boundary(bytes, end).then_some(end)
 }
 
-fn redact_tw_phones(input: &str) -> String {
+fn redact_tw_phones(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0usize;
     let mut i = 0usize;
 
@@ -247,8 +255,9 @@ fn redact_tw_phones(input: &str) -> String {
         if matches!(bytes[i], b'0' | b'+')
             && let Some(end) = match_tw_phone_at(bytes, i)
         {
-            out.push_str(&input[cursor..i]);
-            out.push_str(REDACTED_PHONE);
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..i]);
+            buf.push_str(REDACTED_PHONE);
             cursor = end;
             i = end;
             continue;
@@ -256,11 +265,13 @@ fn redact_tw_phones(input: &str) -> String {
         i += 1;
     }
 
-    if cursor == 0 {
-        return input.to_owned();
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
     }
-    out.push_str(&input[cursor..]);
-    out
 }
 
 fn match_tw_national_id_at(bytes: &[u8], start: usize) -> Option<usize> {
@@ -278,9 +289,9 @@ fn match_tw_national_id_at(bytes: &[u8], start: usize) -> Option<usize> {
     valid.then_some(end)
 }
 
-fn redact_tw_national_ids(input: &str) -> String {
+fn redact_tw_national_ids(input: &str) -> Cow<'_, str> {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0usize;
     let mut i = 0usize;
 
@@ -288,8 +299,9 @@ fn redact_tw_national_ids(input: &str) -> String {
         if bytes[i].is_ascii_alphabetic()
             && let Some(end) = match_tw_national_id_at(bytes, i)
         {
-            out.push_str(&input[cursor..i]);
-            out.push_str(REDACTED_ID);
+            let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            buf.push_str(&input[cursor..i]);
+            buf.push_str(REDACTED_ID);
             cursor = end;
             i = end;
             continue;
@@ -297,11 +309,13 @@ fn redact_tw_national_ids(input: &str) -> String {
         i += 1;
     }
 
-    if cursor == 0 {
-        return input.to_owned();
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[cursor..]);
+            Cow::Owned(buf)
+        }
     }
-    out.push_str(&input[cursor..]);
-    out
 }
 
 #[cfg(test)]

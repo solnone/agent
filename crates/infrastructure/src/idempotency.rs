@@ -8,9 +8,7 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use domain::{
-    DomainError, IdempotencyBeginResult, IdempotencyRecord, IdempotencyStatus, IdempotencyStore,
-};
+use domain::{DomainError, IdempotencyBeginResult, IdempotencyStatus, IdempotencyStore};
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, QuerySelect,
     Set, Statement, TransactionTrait,
@@ -218,33 +216,38 @@ impl IdempotencyStore for PgIdempotencyStore {
         now: DateTime<Utc>,
         batch_limit: u64,
     ) -> Result<u64, DomainError> {
-        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX).max(1);
-        let res = self
-            .db
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM idempotency_keys \
-                 WHERE (scope, idempotency_key) IN ( \
-                     SELECT scope, idempotency_key \
-                     FROM idempotency_keys \
-                     WHERE expires_at <= $1 \
-                     ORDER BY expires_at ASC \
-                     LIMIT $2 \
-                 )",
-                [now.fixed_offset().into(), limit.into()],
-            ))
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("idempotency purge failed: {err}"))
-            })?;
-        Ok(res.rows_affected())
+        crate::internal::pg_purge_batch(
+            &self.db,
+            "DELETE FROM idempotency_keys \
+             WHERE (scope, idempotency_key) IN ( \
+                 SELECT scope, idempotency_key \
+                 FROM idempotency_keys \
+                 WHERE expires_at <= $1 \
+                 ORDER BY expires_at ASC \
+                 LIMIT $2 \
+             )",
+            now,
+            batch_limit,
+            "idempotency purge failed",
+        )
+        .await
     }
+}
+
+#[derive(Debug)]
+struct InMemoryIdempotencyEntry {
+    request_hash: String,
+    status: IdempotencyStatus,
+    response_status: Option<i16>,
+    response_body: Option<Value>,
+    lease_token: Option<Uuid>,
+    expires_at: DateTime<Utc>,
 }
 
 /// Thread-safe in-memory idempotency store implementing the exact `PgIdempotencyStore` contract.
 #[derive(Debug, Default, Clone)]
 pub struct InMemoryIdempotencyStore {
-    inner: Arc<Mutex<HashMap<(String, String), IdempotencyRecord>>>,
+    inner: Arc<Mutex<HashMap<(String, String), InMemoryIdempotencyEntry>>>,
 }
 
 impl InMemoryIdempotencyStore {
@@ -297,9 +300,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let lease_token = Uuid::now_v7();
         guard.insert(
             map_key,
-            IdempotencyRecord {
-                scope: scope.to_owned(),
-                idempotency_key: key.to_owned(),
+            InMemoryIdempotencyEntry {
                 request_hash: request_hash.to_owned(),
                 status: IdempotencyStatus::InProgress,
                 response_status: None,

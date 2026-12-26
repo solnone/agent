@@ -1,4 +1,3 @@
-import { renderEmptyRow } from "./pagination.js";
 import {
   authHeaders,
   escapeHtml,
@@ -160,6 +159,20 @@ export async function loadCustomerOrders() {
     .join("");
 }
 
+const ORDER_PRESETS = {
+  auto: () => ({ amount: "1200", status: "PAID", shippedAt: "" }),
+  reviewer: () => ({
+    amount: "3500",
+    status: "SHIPPING",
+    shippedAt: toDatetimeLocalValue(new Date()),
+  }),
+  finance: () => ({
+    amount: "25000",
+    status: "DELIVERED",
+    shippedAt: toDatetimeLocalValue(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000)),
+  }),
+};
+
 export function applyOrderPreset(preset) {
   const orderNoEl = document.getElementById("orderNoInput");
   const amountEl = document.getElementById("orderAmountInput");
@@ -171,19 +184,12 @@ export function applyOrderPreset(preset) {
   orderNoEl.value = generateOrderNo();
   currencyEl.value = "TWD";
 
-  if (preset === "auto") {
-    amountEl.value = "1200";
-    statusEl.value = "PAID";
-    shippedAtEl.value = "";
-  } else if (preset === "reviewer") {
-    amountEl.value = "3500";
-    statusEl.value = "SHIPPING";
-    shippedAtEl.value = toDatetimeLocalValue(new Date());
-  } else if (preset === "finance") {
-    amountEl.value = "25000";
-    statusEl.value = "DELIVERED";
-    shippedAtEl.value = toDatetimeLocalValue(new Date(Date.now() - 2 * 24 * 60 * 60 * 1000));
-  }
+  const factory = ORDER_PRESETS[preset];
+  if (!factory) return;
+  const config = factory();
+  amountEl.value = config.amount;
+  statusEl.value = config.status;
+  shippedAtEl.value = config.shippedAt;
 }
 
 export async function createOrder() {

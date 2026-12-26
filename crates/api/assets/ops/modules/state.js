@@ -1,6 +1,7 @@
 let jwtToken = "";
 let currentUserRole = "";
 let activeObjectUrls = [];
+let activeDetailCaseId = "";
 let activeDetailTaskId = "";
 let activeDetailRequiredRole = "";
 
@@ -42,6 +43,11 @@ export const isCurrentInspectSeq = (seq) => isCurrentSeq("inspect", seq);
 
 export const nextOrderLoadSeq = () => nextSeq("orders");
 export const isCurrentOrderLoadSeq = (seq) => isCurrentSeq("orders", seq);
+
+export const getActiveDetailCaseId = () => activeDetailCaseId;
+export const setActiveDetailCaseId = (caseId) => {
+  activeDetailCaseId = caseId || "";
+};
 
 export const getActiveDetailTaskId = () => activeDetailTaskId;
 export const setActiveDetailTaskId = (taskId) => {

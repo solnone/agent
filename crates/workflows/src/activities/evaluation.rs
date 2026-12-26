@@ -17,7 +17,7 @@ use crate::types::{EvaluateCaseInput, EvaluateCaseOutput};
 use super::{
     RefundActivities, append_case_audit,
     errors::{map_domain_error, non_retryable},
-    load_case,
+    load_case, transition_case_status,
 };
 
 pub(super) async fn run_evaluate_and_prepare(
@@ -88,43 +88,52 @@ async fn prepare_evaluating_case(
     amount: Money,
 ) -> Result<RefundCase, ActivityError> {
     if let Some(existing_id) = input.existing_case_id {
-        let mut current = load_case(cases, existing_id).await?;
-        if current.status == RefundCaseStatus::WaitingCustomerInfo {
-            current = cases
-                .update_status_optimistic(
-                    current.id,
-                    current.version,
-                    RefundCaseStatus::Analyzing,
-                    None,
-                )
-                .await
-                .map_err(map_domain_error)?;
-        }
-        if current.status == RefundCaseStatus::Analyzing {
-            current = cases
-                .update_status_optimistic(
-                    current.id,
-                    current.version,
-                    RefundCaseStatus::EvaluatingEligibility,
-                    None,
-                )
-                .await
-                .map_err(map_domain_error)?;
-        }
-        if !matches!(current.status, RefundCaseStatus::EvaluatingEligibility) {
-            return Ok(current);
-        }
-        return cases
-            .update_request_details(
-                current.id,
-                Some(order.id),
-                Some(amount),
-                Some(input.reason.clone()),
-            )
-            .await
-            .map_err(map_domain_error);
+        return reopen_existing_case_for_evaluation(cases, existing_id, input, order, amount).await;
     }
+    find_or_create_case_by_run_id(cases, input, order, amount).await
+}
 
+async fn reopen_existing_case_for_evaluation(
+    cases: &Arc<dyn RefundCaseRepository>,
+    existing_id: Uuid,
+    input: &EvaluateCaseInput,
+    order: &Order,
+    amount: Money,
+) -> Result<RefundCase, ActivityError> {
+    let mut current = load_case(cases, existing_id).await?;
+    if current.status == RefundCaseStatus::WaitingCustomerInfo {
+        current =
+            transition_case_status(cases, &current, RefundCaseStatus::Analyzing, None).await?;
+    }
+    if current.status == RefundCaseStatus::Analyzing {
+        current = transition_case_status(
+            cases,
+            &current,
+            RefundCaseStatus::EvaluatingEligibility,
+            None,
+        )
+        .await?;
+    }
+    if !matches!(current.status, RefundCaseStatus::EvaluatingEligibility) {
+        return Ok(current);
+    }
+    cases
+        .update_request_details(
+            current.id,
+            Some(order.id),
+            Some(amount),
+            Some(input.reason.clone()),
+        )
+        .await
+        .map_err(map_domain_error)
+}
+
+async fn find_or_create_case_by_run_id(
+    cases: &Arc<dyn RefundCaseRepository>,
+    input: &EvaluateCaseInput,
+    order: &Order,
+    amount: Money,
+) -> Result<RefundCase, ActivityError> {
     let case_no = deterministic_case_no(&input.run_id);
     if let Some(existing) = cases
         .find_by_case_no(&case_no)
@@ -159,18 +168,15 @@ async fn prepare_evaluating_case(
 
 async fn ensure_case_status(
     cases: &Arc<dyn RefundCaseRepository>,
-    case: &RefundCase,
+    case: RefundCase,
     already_at: &[RefundCaseStatus],
     target: RefundCaseStatus,
     risk_level: Option<RiskLevel>,
 ) -> Result<RefundCase, ActivityError> {
     if already_at.contains(&case.status) {
-        return Ok(case.clone());
+        return Ok(case);
     }
-    cases
-        .update_status_optimistic(case.id, case.version, target, risk_level)
-        .await
-        .map_err(map_domain_error)
+    transition_case_status(cases, &case, target, risk_level).await
 }
 
 async fn finalize_evaluation_state(
@@ -184,7 +190,7 @@ async fn finalize_evaluation_state(
         EligibilityOutcome::EligibleAutoApprove { risk_level, .. } => {
             let updated = ensure_case_status(
                 &act.cases,
-                case,
+                case.clone(),
                 &[RefundCaseStatus::RefundExecuting],
                 RefundCaseStatus::RefundExecuting,
                 Some(*risk_level),
@@ -203,7 +209,7 @@ async fn finalize_evaluation_state(
         } => {
             let updated = ensure_case_status(
                 &act.cases,
-                case,
+                case.clone(),
                 &[
                     RefundCaseStatus::PendingHumanApproval,
                     RefundCaseStatus::EscalatedApproval,
@@ -215,20 +221,16 @@ async fn finalize_evaluation_state(
             let task_id =
                 ensure_open_approval_task(act, input, &updated, *required_role, reasons, now)
                     .await?;
-            let case_no = updated.case_no.clone();
-            Ok((
-                updated,
-                Some(task_id),
-                notification_templates::refund_pending_human_review_message(
-                    &input.order_no,
-                    &case_no,
-                ),
-            ))
+            let message = notification_templates::refund_pending_human_review_message(
+                &input.order_no,
+                &updated.case_no,
+            );
+            Ok((updated, Some(task_id), message))
         }
         EligibilityOutcome::Ineligible { reason, .. } => {
             let updated = ensure_case_status(
                 &act.cases,
-                case,
+                case.clone(),
                 &[RefundCaseStatus::AutoRejected],
                 RefundCaseStatus::AutoRejected,
                 None,

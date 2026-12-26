@@ -36,3 +36,11 @@ export function initModalDialog(dialog, { cancelBtn = null, onClose = null } = {
     });
   }
 }
+
+export function closeModalDialog(dialog, onReset) {
+  if (dialog?.open) {
+    dialog.close("cancel");
+  } else if (typeof onReset === "function") {
+    onReset();
+  }
+}

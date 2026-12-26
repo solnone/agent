@@ -1,5 +1,5 @@
 import { authHeaders, escapeHtml, fetchJson, out, withButtonBusy } from "./api.js";
-import { initModalDialog } from "./dialog.js";
+import { closeModalDialog, initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
   createPagerState,
@@ -81,6 +81,10 @@ export async function loadUsers() {
   });
 }
 
+function isValidOperatorPassword(password) {
+  return password.trim().length > 0 && password.length >= 12 && password.length <= 128;
+}
+
 export async function createUser() {
   if (!getJwtToken() || !canManageUsers(getCurrentUserRole())) {
     out("請先以 ADMIN 角色登入");
@@ -97,8 +101,8 @@ export async function createUser() {
     out("請填寫新帳號 Email");
     return;
   }
-  if (password.length < 12) {
-    out("密碼長度至少需 12 個字元");
+  if (!isValidOperatorPassword(password)) {
+    out("密碼須為 12–128 個非空白字元");
     return;
   }
 
@@ -169,7 +173,7 @@ export function initResetPasswordDialog() {
       dialog.close("cancel");
       return;
     }
-    if (password.trim().length === 0 || password.length < 12 || password.length > 128) {
+    if (!isValidOperatorPassword(password)) {
       if (errorEl) {
         errorEl.textContent = "密碼須為 12–128 個非空白字元";
       }
@@ -189,12 +193,7 @@ export function initResetPasswordDialog() {
 }
 
 export function closeResetPasswordDialog() {
-  const { dialog } = getResetPasswordElements();
-  if (dialog && dialog.open) {
-    dialog.close("cancel");
-  } else {
-    clearResetPasswordDialogState();
-  }
+  closeModalDialog(getResetPasswordElements().dialog, clearResetPasswordDialogState);
 }
 
 export function openResetPasswordDialog(userId, email) {

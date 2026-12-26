@@ -20,12 +20,6 @@ impl RefundCaseStatus {
         )
     }
 
-    /// Once payment may have started, moving the case would move its reserved balance
-    /// to a different order.
-    pub const fn can_change_order(self) -> bool {
-        self.can_edit_request_details()
-    }
-
     /// Returns `true` if transitioning from `self` to `target` is permitted by the state machine.
     pub const fn can_transition_to(self, target: Self) -> bool {
         matches!(

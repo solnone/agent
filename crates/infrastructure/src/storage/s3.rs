@@ -265,6 +265,25 @@ impl S3CompatibleAttachmentStorage {
         }
         Ok(req)
     }
+    async fn send_signed(
+        &self,
+        method: Method,
+        storage_key: &str,
+        payload_sha256: &str,
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+        op: &str,
+    ) -> Result<Response, DomainError> {
+        validate_storage_key(storage_key)?;
+        let canonical_uri = self.canonical_uri(storage_key);
+        let mut req = self.signed_request(method, &canonical_uri, payload_sha256, content_type)?;
+        if let Some(bytes) = body {
+            req = req.body(bytes);
+        }
+        req.send()
+            .await
+            .map_err(|err| DomainError::Infrastructure(format!("S3 {op} request failed: {err}")))
+    }
 }
 
 #[async_trait]
@@ -275,33 +294,33 @@ impl AttachmentStorage for S3CompatibleAttachmentStorage {
         content_type: &str,
         bytes: Vec<u8>,
     ) -> Result<(), DomainError> {
-        validate_storage_key(storage_key)?;
-        let canonical_uri = self.canonical_uri(storage_key);
         let payload_sha256 = sha256_hex(&bytes);
         let resp = self
-            .signed_request(
+            .send_signed(
                 Method::PUT,
-                &canonical_uri,
+                storage_key,
                 &payload_sha256,
                 Some(content_type),
-            )?
-            .body(bytes)
-            .send()
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("S3 PUT request failed: {err}")))?;
+                Some(bytes),
+                "PUT",
+            )
+            .await?;
 
         ensure_s3_success(resp, "PUT").await?;
         Ok(())
     }
 
     async fn get(&self, storage_key: &str) -> Result<Option<Vec<u8>>, DomainError> {
-        validate_storage_key(storage_key)?;
-        let canonical_uri = self.canonical_uri(storage_key);
         let resp = self
-            .signed_request(Method::GET, &canonical_uri, EMPTY_BODY_SHA256, None)?
-            .send()
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("S3 GET request failed: {err}")))?;
+            .send_signed(
+                Method::GET,
+                storage_key,
+                EMPTY_BODY_SHA256,
+                None,
+                None,
+                "GET",
+            )
+            .await?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -314,15 +333,16 @@ impl AttachmentStorage for S3CompatibleAttachmentStorage {
     }
 
     async fn delete(&self, storage_key: &str) -> Result<bool, DomainError> {
-        validate_storage_key(storage_key)?;
-        let canonical_uri = self.canonical_uri(storage_key);
         let resp = self
-            .signed_request(Method::DELETE, &canonical_uri, EMPTY_BODY_SHA256, None)?
-            .send()
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("S3 DELETE request failed: {err}"))
-            })?;
+            .send_signed(
+                Method::DELETE,
+                storage_key,
+                EMPTY_BODY_SHA256,
+                None,
+                None,
+                "DELETE",
+            )
+            .await?;
 
         if resp.status() == StatusCode::NOT_FOUND {
             return Ok(false);

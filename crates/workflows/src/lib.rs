@@ -15,9 +15,8 @@ pub use client::{
 };
 pub use refund_workflow::RefundWorkflow;
 pub use types::{
-    CustomerMessageSignal, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,
-    IngestLineImageOutput, NotifyOutboxMeta, RefundWorkflowInput, RefundWorkflowOutput,
-    RefundWorkflowTimings, WorkflowStatusSnapshot,
+    CustomerMessageSignal, HumanDecisionAck, HumanDecisionUpdate, NotifyOutboxMeta,
+    RefundWorkflowInput, RefundWorkflowOutput, RefundWorkflowTimings, WorkflowStatusSnapshot,
 };
 
 /// Default session key for unassigned customer refund intake workflows.

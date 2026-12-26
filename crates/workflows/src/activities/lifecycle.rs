@@ -12,7 +12,7 @@ use crate::types::{MarkCaseTerminalInput, NotifyCustomerInput};
 use super::{
     RefundActivities, append_case_audit,
     errors::{map_domain_error, non_retryable},
-    load_case,
+    load_case, transition_case_status,
 };
 
 pub(super) async fn run_notify_line_customer(
@@ -85,7 +85,7 @@ pub(super) async fn run_mark_case_terminal(
         )));
     }
     let case = load_case(&activities.cases, input.case_id).await?;
-    if case.status == input.target_status || case.status.is_terminal() {
+    if case.status.is_terminal() {
         if case.status != input.target_status {
             warn!(
                 case_id = %case.id,
@@ -94,13 +94,11 @@ pub(super) async fn run_mark_case_terminal(
                 "case already in terminal state; skipping transition"
             );
         }
-        if case.status.is_terminal() {
-            activities
-                .approvals
-                .expire_open_by_case_id(case.id)
-                .await
-                .map_err(map_domain_error)?;
-        }
+        activities
+            .approvals
+            .expire_open_by_case_id(case.id)
+            .await
+            .map_err(map_domain_error)?;
         return Ok(());
     }
     if !case.status.can_transition_to(input.target_status) {
@@ -109,11 +107,8 @@ pub(super) async fn run_mark_case_terminal(
             case.id, case.status, input.target_status
         )));
     }
-    let updated = activities
-        .cases
-        .update_status_optimistic(case.id, case.version, input.target_status, None)
-        .await
-        .map_err(map_domain_error)?;
+    let updated =
+        transition_case_status(&activities.cases, &case, input.target_status, None).await?;
 
     append_case_audit(
         &activities.audit_logs,

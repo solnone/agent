@@ -12,16 +12,19 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-import json
-import sys
 import time
 from typing import Any, Sequence
-import urllib.error
-import urllib.request
 import uuid
 
 try:
-    from _common import ANSI_CYAN, ANSI_GREEN, ANSI_YELLOW, color as _color, configure_stdout
+    from _common import (
+        ANSI_CYAN,
+        ANSI_GREEN,
+        ANSI_YELLOW,
+        color as _color,
+        configure_stdout,
+        http_json_request,
+    )
 except ImportError:
     from scripts._common import (  # type: ignore[no-redef]
         ANSI_CYAN,
@@ -29,6 +32,7 @@ except ImportError:
         ANSI_YELLOW,
         color as _color,
         configure_stdout,
+        http_json_request,
     )
 
 DEFAULT_BASE_URL = "http://localhost:3000"
@@ -81,31 +85,15 @@ class ApiClient:
         headers: dict[str, str] | None = None,
     ) -> Any:
         """Send an HTTP JSON request and return the decoded JSON response."""
-        uri = f"{self.base_url}{path}"
-        req_headers = {
-            "Content-Type": "application/json; charset=utf-8",
-            "Accept": "application/json",
-        }
-        if headers:
-            req_headers.update(headers)
-
-        data = (
-            json.dumps(body, ensure_ascii=False).encode("utf-8")
-            if body is not None
-            else None
+        return http_json_request(
+            f"{self.base_url}{path}",
+            method=method,
+            headers=headers,
+            body=body,
+            timeout=self.timeout,
+            empty_default=None,
+            error_cls=ApiError,
         )
-        request = urllib.request.Request(
-            uri, data=data, headers=req_headers, method=method
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:
-                raw = response.read().decode("utf-8")
-                return json.loads(raw) if raw else None
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise ApiError(
-                f"{method} {uri} failed with HTTP {exc.code}: {detail}"
-            ) from exc
 
     def get(self, path: str, *, headers: dict[str, str] | None = None) -> Any:
         return self.request_json("GET", path, headers=headers)

@@ -26,7 +26,7 @@ pub(super) fn map_agent_error(err: AgentError) -> ActivityError {
     }
 }
 
-pub(super) fn map_gateway_query_error(err: GatewayError) -> ActivityError {
+fn map_gateway_query_error(err: GatewayError) -> ActivityError {
     match err {
         GatewayError::TimeoutUnknownOutcome(msg) | GatewayError::TransientUnavailable(msg) => {
             ActivityError::from(anyhow::anyhow!("transient gateway query failure: {msg}"))

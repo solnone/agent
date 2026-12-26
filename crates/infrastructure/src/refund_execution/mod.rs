@@ -9,12 +9,14 @@ mod types;
 
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use domain::{
-    ActorType, AuditLogRepository, DEFAULT_NOTIFICATION_MAX_ATTEMPTS, DomainError, OrderRepository,
-    PaymentGateway, RefundCase, RefundCaseRepository, RefundSettlementRepository,
-    RefundTransaction, RefundTransactionRepository, SettleRefundCommand, SettleRefundOutcome,
-    TransitionRefundTxCommand,
+    ActorType, AuditLogRepository, DEFAULT_NOTIFICATION_MAX_ATTEMPTS, DomainError,
+    NotificationEventKind, OrderRepository, PaymentGateway, RefundCase, RefundCaseRepository,
+    RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTransactionRepository,
+    RefundTxStatus, SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
 };
+use serde_json::Value;
 use tracing::warn;
 
 pub use types::{
@@ -22,7 +24,33 @@ pub use types::{
     ReconcileRefundOutcome, RefundExecutionError,
 };
 
-use types::{TxCaseTransition, build_case_audit_log};
+use types::{TxCaseTransition, build_case_audit_log, build_case_outbox_notification};
+
+pub(super) struct SettleConfirmedParams<'a> {
+    trace_id: &'a str,
+    case: &'a RefundCase,
+    tx: &'a RefundTransaction,
+    actor_type: ActorType,
+    actor_id: &'a str,
+    provider_tx_id: &'a str,
+    reconciled_at: Option<DateTime<Utc>>,
+    allow_failed_manual_review_resolution: bool,
+    audit_action: &'a str,
+    audit_payload: Value,
+    notification_message: String,
+}
+
+pub(super) struct FailManualReviewParams<'a> {
+    trace_id: &'a str,
+    case: &'a RefundCase,
+    tx: &'a RefundTransaction,
+    actor_type: ActorType,
+    actor_id: &'a str,
+    reason: &'a str,
+    reconciled_at: Option<DateTime<Utc>>,
+    audit_action: &'a str,
+    notification_message: String,
+}
 
 /// Shared service orchestrating two-phase refund execution and timeout reconciliation.
 #[derive(Clone)]
@@ -112,18 +140,86 @@ impl RefundExecutionService {
         Ok(outcome.tx)
     }
 
-    pub(super) async fn resolve_case_order_no(
+    pub(super) async fn settle_confirmed_refund(
+        &self,
+        params: SettleConfirmedParams<'_>,
+    ) -> Result<SettleRefundOutcome, DomainError> {
+        let outbox_notification = Some(build_case_outbox_notification(
+            params.case,
+            params.trace_id,
+            NotificationEventKind::RefundSucceeded,
+            params.notification_message,
+            params.actor_type,
+            self.notification_max_attempts,
+        ));
+        let audit_entry = build_case_audit_log(
+            params.case,
+            params.trace_id,
+            params.actor_type,
+            params.actor_id,
+            params.audit_action,
+            params.audit_payload,
+        );
+        self.settlement
+            .settle_succeeded_refund(SettleRefundCommand {
+                tx_id: params.tx.id,
+                case_id: params.case.id,
+                provider_tx_id: params.provider_tx_id.to_owned(),
+                reconciled_at: params.reconciled_at,
+                allow_failed_manual_review_resolution: params.allow_failed_manual_review_resolution,
+                audit_entry: Some(audit_entry),
+                outbox_notification,
+            })
+            .await
+    }
+
+    pub(super) async fn fail_tx_to_manual_review(
+        &self,
+        params: FailManualReviewParams<'_>,
+    ) -> Result<RefundTransaction, DomainError> {
+        let outbox_notification = Some(build_case_outbox_notification(
+            params.case,
+            params.trace_id,
+            NotificationEventKind::RefundFailedManualReview,
+            params.notification_message,
+            params.actor_type,
+            self.notification_max_attempts,
+        ));
+        self.transition_tx_and_case(TxCaseTransition {
+            trace_id: params.trace_id,
+            case: params.case,
+            actor_type: params.actor_type,
+            actor_id: params.actor_id,
+            tx_id: params.tx.id,
+            next_tx_status: RefundTxStatus::Failed,
+            failure_reason: Some(params.reason.to_owned()),
+            increment_attempt: false,
+            reconciled_at: params.reconciled_at,
+            next_case_status: RefundCaseStatus::FailedManualReview,
+            audit_action: params.audit_action,
+            audit_payload: serde_json::json!({
+                "tx_id": params.tx.id,
+                "reason": params.reason,
+            }),
+            outbox_notification,
+        })
+        .await
+    }
+
+    pub(super) async fn resolve_case_order_label(
         &self,
         explicit: Option<&str>,
         case: &RefundCase,
-    ) -> Result<Option<String>, DomainError> {
+    ) -> Result<String, DomainError> {
         if let Some(order_no) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(Some(order_no.to_owned()));
+            return Ok(order_no.to_owned());
         }
-        let Some(order_id) = case.order_id else {
-            return Ok(None);
-        };
-        Ok(self.orders.find_by_id(order_id).await?.map(|o| o.order_no))
+        if let Some(order_id) = case.order_id
+            && let Some(order) = self.orders.find_by_id(order_id).await?
+        {
+            return Ok(order.order_no);
+        }
+        Ok(case.case_no.clone())
     }
 
     pub(super) async fn append_audit(

@@ -47,9 +47,7 @@ pub use attachment::{
     CaseAttachment, CreateCaseAttachment, DownloadedLineContent, MAX_ATTACHMENT_BYTES,
     validate_image_attachment,
 };
-pub use audit::{
-    ActorType, AuditLogEntry, IdempotencyRecord, IdempotencyStatus, NewAuditLog, RateLimitDecision,
-};
+pub use audit::{ActorType, AuditLogEntry, IdempotencyStatus, NewAuditLog, RateLimitDecision};
 pub use notification::{
     DEFAULT_NOTIFICATION_MAX_ATTEMPTS, NewNotificationOutbox, NotificationChannel,
     NotificationEventKind, NotificationListFilter, NotificationOutboxEntry, NotificationStatus,

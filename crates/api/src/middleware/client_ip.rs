@@ -45,7 +45,7 @@ fn parse_xff_headers(headers: &HeaderMap, trusted_proxies: &[TrustedProxyCidr]) 
 /// Extracts the client IP address, trusting forwarding headers only when `peer_ip`
 /// belongs to `trusted_proxies`. Parses all `X-Forwarded-For` headers right-to-left
 /// and returns the first untrusted hop to prevent spoofed leftmost entries.
-pub fn extract_client_ip(
+fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
     trusted_proxies: &[TrustedProxyCidr],

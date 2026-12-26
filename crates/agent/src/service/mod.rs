@@ -25,9 +25,8 @@ use crate::{
 
 pub use crate::mock_agent::MockRefundAgent;
 pub use factory::build_refund_agent;
-pub use fallback::FallbackRefundAgent;
-pub use rig_agent::RigRefundAgent;
-pub use usage::LlmUsageSummary;
+pub(crate) use fallback::FallbackRefundAgent;
+pub(crate) use rig_agent::RigRefundAgent;
 
 pub(crate) use audit::{
     AnalysisAuditContext, InjectionDisposition, audit_and_build_output, build_read_only_tools,

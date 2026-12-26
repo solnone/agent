@@ -13,6 +13,11 @@ pub async fn seed_demo_data(
     users: &dyn UserRepository,
     orders: &dyn OrderRepository,
 ) -> Result<(), DomainError> {
+    seed_demo_users(users).await?;
+    seed_demo_orders(orders).await
+}
+
+async fn seed_demo_users(users: &dyn UserRepository) -> Result<(), DomainError> {
     let demo_users = [
         (
             "reviewer@example.com",
@@ -42,7 +47,10 @@ pub async fn seed_demo_data(
             }
         }
     }
+    Ok(())
+}
 
+async fn seed_demo_orders(orders: &dyn OrderRepository) -> Result<(), DomainError> {
     let now = Utc::now();
     let demo_orders = [
         (

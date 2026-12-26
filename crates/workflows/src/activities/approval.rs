@@ -6,7 +6,10 @@ use temporalio_sdk::activities::ActivityError;
 
 use crate::types::{ApplyHumanDecisionInput, EscalateApprovalInput};
 
-use super::{RefundActivities, append_case_audit, errors::map_domain_error, load_case};
+use super::{
+    RefundActivities, append_case_audit, errors::map_domain_error, load_case,
+    transition_case_status,
+};
 
 pub(super) async fn run_escalate_approval(
     act: &RefundActivities,
@@ -19,16 +22,13 @@ pub(super) async fn run_escalate_approval(
 
     let case = load_case(&act.cases, input.case_id).await?;
     if case.status == RefundCaseStatus::PendingHumanApproval {
-        let updated = act
-            .cases
-            .update_status_optimistic(
-                case.id,
-                case.version,
-                RefundCaseStatus::EscalatedApproval,
-                Some(RiskLevel::Critical),
-            )
-            .await
-            .map_err(map_domain_error)?;
+        let updated = transition_case_status(
+            &act.cases,
+            &case,
+            RefundCaseStatus::EscalatedApproval,
+            Some(RiskLevel::Critical),
+        )
+        .await?;
 
         metrics::counter!("approval_sla_escalations_total").increment(1);
 
@@ -97,11 +97,7 @@ pub(super) async fn run_apply_human_decision(
 
     let case = load_case(&act.cases, input.case_id).await?;
     if case.status.can_transition_to(target_status) {
-        let updated = act
-            .cases
-            .update_status_optimistic(case.id, case.version, target_status, None)
-            .await
-            .map_err(map_domain_error)?;
+        let updated = transition_case_status(&act.cases, &case, target_status, None).await?;
 
         append_case_audit(
             &act.audit_logs,

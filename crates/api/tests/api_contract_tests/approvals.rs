@@ -1,25 +1,12 @@
-#![allow(unused_imports)]
-
-use std::sync::Arc;
-
-use api::{InMemoryTestContext, build_router, state::AppState};
-use async_trait::async_trait;
-use axum::{
-    Router,
-    body::Body,
-    http::{Method, Request, StatusCode},
-};
+use api::{build_router, state::AppState};
+use axum::http::{Method, StatusCode};
 use chrono::{Duration, Utc};
 use domain::{
-    ApprovalTask, ApprovalTaskRepository, CaseAttachmentRepository, CreateRefundCase, Currency,
-    DomainError, GatewayRefundRequest, Money, OrderRepository, OrderStatus, PaymentGateway,
-    RefundCase, RefundCaseRepository, RefundCaseStatus, RefundTransactionRepository,
-    RefundTxStatus, RiskLevel, User, UserRepository, UserRole,
+    ApprovalTaskRepository, CaseAttachmentRepository, CreateRefundCase, Currency, Money,
+    OrderRepository, RefundCaseRepository, RefundCaseStatus, RiskLevel, UserRole,
 };
-use infrastructure::{FaultMode, PasswordService, compute_line_signature, seed_demo_data};
-use secrecy::SecretString;
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use infrastructure::seed_demo_data;
+use serde_json::json;
 
 use crate::support::*;
 
@@ -295,9 +282,6 @@ async fn approval_queue_batch_enrichment_isolates_attachments_per_case() {
 
 #[tokio::test]
 async fn approvals_queue_supports_limit_and_offset_pagination() {
-    use chrono::{Duration, Utc};
-    use domain::{ApprovalTaskRepository, CreateRefundCase, RefundCaseRepository, RiskLevel};
-
     let ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, false).unwrap();
     seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
     let router = build_router(ctx.state.clone());
@@ -392,8 +376,6 @@ async fn approval_decision_propagates_request_trace_id_to_workflow_dispatcher() 
 
 #[tokio::test]
 async fn approvals_queue_excludes_unlinked_workflow_attachments_for_terminal_case() {
-    use domain::CaseAttachmentRepository as _;
-
     let (ctx, router) = setup_app(false).unwrap();
     seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
     let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")

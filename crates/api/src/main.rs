@@ -139,43 +139,8 @@ async fn main() -> anyhow::Result<()> {
         build_app_state(config, db, session_lock_db, metrics_handle).await?;
 
     let (gc_shutdown_tx, gc_shutdown_rx) = watch::channel(false);
-    let gc_targets = BackgroundGcTargets {
-        leader_lock: Arc::new(PgAdvisoryLeaderLock::new(
-            db_for_gc,
-            BACKGROUND_GC_LEADER_LOCK_KEY,
-        )),
-        idempotency: Arc::clone(&state.idempotency),
-        rate_limits: rate_limit_store,
-        token_revocations: Arc::clone(&state.token_revocations),
-        notification_outbox: Arc::clone(&state.notification_outbox),
-        attachments: Arc::clone(&state.attachments),
-        attachment_storage: Arc::clone(&state.attachment_storage),
-        audit_logs: Arc::clone(&state.audit_logs),
-        outbox_retention_days: state.notification_outbox_config.retention_days,
-        orphan_attachment_retention_days: state
-            .notification_outbox_config
-            .orphan_attachment_retention_days,
-    };
-    let gc_task = spawn_background_gc_task(gc_targets, gc_shutdown_rx.clone());
-    let outbox_relay_task = if state.notification_outbox_config.enabled
-        && state.notification_outbox_config.api_relay_enabled
-    {
-        infrastructure::spawn_notification_outbox_relay(
-            state.notification_outbox_config,
-            "api",
-            Arc::clone(&state.notification_outbox),
-            Arc::clone(&state.line_notifier),
-            Arc::clone(&state.audit_logs),
-            gc_shutdown_rx,
-        )
-    } else {
-        info!(
-            enabled = state.notification_outbox_config.enabled,
-            api_relay_enabled = state.notification_outbox_config.api_relay_enabled,
-            "API notification outbox relay disabled (delegated to refund-worker)"
-        );
-        None
-    };
+    let (gc_task, outbox_relay_task) =
+        spawn_api_background_tasks(&state, db_for_gc, rate_limit_store, gc_shutdown_rx);
 
     let app = build_router(state);
     let listener = TcpListener::bind(&bind_addr)
@@ -202,6 +167,58 @@ async fn main() -> anyhow::Result<()> {
 
     info!("refund-api server shut down cleanly");
     Ok(())
+}
+
+fn spawn_api_background_tasks(
+    state: &AppState,
+    db_for_gc: infrastructure::DatabaseConnection,
+    rate_limit_store: Arc<dyn RateLimitStore>,
+    gc_shutdown_rx: watch::Receiver<bool>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    let attachment_gc = infrastructure::AttachmentIngestionService::new(
+        Arc::clone(&state.attachments),
+        Arc::clone(&state.attachment_storage),
+        Arc::clone(&state.audit_logs),
+    );
+    let gc_targets = BackgroundGcTargets {
+        leader_lock: Arc::new(PgAdvisoryLeaderLock::new(
+            db_for_gc,
+            BACKGROUND_GC_LEADER_LOCK_KEY,
+        )),
+        idempotency: Arc::clone(&state.idempotency),
+        rate_limits: rate_limit_store,
+        token_revocations: Arc::clone(&state.token_revocations),
+        notification_outbox: Arc::clone(&state.notification_outbox),
+        attachment_gc,
+        outbox_retention_days: state.notification_outbox_config.retention_days,
+        orphan_attachment_retention_days: state
+            .notification_outbox_config
+            .orphan_attachment_retention_days,
+    };
+    let gc_task = spawn_background_gc_task(gc_targets, gc_shutdown_rx.clone());
+    let outbox_relay_task = if state.notification_outbox_config.enabled
+        && state.notification_outbox_config.api_relay_enabled
+    {
+        infrastructure::spawn_notification_outbox_relay(
+            state.notification_outbox_config,
+            "api",
+            Arc::clone(&state.notification_outbox),
+            Arc::clone(&state.line_notifier),
+            Arc::clone(&state.audit_logs),
+            gc_shutdown_rx,
+        )
+    } else {
+        info!(
+            enabled = state.notification_outbox_config.enabled,
+            api_relay_enabled = state.notification_outbox_config.api_relay_enabled,
+            "API notification outbox relay disabled (delegated to refund-worker)"
+        );
+        None
+    };
+    (gc_task, outbox_relay_task)
 }
 
 async fn shutdown_background_tasks(

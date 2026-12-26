@@ -180,7 +180,7 @@ impl_fixed_window_limiter_ctors!(
 impl LoginRateLimiter {
     /// Records an attempt for `key`; returns [`RateLimitError`] when limited or store fails.
     #[cfg(test)]
-    pub async fn check_and_record(&self, key: &str) -> Result<(), RateLimitError> {
+    async fn check_and_record(&self, key: &str) -> Result<(), RateLimitError> {
         self.inner.evaluate(&[(key, self.inner.max_requests)]).await
     }
 

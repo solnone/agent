@@ -12,7 +12,7 @@ use utoipa::{IntoParams, ToSchema};
 
 use crate::{
     error::{ApiError, ResultExt as _},
-    handlers::common::AUDIT_READ_ROLES,
+    handlers::common::{AUDIT_READ_ROLES, trim_non_empty},
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
@@ -165,7 +165,7 @@ pub async fn list_audit_logs(
             (None, None) => state.audit_logs.list_after_id(after_id, limit).await,
         }
     }
-    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    .map_api_err(&trace_id)?;
 
     Ok(Json(entries.into_iter().map(AuditLogDto::from).collect()))
 }
@@ -258,7 +258,7 @@ fn parse_audit_sort_descending(
     default_desc: bool,
     trace_id: &str,
 ) -> Result<bool, ApiError> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(trimmed) = trim_non_empty(raw) else {
         return Ok(default_desc);
     };
     if trimmed.eq_ignore_ascii_case("desc") {

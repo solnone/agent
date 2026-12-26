@@ -97,26 +97,21 @@ impl RateLimitStore for PgRateLimitStore {
         now: DateTime<Utc>,
         batch_limit: u64,
     ) -> Result<u64, DomainError> {
-        let limit = i64::try_from(batch_limit).unwrap_or(i64::MAX).max(1);
-        let res = self
-            .db
-            .execute_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "DELETE FROM rate_limit_buckets \
-                 WHERE bucket_key IN ( \
-                     SELECT bucket_key \
-                     FROM rate_limit_buckets \
-                     WHERE window_expires_at <= $1 \
-                     ORDER BY window_expires_at ASC \
-                     LIMIT $2 \
-                 )",
-                [now.fixed_offset().into(), limit.into()],
-            ))
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("rate-limit purge failed: {err}"))
-            })?;
-        Ok(res.rows_affected())
+        crate::internal::pg_purge_batch(
+            &self.db,
+            "DELETE FROM rate_limit_buckets \
+             WHERE bucket_key IN ( \
+                 SELECT bucket_key \
+                 FROM rate_limit_buckets \
+                 WHERE window_expires_at <= $1 \
+                 ORDER BY window_expires_at ASC \
+                 LIMIT $2 \
+             )",
+            now,
+            batch_limit,
+            "rate-limit purge failed",
+        )
+        .await
     }
 }
 

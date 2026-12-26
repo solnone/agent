@@ -2,17 +2,16 @@
 
 use chrono::Utc;
 use domain::{
-    DomainError, GatewayQueryResult, NotificationEventKind, RefundCase, RefundCaseStatus,
-    RefundTransaction, RefundTxStatus, SettleRefundCommand, notification_templates,
+    DomainError, GatewayQueryResult, RefundCase, RefundCaseStatus, RefundTransaction,
+    RefundTxStatus, notification_templates,
 };
 use serde_json::json;
 
 use super::{
-    RefundExecutionService,
+    FailManualReviewParams, RefundExecutionService, SettleConfirmedParams,
     types::{
         ReconcileCaseLatestCommand, ReconcileRefundCommand, ReconcileRefundOutcome,
-        RefundExecutionError, TxCaseTransition, build_case_audit_log,
-        build_case_outbox_notification, load_case, order_status_label,
+        RefundExecutionError, TxCaseTransition, load_case, order_status_label,
     },
 };
 
@@ -119,17 +118,19 @@ impl RefundExecutionService {
                     ))
                     .into());
                 }
-                cmd.order_no = self
-                    .resolve_case_order_no(cmd.order_no.as_deref(), &case)
-                    .await?;
+                cmd.order_no = Some(
+                    self.resolve_case_order_label(cmd.order_no.as_deref(), &case)
+                        .await?,
+                );
                 self.on_reconcile_succeeded(&cmd, &case, &tx, provider_tx_id)
                     .await
             }
             GatewayQueryResult::NotFound => self.on_reconcile_not_found(&cmd, &case, &tx).await,
             GatewayQueryResult::FoundFailed { reason } => {
-                cmd.order_no = self
-                    .resolve_case_order_no(cmd.order_no.as_deref(), &case)
-                    .await?;
+                cmd.order_no = Some(
+                    self.resolve_case_order_label(cmd.order_no.as_deref(), &case)
+                        .await?,
+                );
                 self.on_reconcile_failed(&cmd, &case, &tx, reason).await
             }
         }
@@ -143,35 +144,25 @@ impl RefundExecutionService {
         provider_tx_id: String,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let label = cmd.order_no.as_deref().unwrap_or(&case.case_no);
-        let outbox_notification = Some(build_case_outbox_notification(
-            case,
-            &cmd.trace_id,
-            NotificationEventKind::RefundSucceeded,
-            notification_templates::refund_reconcile_succeeded_message(label, &provider_tx_id),
-            cmd.actor_type,
-            self.notification_max_attempts,
-        ));
-        let audit_entry = build_case_audit_log(
-            case,
-            &cmd.trace_id,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_RECONCILED_CONFIRMED_SUCCEEDED",
-            json!({
-                "tx_id": tx.id,
-                "provider_tx_id": provider_tx_id,
-            }),
-        );
         let settled = self
-            .settlement
-            .settle_succeeded_refund(SettleRefundCommand {
-                tx_id: tx.id,
-                case_id: case.id,
-                provider_tx_id: provider_tx_id.clone(),
+            .settle_confirmed_refund(SettleConfirmedParams {
+                trace_id: &cmd.trace_id,
+                case,
+                tx,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                provider_tx_id: &provider_tx_id,
                 reconciled_at: Some(Utc::now()),
                 allow_failed_manual_review_resolution: true,
-                audit_entry: Some(audit_entry),
-                outbox_notification,
+                audit_action: "REFUND_RECONCILED_CONFIRMED_SUCCEEDED",
+                audit_payload: json!({
+                    "tx_id": tx.id,
+                    "provider_tx_id": provider_tx_id,
+                }),
+                notification_message: notification_templates::refund_reconcile_succeeded_message(
+                    label,
+                    &provider_tx_id,
+                ),
             })
             .await?;
 
@@ -263,32 +254,19 @@ impl RefundExecutionService {
         reason: String,
     ) -> Result<ReconcileRefundOutcome, RefundExecutionError> {
         let label = cmd.order_no.as_deref().unwrap_or(&case.case_no);
-        let outbox_notification = Some(build_case_outbox_notification(
-            case,
-            &cmd.trace_id,
-            NotificationEventKind::RefundFailedManualReview,
-            notification_templates::refund_reconcile_failed_message(label, &reason),
-            cmd.actor_type,
-            self.notification_max_attempts,
-        ));
         let updated_tx = self
-            .transition_tx_and_case(TxCaseTransition {
+            .fail_tx_to_manual_review(FailManualReviewParams {
                 trace_id: &cmd.trace_id,
                 case,
+                tx,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
-                tx_id: tx.id,
-                next_tx_status: RefundTxStatus::Failed,
-                failure_reason: Some(reason.clone()),
-                increment_attempt: false,
+                reason: &reason,
                 reconciled_at: Some(Utc::now()),
-                next_case_status: RefundCaseStatus::FailedManualReview,
                 audit_action: "REFUND_RECONCILED_CONFIRMED_FAILED",
-                audit_payload: json!({
-                    "tx_id": tx.id,
-                    "reason": reason,
-                }),
-                outbox_notification,
+                notification_message: notification_templates::refund_reconcile_failed_message(
+                    label, &reason,
+                ),
             })
             .await?;
 

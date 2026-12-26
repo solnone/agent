@@ -131,10 +131,6 @@ fn can_edit_request_details_allows_only_pre_execution_states() {
             status.can_edit_request_details(),
             "{status} should be editable"
         );
-        assert!(
-            status.can_change_order(),
-            "{status} should allow order change"
-        );
     }
 
     for status in [
@@ -149,10 +145,6 @@ fn can_edit_request_details_allows_only_pre_execution_states() {
         assert!(
             !status.can_edit_request_details(),
             "{status} must not be editable"
-        );
-        assert!(
-            !status.can_change_order(),
-            "{status} must not allow order change"
         );
     }
 }
@@ -1088,11 +1080,6 @@ fn notification_outbox_enums_and_canonical_dedupe_key() {
     assert!(!NotificationStatus::Processing.is_terminal());
     assert!(NotificationStatus::Sent.is_terminal());
     assert!(NotificationStatus::DeadLetter.is_terminal());
-
-    assert!(NotificationStatus::Pending.can_manual_retry());
-    assert!(!NotificationStatus::Processing.can_manual_retry());
-    assert!(!NotificationStatus::Sent.can_manual_retry());
-    assert!(NotificationStatus::DeadLetter.can_manual_retry());
 
     assert_eq!(
         NotificationStatus::from_str("dead_letter").unwrap(),

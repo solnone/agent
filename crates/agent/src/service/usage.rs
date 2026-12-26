@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Aggregated token consumption across all upstream LLM calls in one analysis pass.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LlmUsageSummary {
+pub(crate) struct LlmUsageSummary {
     pub provider: String,
     pub model: String,
     pub calls: u32,

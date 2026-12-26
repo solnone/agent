@@ -23,7 +23,6 @@ temporalio-client.workspace = true
 temporalio-sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 workflows.workspace = true
 
 [dev-dependencies]

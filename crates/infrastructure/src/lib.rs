@@ -62,7 +62,6 @@ pub use config::{
 pub use db::{
     DatabaseConnection, connect_database, connect_database_url, connect_session_lock_database,
 };
-pub use domain::redact_pii_string;
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use in_memory::{
     InMemoryApprovalTaskRepository, InMemoryAuditLogRepository, InMemoryCaseAttachmentRepository,
@@ -107,7 +106,7 @@ pub use storage::{
 };
 pub use telemetry::{
     TelemetryError, TelemetryGuard, attach_parent_trace_context, attach_parent_traceparent,
-    current_traceparent, init_telemetry, inject_current_trace_headers,
+    current_traceparent, init_telemetry,
 };
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};
 pub use totp::{

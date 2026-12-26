@@ -20,7 +20,7 @@ use crate::{
     audit::{MAX_AUDIT_CHAIN_SHARDS, append_audit_in_tx},
     entities::{orders, refund_cases, refund_transactions},
     repositories::{
-        notification_outbox_repo::{enqueue_outbox_in_tx, find_outbox_by_dedupe_in_tx},
+        notification_outbox_repo::{enqueue_outbox_in_tx, find_outbox_by_dedupe},
         order_repo, refund_case_repo, refund_tx_repo,
     },
 };
@@ -167,7 +167,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 persist_case_status_if_changed_in_tx(&db_tx, domain_case, next_case_status).await?;
             let order = load_optional_order(&db_tx, final_case.order_id, false).await?;
             let outbox_notification = match cmd.outbox_notification {
-                Some(notif) => find_outbox_by_dedupe_in_tx(&db_tx, &notif.dedupe_key).await?,
+                Some(notif) => find_outbox_by_dedupe(&db_tx, &notif.dedupe_key).await?,
                 None => None,
             };
             db_tx.commit().await.map_err(|err| {
@@ -191,7 +191,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         let updated_order = apply_order_refund_in_tx(&db_tx, &domain_case, &domain_tx).await?;
         let updated_tx = mark_tx_succeeded_in_tx(
             &db_tx,
-            tx_id,
+            &domain_tx,
             next_tx_status,
             cmd.provider_tx_id,
             cmd.reconciled_at,
@@ -450,22 +450,19 @@ async fn persist_order_refund_in_tx(
 
 async fn mark_tx_succeeded_in_tx(
     db_tx: &DatabaseTransaction,
-    tx_id: Uuid,
+    existing: &domain::RefundTransaction,
     status: RefundTxStatus,
     provider_tx_id: String,
     reconciled_at: Option<DateTime<Utc>>,
 ) -> Result<domain::RefundTransaction, DomainError> {
-    let mut active = refund_transactions::ActiveModel {
-        id: Set(tx_id),
-        status: Set(status.as_str().to_owned()),
-        provider_tx_id: Set(Some(provider_tx_id)),
-        failure_reason: Set(None),
-        updated_at: Set(Utc::now().fixed_offset()),
-        ..Default::default()
-    };
-    if let Some(ts) = reconciled_at {
-        active.last_reconciled_at = Set(Some(ts.fixed_offset()));
-    }
+    let active = refund_tx_repo::build_tx_status_active_model(
+        existing,
+        status,
+        false,
+        Some(provider_tx_id),
+        None,
+        reconciled_at,
+    );
     let updated = active
         .update(db_tx)
         .await

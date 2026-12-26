@@ -135,7 +135,7 @@ async fn escalate_refund_to_manual_review(
     complete_case_terminal(
         ctx,
         eval.case_id,
-        eval.order_no.clone(),
+        &eval.order_no,
         RefundCaseStatus::FailedManualReview,
         reason,
         customer_message,

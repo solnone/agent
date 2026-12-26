@@ -215,7 +215,17 @@ impl JwtService {
         role: UserRole,
         ttl_secs: u64,
     ) -> Result<String, DomainError> {
-        self.issue_token_with_version(user_id, email, role, 1, ttl_secs)
+        self.issue_token_with_flags(
+            user_id,
+            email,
+            role,
+            TokenFlags {
+                token_version: 1,
+                mfa_verified: false,
+                mfa_setup_required: false,
+            },
+            ttl_secs,
+        )
     }
 
     /// Issues a signed HS256 JWT token binding `token_version`, `mfa_verified`, and
@@ -235,29 +245,6 @@ impl JwtService {
                 token_version: user.token_version,
                 mfa_verified,
                 mfa_setup_required,
-            },
-            ttl_secs,
-        )
-    }
-
-    /// Issues a signed HS256 JWT token valid for `ttl_secs`, stamped with the active `kid`,
-    /// unique `jti`, and monotonic `token_version`.
-    pub fn issue_token_with_version(
-        &self,
-        user_id: Uuid,
-        email: &str,
-        role: UserRole,
-        token_version: i32,
-        ttl_secs: u64,
-    ) -> Result<String, DomainError> {
-        self.issue_token_with_flags(
-            user_id,
-            email,
-            role,
-            TokenFlags {
-                token_version,
-                mfa_verified: false,
-                mfa_setup_required: false,
             },
             ttl_secs,
         )

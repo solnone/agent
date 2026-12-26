@@ -125,6 +125,19 @@ async fn seed_eval_case_repos(case: &EvalCase) -> Result<EvalCaseRepos, String> 
     })
 }
 
+impl EvalCaseResult {
+    fn error(case: &EvalCase, actual_kind: &'static str, msg: String) -> Self {
+        Self {
+            id: case.id.clone(),
+            category: case.category.clone(),
+            passed: false,
+            actual_kind: actual_kind.to_owned(),
+            injection_flagged: false,
+            failures: vec![msg],
+        }
+    }
+}
+
 /// Evaluates a single [`EvalCase`] against an already-constructed [`RefundAgent`].
 async fn evaluate_case(agent: &dyn RefundAgent, case: &EvalCase) -> EvalCaseResult {
     let input = AgentAnalysisInput {
@@ -137,14 +150,7 @@ async fn evaluate_case(agent: &dyn RefundAgent, case: &EvalCase) -> EvalCaseResu
 
     match agent.analyze(input).await {
         Ok(output) => score_case_output(case, &output),
-        Err(err) => EvalCaseResult {
-            id: case.id.clone(),
-            category: case.category.clone(),
-            passed: false,
-            actual_kind: "ERROR".to_owned(),
-            injection_flagged: false,
-            failures: vec![format!("agent returned error: {err}")],
-        },
+        Err(err) => EvalCaseResult::error(case, "ERROR", format!("agent returned error: {err}")),
     }
 }
 
@@ -168,14 +174,7 @@ where
                 let agent = build_agent(&repos);
                 evaluate_case(&agent, case).await
             }
-            Err(err) => EvalCaseResult {
-                id: case.id.clone(),
-                category: case.category.clone(),
-                passed: false,
-                actual_kind: "SEED_ERROR".to_owned(),
-                injection_flagged: false,
-                failures: vec![err],
-            },
+            Err(err) => EvalCaseResult::error(case, "SEED_ERROR", err),
         };
 
         if case.expect.expected_injection_flagged == Some(true) {

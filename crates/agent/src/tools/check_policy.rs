@@ -75,9 +75,9 @@ impl CheckRefundPolicyTool {
             &self.trace,
             Self::NAME,
             args_val,
-            |args: CheckRefundPolicyArgs| {
-                let order_no = args.order_no.trim().to_owned();
-                async move { self.evaluate_preview(&order_no, args.requested_minor).await }
+            |args: CheckRefundPolicyArgs| async move {
+                self.evaluate_preview(&args.order_no, args.requested_minor)
+                    .await
             },
         )
         .await
@@ -88,6 +88,7 @@ impl CheckRefundPolicyTool {
         order_no: &str,
         requested_minor: Option<i64>,
     ) -> Result<PolicyPreviewOutput, DomainError> {
+        let order_no = order_no.trim();
         match self.evaluate_preview_inner(order_no, requested_minor).await {
             Ok((preview, args_summary)) => {
                 record_tool_call(&self.trace, Self::NAME, args_summary, true);
@@ -205,8 +206,7 @@ impl Tool for CheckRefundPolicyTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        let order_no = args.order_no.trim().to_owned();
-        self.evaluate_preview(&order_no, args.requested_minor)
+        self.evaluate_preview(&args.order_no, args.requested_minor)
             .await
             .map_err(domain_to_tool_err)
     }

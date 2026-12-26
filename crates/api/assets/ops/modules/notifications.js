@@ -1,6 +1,7 @@
 import { authHeaders, escapeHtml, fetchJson, out } from "./api.js";
 import {
   bindPagerControls,
+  buildStatusPagedUrl,
   createPagerState,
   loadPaginatedTable,
   renderEmptyRow,
@@ -83,15 +84,8 @@ export async function loadNotifications() {
     pager: notificationsPager,
     seqChannel: "notifications",
     canLoad: canReadApprovals,
-    buildUrl: ({ fetchLimit, offset }) => {
-      const params = new URLSearchParams();
-      if (filterVal && filterVal !== "ALL") {
-        params.set("status", filterVal);
-      }
-      params.set("limit", String(fetchLimit));
-      params.set("offset", String(offset));
-      return `/api/v1/notifications?${params.toString()}`;
-    },
+    buildUrl: (pageParams) =>
+      buildStatusPagedUrl("/api/v1/notifications", filterVal, pageParams),
     errorText: "載入通知佇列失敗",
     emptyText: "目前無符合條件的通知紀錄",
     onError: () => {

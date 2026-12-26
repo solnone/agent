@@ -34,9 +34,13 @@ use errors::{map_domain_error, non_retryable};
 
 pub(super) const WORKFLOW_ACTOR_ID: &str = "temporal-refund-worker";
 
-async fn run_traced<F: Future>(span: Span, traceparent: Option<&str>, fut: F) -> F::Output {
+fn instrument_traced<F: Future>(
+    span: Span,
+    traceparent: Option<&str>,
+    fut: F,
+) -> tracing::instrument::Instrumented<F> {
     infrastructure::attach_parent_traceparent(&span, traceparent);
-    fut.instrument(span).await
+    fut.instrument(span)
 }
 
 /// Dependency container implementing `Temporal` activities for refund orchestration.
@@ -111,12 +115,8 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = ?input.case_id,
         );
-        run_traced(
-            span,
-            input.traceparent.as_deref(),
-            intake::run_ingest_line_image(&self, &input),
-        )
-        .await
+        let tp = input.traceparent.as_deref();
+        instrument_traced(span, tp, intake::run_ingest_line_image(&self, &input)).await
     }
 
     /// Invokes Role 1 (`RefundAgent`) to interpret customer intent with read-only tools.
@@ -131,13 +131,10 @@ impl RefundActivities {
             workflow_id = ?input.analysis_input.workflow_id,
             trace_id = %input.analysis_input.trace_id,
         );
-        let tp = input.traceparent.clone();
-        run_traced(
-            span,
-            tp.as_deref(),
-            intake::run_analyze_customer_message(&self, &ctx, input),
-        )
-        .await
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
+        intake::run_analyze_customer_message(&self, &ctx, input)
+            .instrument(span)
+            .await
     }
 
     /// Runs deterministic eligibility & risk policy evaluation and persists case/approval records.
@@ -153,7 +150,7 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             order_no = %input.order_no,
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             evaluation::run_evaluate_and_prepare(&self, &input),
@@ -174,7 +171,7 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = %input.case_id,
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             approval::run_escalate_approval(&self, &input),
@@ -196,7 +193,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             decision = input.decision.as_str(),
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             approval::run_apply_human_decision(&self, &input),
@@ -218,7 +215,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             payment::run_execute_refund_payment(&self, &input),
@@ -240,7 +237,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             payment::run_reconcile_refund_payment(&self, &input),
@@ -262,7 +259,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             payment::run_reconcile_case_payment_on_exhaustion(&self, &input),
@@ -286,13 +283,10 @@ impl RefundActivities {
             trace_id = ?input.outbox.as_ref().map(|m| m.trace_id.as_str()),
             case_id = ?input.outbox.as_ref().and_then(|m| m.case_id),
         );
-        let tp = input.traceparent.clone();
-        run_traced(
-            span,
-            tp.as_deref(),
-            lifecycle::run_notify_line_customer(&self, &ctx, input),
-        )
-        .await
+        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
+        lifecycle::run_notify_line_customer(&self, &ctx, input)
+            .instrument(span)
+            .await
     }
 
     /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
@@ -308,7 +302,7 @@ impl RefundActivities {
             case_id = %input.case_id,
             target_status = input.target_status.as_str(),
         );
-        run_traced(
+        instrument_traced(
             span,
             input.traceparent.as_deref(),
             lifecycle::run_mark_case_terminal(&self, &input),
@@ -326,6 +320,18 @@ pub(super) async fn load_case(
         .await
         .map_err(map_domain_error)?
         .ok_or_else(|| non_retryable(format!("refund case {case_id} not found")))
+}
+
+pub(super) async fn transition_case_status(
+    cases: &Arc<dyn RefundCaseRepository>,
+    case: &RefundCase,
+    target: domain::RefundCaseStatus,
+    risk_level: Option<domain::RiskLevel>,
+) -> Result<RefundCase, ActivityError> {
+    cases
+        .update_status_optimistic(case.id, case.version, target, risk_level)
+        .await
+        .map_err(map_domain_error)
 }
 
 pub(super) async fn append_case_audit(

@@ -27,6 +27,54 @@ impl PgApprovalTaskRepository {
     pub const fn new(db: DatabaseConnection) -> Self {
         Self { db }
     }
+
+    fn pending_query() -> sea_orm::Select<approval_tasks::Entity> {
+        approval_tasks::Entity::find()
+            .filter(
+                approval_tasks::Column::Status
+                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
+            )
+            .order_by_asc(approval_tasks::Column::SlaDueAt)
+            .order_by_asc(approval_tasks::Column::Id)
+    }
+
+    async fn update_approval_locked_in_tx(
+        &self,
+        id: Uuid,
+        op_label: &str,
+        build: impl FnOnce(&ApprovalTask) -> Result<Option<approval_tasks::ActiveModel>, DomainError>,
+    ) -> Result<ApprovalTask, DomainError> {
+        let tx = self.db.begin().await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} tx begin failed: {err}"))
+        })?;
+
+        let existing_model = approval_tasks::Entity::find_by_id(id)
+            .lock_exclusive()
+            .one(&tx)
+            .await
+            .map_err(|err| {
+                DomainError::Infrastructure(format!("{op_label} lock query failed: {err}"))
+            })?
+            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
+
+        let existing = model_to_domain(existing_model)?;
+        let Some(active) = build(&existing)? else {
+            tx.commit().await.map_err(|err| {
+                DomainError::Infrastructure(format!("{op_label} commit failed: {err}"))
+            })?;
+            return Ok(existing);
+        };
+
+        let updated = active.update(&tx).await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} update failed: {err}"))
+        })?;
+
+        tx.commit().await.map_err(|err| {
+            DomainError::Infrastructure(format!("{op_label} commit failed: {err}"))
+        })?;
+
+        model_to_domain(updated)
+    }
 }
 
 #[async_trait]
@@ -92,18 +140,9 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
     }
 
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
-        let rows = approval_tasks::Entity::find()
-            .filter(
-                approval_tasks::Column::Status
-                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
-            )
-            .order_by_asc(approval_tasks::Column::SlaDueAt)
-            .order_by_asc(approval_tasks::Column::Id)
-            .all(&self.db)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("approval task list failed: {err}"))
-            })?;
+        let rows = Self::pending_query().all(&self.db).await.map_err(|err| {
+            DomainError::Infrastructure(format!("approval task list failed: {err}"))
+        })?;
 
         rows.into_iter().map(model_to_domain).collect()
     }
@@ -113,13 +152,7 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         limit: u64,
         offset: u64,
     ) -> Result<Vec<ApprovalTask>, DomainError> {
-        let rows = approval_tasks::Entity::find()
-            .filter(
-                approval_tasks::Column::Status
-                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
-            )
-            .order_by_asc(approval_tasks::Column::SlaDueAt)
-            .order_by_asc(approval_tasks::Column::Id)
+        let rows = Self::pending_query()
             .offset(offset)
             .limit(limit.max(1))
             .all(&self.db)
@@ -132,41 +165,17 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
     }
 
     async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError> {
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval escalate tx begin failed: {err}"))
-        })?;
-
-        let existing_model = approval_tasks::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("approval escalate lock query failed: {err}"))
-            })?
-            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
-
-        let existing = model_to_domain(existing_model)?;
-        if !existing.status.escalate(id)? {
-            tx.commit().await.map_err(|err| {
-                DomainError::Infrastructure(format!("approval escalate commit failed: {err}"))
-            })?;
-            return Ok(existing);
-        }
-
-        let active = approval_tasks::ActiveModel {
-            id: Set(id),
-            status: Set(ApprovalStatus::Escalated.as_str().to_owned()),
-            ..Default::default()
-        };
-        let updated = active.update(&tx).await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval escalate update failed: {err}"))
-        })?;
-
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval escalate commit failed: {err}"))
-        })?;
-
-        model_to_domain(updated)
+        self.update_approval_locked_in_tx(id, "approval escalate", |existing| {
+            if !existing.status.escalate(id)? {
+                return Ok(None);
+            }
+            Ok(Some(approval_tasks::ActiveModel {
+                id: Set(id),
+                status: Set(ApprovalStatus::Escalated.as_str().to_owned()),
+                ..Default::default()
+            }))
+        })
+        .await
     }
 
     async fn record_decision(
@@ -176,42 +185,20 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         decision: ApprovalDecisionKind,
         note: Option<String>,
     ) -> Result<ApprovalTask, DomainError> {
-        let tx = self.db.begin().await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval tx begin failed: {err}"))
-        })?;
-
-        let existing_model = approval_tasks::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("approval task lock query failed: {err}"))
-            })?
-            .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
-
-        let existing = model_to_domain(existing_model)?;
-        existing.status.ensure_open(id)?;
-
-        let next_status = decision.resulting_status();
-        let active = approval_tasks::ActiveModel {
-            id: Set(id),
-            status: Set(next_status.as_str().to_owned()),
-            decided_by: Set(Some(decided_by)),
-            decision: Set(Some(decision.as_str().to_owned())),
-            decision_note: Set(note),
-            decided_at: Set(Some(Utc::now().fixed_offset())),
-            ..Default::default()
-        };
-
-        let updated = active.update(&tx).await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval decision update failed: {err}"))
-        })?;
-
-        tx.commit().await.map_err(|err| {
-            DomainError::Infrastructure(format!("approval tx commit failed: {err}"))
-        })?;
-
-        model_to_domain(updated)
+        self.update_approval_locked_in_tx(id, "approval decision", |existing| {
+            existing.status.ensure_open(id)?;
+            let next_status = decision.resulting_status();
+            Ok(Some(approval_tasks::ActiveModel {
+                id: Set(id),
+                status: Set(next_status.as_str().to_owned()),
+                decided_by: Set(Some(decided_by)),
+                decision: Set(Some(decision.as_str().to_owned())),
+                decision_note: Set(note),
+                decided_at: Set(Some(Utc::now().fixed_offset())),
+                ..Default::default()
+            }))
+        })
+        .await
     }
 
     async fn expire_open_by_case_id(&self, case_id: Uuid) -> Result<u64, DomainError> {

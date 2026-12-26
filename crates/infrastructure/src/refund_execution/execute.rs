@@ -3,18 +3,17 @@
 use std::time::Instant;
 
 use domain::{
-    GatewayError, GatewayRefundRequest, GatewayRefundResponse, NotificationEventKind, RefundCase,
-    RefundCaseStatus, RefundTransaction, RefundTxStatus, ReserveRefundCommand, SettleRefundCommand,
-    canonical_provider_idempotency_key, notification_templates,
+    GatewayError, GatewayRefundRequest, GatewayRefundResponse, RefundCase, RefundCaseStatus,
+    RefundTransaction, RefundTxStatus, ReserveRefundCommand, canonical_provider_idempotency_key,
+    notification_templates,
 };
 use serde_json::json;
 
 use super::{
-    RefundExecutionService,
+    FailManualReviewParams, RefundExecutionService, SettleConfirmedParams,
     types::{
         ExecuteRefundCommand, ExecuteRefundOutcome, RefundExecutionError, TxCaseTransition,
-        build_case_audit_log, build_case_outbox_notification, load_case, load_order_by_no,
-        order_status_label,
+        load_case, load_order_by_no, order_status_label,
     },
 };
 
@@ -134,37 +133,27 @@ impl RefundExecutionService {
         pending_tx: &RefundTransaction,
         resp: GatewayRefundResponse,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
-        let outbox_notification = Some(build_case_outbox_notification(
-            case,
-            &cmd.trace_id,
-            NotificationEventKind::RefundSucceeded,
-            notification_templates::refund_succeeded_message(&cmd.order_no, &resp.provider_tx_id),
-            cmd.actor_type,
-            self.notification_max_attempts,
-        ));
-        let audit_entry = build_case_audit_log(
-            case,
-            &cmd.trace_id,
-            cmd.actor_type,
-            &cmd.actor_id,
-            "REFUND_EXECUTED_SUCCEEDED",
-            json!({
-                "tx_id": pending_tx.id,
-                "provider_tx_id": resp.provider_tx_id,
-                "amount_minor": pending_tx.amount.minor(),
-                "currency": pending_tx.amount.currency().as_str(),
-            }),
-        );
         let settled = self
-            .settlement
-            .settle_succeeded_refund(SettleRefundCommand {
-                tx_id: pending_tx.id,
-                case_id: case.id,
-                provider_tx_id: resp.provider_tx_id.clone(),
+            .settle_confirmed_refund(SettleConfirmedParams {
+                trace_id: &cmd.trace_id,
+                case,
+                tx: pending_tx,
+                actor_type: cmd.actor_type,
+                actor_id: &cmd.actor_id,
+                provider_tx_id: &resp.provider_tx_id,
                 reconciled_at: None,
                 allow_failed_manual_review_resolution: false,
-                audit_entry: Some(audit_entry),
-                outbox_notification,
+                audit_action: "REFUND_EXECUTED_SUCCEEDED",
+                audit_payload: json!({
+                    "tx_id": pending_tx.id,
+                    "provider_tx_id": resp.provider_tx_id,
+                    "amount_minor": pending_tx.amount.minor(),
+                    "currency": pending_tx.amount.currency().as_str(),
+                }),
+                notification_message: notification_templates::refund_succeeded_message(
+                    &cmd.order_no,
+                    &resp.provider_tx_id,
+                ),
             })
             .await?;
 
@@ -219,32 +208,20 @@ impl RefundExecutionService {
         pending_tx: &RefundTransaction,
         reason: String,
     ) -> Result<ExecuteRefundOutcome, RefundExecutionError> {
-        let outbox_notification = Some(build_case_outbox_notification(
-            case,
-            &cmd.trace_id,
-            NotificationEventKind::RefundFailedManualReview,
-            notification_templates::refund_hard_declined_message(&cmd.order_no, &reason),
-            cmd.actor_type,
-            self.notification_max_attempts,
-        ));
         let updated_tx = self
-            .transition_tx_and_case(TxCaseTransition {
+            .fail_tx_to_manual_review(FailManualReviewParams {
                 trace_id: &cmd.trace_id,
                 case,
+                tx: pending_tx,
                 actor_type: cmd.actor_type,
                 actor_id: &cmd.actor_id,
-                tx_id: pending_tx.id,
-                next_tx_status: RefundTxStatus::Failed,
-                failure_reason: Some(reason.clone()),
-                increment_attempt: false,
+                reason: &reason,
                 reconciled_at: None,
-                next_case_status: RefundCaseStatus::FailedManualReview,
                 audit_action: "REFUND_EXECUTION_HARD_DECLINED",
-                audit_payload: json!({
-                    "tx_id": pending_tx.id,
-                    "reason": reason,
-                }),
-                outbox_notification,
+                notification_message: notification_templates::refund_hard_declined_message(
+                    &cmd.order_no,
+                    &reason,
+                ),
             })
             .await?;
 

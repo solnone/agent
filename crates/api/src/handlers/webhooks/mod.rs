@@ -62,6 +62,7 @@ pub(super) enum IngestedEvent {
         workflow_id: String,
         attachment_id: Option<Uuid>,
     },
+    Followed,
     Deduplicated {
         workflow_id: Option<String>,
         attachment_id: Option<Uuid>,

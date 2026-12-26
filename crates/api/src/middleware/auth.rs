@@ -12,7 +12,7 @@ use crate::{
     state::AppState,
 };
 
-use super::http::{TraceId, extract_or_generate_trace_id};
+use super::http::trace_id_from_extensions;
 
 /// Authenticated operator or internal service principal extracted from `Authorization: Bearer`.
 #[derive(Debug, Clone)]
@@ -52,10 +52,7 @@ async fn extract_authenticated_operator(
     parts: &axum::http::request::Parts,
     state: &AppState,
 ) -> Result<AuthenticatedOperator, ApiError> {
-    let trace_id = parts.extensions.get::<TraceId>().map_or_else(
-        || extract_or_generate_trace_id(&parts.headers),
-        |t| t.0.clone(),
-    );
+    let trace_id = trace_id_from_extensions(&parts.extensions, &parts.headers);
 
     let auth_header = parts
         .headers

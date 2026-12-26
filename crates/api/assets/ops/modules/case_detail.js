@@ -6,9 +6,9 @@ import {
   formatBytes,
   formatMoney,
   out,
+  renderDecisionButtons,
   riskBadge,
 } from "./api.js";
-import { renderDecisionButtons } from "./approvals.js";
 import { isRetryableStatus, retrySingleNotification, statusBadge } from "./notifications.js";
 import {
   canDecideTask,
@@ -21,6 +21,7 @@ import {
   isCurrentInspectSeq,
   nextInspectSeq,
   revokePreviewUrls,
+  setActiveDetailCaseId,
   setActiveDetailRequiredRole,
   setActiveDetailTaskId,
   trackObjectUrl,
@@ -35,25 +36,41 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
 
 export function closeCaseDetail() {
   nextInspectSeq();
+  setActiveDetailCaseId("");
   setActiveDetailTaskId("");
   setActiveDetailRequiredRole("");
   revokePreviewUrls();
   document.getElementById("caseDetailCard").classList.add("hidden");
 }
 
-function renderCaseTransactions(el, caseId, txResOk, txs) {
+function renderDetailTable(el, { ok, items, headers, errorText, emptyText, renderRow }) {
   if (!el) return;
-  if (!txResOk || !Array.isArray(txs)) {
-    el.innerHTML = '<span class="muted">讀取金流交易紀錄失敗</span>';
+  if (!ok || !Array.isArray(items)) {
+    el.innerHTML = `<span class="muted">${escapeHtml(errorText)}</span>`;
     return;
   }
-  if (txs.length === 0) {
-    el.innerHTML = '<span class="muted">本案尚無金流交易紀錄</span>';
+  if (items.length === 0) {
+    el.innerHTML = `<span class="muted">${escapeHtml(emptyText)}</span>`;
     return;
   }
+  const headHtml = headers.map((h) => `<th scope="col">${escapeHtml(h)}</th>`).join("");
+  const rowsHtml = items.map(renderRow).join("");
+  el.innerHTML = `
+    <div class="table-wrapper"><table>
+      <thead><tr>${headHtml}</tr></thead>
+      <tbody>${rowsHtml}</tbody>
+    </table></div>`;
+}
+
+function renderCaseTransactions(el, caseId, txResOk, txs) {
   const allowReconcile = canReconcileTransactions(getCurrentUserRole());
-  const rows = txs
-    .map((tx) => {
+  renderDetailTable(el, {
+    ok: txResOk,
+    items: txs,
+    headers: ["Idempotency Key", "狀態", "金額", "Provider TX", "嘗試次數", "失敗原因", "操作"],
+    errorText: "讀取金流交易紀錄失敗",
+    emptyText: "本案尚無金流交易紀錄",
+    renderRow: (tx) => {
       const reconcilable =
         allowReconcile && (tx.status === "PENDING" || tx.status === "UNKNOWN_TIMEOUT");
       const actionCell = reconcilable
@@ -69,23 +86,8 @@ function renderCaseTransactions(el, caseId, txResOk, txs) {
         <td><span class="muted">${escapeHtml(tx.failure_reason || "—")}</span></td>
         <td>${actionCell}</td>
       </tr>`;
-    })
-    .join("");
-  el.innerHTML = `
-    <div class="table-wrapper"><table>
-      <thead>
-        <tr>
-          <th scope="col">Idempotency Key</th>
-          <th scope="col">狀態</th>
-          <th scope="col">金額</th>
-          <th scope="col">Provider TX</th>
-          <th scope="col">嘗試次數</th>
-          <th scope="col">失敗原因</th>
-          <th scope="col">操作</th>
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table></div>`;
+    },
+  });
 }
 
 export async function reconcileTransaction(txId, caseId) {
@@ -111,18 +113,14 @@ export async function reconcileTransaction(txId, caseId) {
 }
 
 function renderCaseNotifications(el, caseId, notifResOk, items) {
-  if (!el) return;
-  if (!notifResOk || !Array.isArray(items)) {
-    el.innerHTML = '<span class="muted">讀取顧客通知紀錄失敗</span>';
-    return;
-  }
-  if (items.length === 0) {
-    el.innerHTML = '<span class="muted">本案尚無持久化通知紀錄</span>';
-    return;
-  }
   const allowRetry = canRetryNotifications(getCurrentUserRole());
-  const rows = items
-    .map((n) => {
+  renderDetailTable(el, {
+    ok: notifResOk,
+    items,
+    headers: ["事件類型", "狀態", "嘗試次數", "送達方式", "最後錯誤", "操作"],
+    errorText: "讀取顧客通知紀錄失敗",
+    emptyText: "本案尚無持久化通知紀錄",
+    renderRow: (n) => {
       const retryable = allowRetry && isRetryableStatus(n.status);
       const retryBtn = retryable
         ? `<button type="button" class="secondary" data-action="retry-notification" data-notification-id="${escapeHtml(n.id)}" data-case-id="${escapeHtml(caseId)}">重送通知</button>`
@@ -136,22 +134,8 @@ function renderCaseNotifications(el, caseId, notifResOk, items) {
         <td><span class="muted">${escapeHtml(n.last_error || "—")}</span></td>
         <td>${retryBtn}</td>
       </tr>`;
-    })
-    .join("");
-  el.innerHTML = `
-    <div class="table-wrapper"><table>
-      <thead>
-        <tr>
-          <th scope="col">事件類型</th>
-          <th scope="col">狀態</th>
-          <th scope="col">嘗試次數</th>
-          <th scope="col">送達方式</th>
-          <th scope="col">最後錯誤</th>
-          <th scope="col">操作</th>
-        </tr>
-      </thead>
-      <tbody>${rows}</tbody>
-    </table></div>`;
+    },
+  });
 }
 
 export async function retryNotification(notificationId, caseId) {
@@ -164,6 +148,7 @@ export async function retryNotification(notificationId, caseId) {
 
 export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   const seq = nextInspectSeq();
+  setActiveDetailCaseId(caseId);
   setActiveDetailTaskId(taskId);
   setActiveDetailRequiredRole(requiredRole);
   revokePreviewUrls();
@@ -197,6 +182,9 @@ export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   if (!caseRes.ok || !caseRes.data) {
     out(caseRes.data);
     metaEl.innerHTML = '<span class="muted">讀取案件失敗</span>';
+    attEl.innerHTML = '<span class="muted">—</span>';
+    if (txEl) txEl.innerHTML = '<span class="muted">—</span>';
+    if (notifEl) notifEl.innerHTML = '<span class="muted">—</span>';
     return;
   }
   const caseData = caseRes.data;

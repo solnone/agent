@@ -157,6 +157,23 @@ fn invalid_mfa_credentials_error(trace_id: &str) -> ApiError {
     .with_trace_id(trace_id)
 }
 
+async fn audit_mfa_state_change(
+    state: &AppState,
+    trace_id: &str,
+    user: &domain::User,
+    action: &'static str,
+) {
+    audit_user_event(
+        state,
+        trace_id,
+        user.id,
+        user.role,
+        action,
+        json!({ "mfa_enabled": user.mfa_enabled }),
+    )
+    .await;
+}
+
 /// Returns the caller's current MFA enrollment state.
 #[utoipa::path(
     get,
@@ -170,13 +187,13 @@ fn invalid_mfa_credentials_error(trace_id: &str) -> ApiError {
 pub async fn mfa_status(
     State(state): State<AppState>,
     AuthenticatedOperator { user, .. }: AuthenticatedOperator,
-) -> Result<Json<MfaStatusResponse>, ApiError> {
+) -> Json<MfaStatusResponse> {
     let mfa_setup_required = state.is_mfa_setup_required(&user);
-    Ok(Json(MfaStatusResponse {
+    Json(MfaStatusResponse {
         mfa_enabled: user.mfa_enabled,
         mfa_setup_required,
         has_pending_enrollment: !user.mfa_enabled && user.mfa_totp_secret_enc.is_some(),
-    }))
+    })
 }
 
 /// Generates and stores an encrypted pending TOTP secret for the caller.
@@ -205,15 +222,7 @@ pub async fn mfa_enroll(
 
     let secret_base32 = encode_base32_nopad(&secret);
     let otpauth_uri = build_otpauth_uri(TOTP_ISSUER, &user.email, &secret_base32);
-    audit_user_event(
-        &state,
-        &trace_id,
-        user.id,
-        user.role,
-        "USER_MFA_ENROLL_STARTED",
-        json!({ "mfa_enabled": user.mfa_enabled }),
-    )
-    .await;
+    audit_mfa_state_change(&state, &trace_id, &user, "USER_MFA_ENROLL_STARTED").await;
 
     Ok(Json(MfaEnrollResponse {
         secret_base32,
@@ -283,15 +292,7 @@ pub async fn mfa_verify(
         .enable_mfa(user.id, matched_step)
         .await
         .map_api_err(&trace_id)?;
-    audit_user_event(
-        &state,
-        &trace_id,
-        updated.id,
-        updated.role,
-        "USER_MFA_ENABLED",
-        json!({ "mfa_enabled": updated.mfa_enabled }),
-    )
-    .await;
+    audit_mfa_state_change(&state, &trace_id, &updated, "USER_MFA_ENABLED").await;
 
     Ok(Json(MfaToggleResponse { mfa_enabled: true }))
 }
@@ -353,15 +354,7 @@ pub async fn mfa_disable(
         .disable_mfa(user.id)
         .await
         .map_api_err(&trace_id)?;
-    audit_user_event(
-        &state,
-        &trace_id,
-        updated.id,
-        updated.role,
-        "USER_MFA_DISABLED",
-        json!({ "mfa_enabled": updated.mfa_enabled }),
-    )
-    .await;
+    audit_mfa_state_change(&state, &trace_id, &updated, "USER_MFA_DISABLED").await;
 
     Ok(Json(MfaToggleResponse { mfa_enabled: false }))
 }

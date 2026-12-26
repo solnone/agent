@@ -14,13 +14,12 @@ use agent::build_refund_agent;
 use anyhow::Context;
 use infrastructure::{
     AUDIT_MONITOR_LEADER_LOCK_KEY, AppConfig, AuditChainMonitor, CompositeReadinessProbe,
-    CoreInfrastructure, PgAdvisoryLeaderLock, PgAuditVerifyCheckpointStore, PgReadinessProbe,
-    ReadinessProbe, await_shutdown_task, connect_database, init_telemetry,
+    CoreInfrastructure, DatabaseConnection, PgAdvisoryLeaderLock, PgAuditVerifyCheckpointStore,
+    PgReadinessProbe, ReadinessProbe, await_shutdown_task, connect_database, init_telemetry,
     install_prometheus_recorder, spawn_notification_outbox_relay, wait_for_shutdown_signal,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use migration::run_locked_migrations;
-use sea_orm::DatabaseConnection;
 use temporalio_sdk::{Runtime, Worker, WorkerOptions, runtime::RuntimeOptions};
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info};

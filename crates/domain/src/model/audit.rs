@@ -2,7 +2,6 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 /// Principal category recorded on audit log entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,19 +66,6 @@ impl_str_enum!(IdempotencyStatus, "idempotency status", {
     InProgress => "IN_PROGRESS",
     Completed => "COMPLETED",
 });
-
-/// Stored idempotency record.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdempotencyRecord {
-    pub scope: String,
-    pub idempotency_key: String,
-    pub request_hash: String,
-    pub status: IdempotencyStatus,
-    pub response_status: Option<i16>,
-    pub response_body: Option<serde_json::Value>,
-    pub lease_token: Option<Uuid>,
-    pub expires_at: DateTime<Utc>,
-}
 
 /// Outcome of checking and recording a rate-limit window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

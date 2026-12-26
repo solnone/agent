@@ -130,7 +130,7 @@ impl CaseAttachmentRepository for PgCaseAttachmentRepository {
             return Ok(Vec::new());
         }
         self.list_filtered(
-            case_attachments::Column::WorkflowId.is_in(workflow_ids.iter().cloned()),
+            case_attachments::Column::WorkflowId.is_in(workflow_ids.iter().map(String::as_str)),
             "workflow attachment batch list failed",
         )
         .await
