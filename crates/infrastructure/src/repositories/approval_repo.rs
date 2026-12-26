@@ -16,11 +16,6 @@ use uuid::Uuid;
 
 use crate::{entities::approval_tasks, repositories::map_insert_err};
 
-const OPEN_APPROVAL_STATUSES: [&str; 2] = [
-    ApprovalStatus::Pending.as_str(),
-    ApprovalStatus::Escalated.as_str(),
-];
-
 /// `SeaORM`-backed `ApprovalTaskRepository`.
 #[derive(Clone)]
 pub struct PgApprovalTaskRepository {
@@ -81,7 +76,10 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
     ) -> Result<Option<ApprovalTask>, DomainError> {
         let row = approval_tasks::Entity::find()
             .filter(approval_tasks::Column::CaseId.eq(case_id))
-            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .filter(
+                approval_tasks::Column::Status
+                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
+            )
             .order_by_desc(approval_tasks::Column::CreatedAt)
             .order_by_desc(approval_tasks::Column::Id)
             .one(&self.db)
@@ -95,7 +93,10 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
 
     async fn list_pending(&self) -> Result<Vec<ApprovalTask>, DomainError> {
         let rows = approval_tasks::Entity::find()
-            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .filter(
+                approval_tasks::Column::Status
+                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
+            )
             .order_by_asc(approval_tasks::Column::SlaDueAt)
             .order_by_asc(approval_tasks::Column::Id)
             .all(&self.db)
@@ -113,7 +114,10 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
         offset: u64,
     ) -> Result<Vec<ApprovalTask>, DomainError> {
         let rows = approval_tasks::Entity::find()
-            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .filter(
+                approval_tasks::Column::Status
+                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
+            )
             .order_by_asc(approval_tasks::Column::SlaDueAt)
             .order_by_asc(approval_tasks::Column::Id)
             .offset(offset)
@@ -142,17 +146,11 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
 
         let existing = model_to_domain(existing_model)?;
-        if existing.status == ApprovalStatus::Escalated {
+        if !existing.status.escalate(id)? {
             tx.commit().await.map_err(|err| {
                 DomainError::Infrastructure(format!("approval escalate commit failed: {err}"))
             })?;
             return Ok(existing);
-        }
-        if existing.status != ApprovalStatus::Pending {
-            return Err(DomainError::Conflict(format!(
-                "approval task {id} cannot be escalated from status {}",
-                existing.status
-            )));
         }
 
         let active = approval_tasks::ActiveModel {
@@ -192,12 +190,7 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
 
         let existing = model_to_domain(existing_model)?;
-        if !existing.status.is_open() {
-            return Err(DomainError::Conflict(format!(
-                "approval task {id} is already finalized with status {}",
-                existing.status
-            )));
-        }
+        existing.status.ensure_open(id)?;
 
         let next_status = decision.resulting_status();
         let active = approval_tasks::ActiveModel {
@@ -228,7 +221,10 @@ impl ApprovalTaskRepository for PgApprovalTaskRepository {
                 Expr::value(ApprovalStatus::Expired.as_str()),
             )
             .filter(approval_tasks::Column::CaseId.eq(case_id))
-            .filter(approval_tasks::Column::Status.is_in(OPEN_APPROVAL_STATUSES))
+            .filter(
+                approval_tasks::Column::Status
+                    .is_in(ApprovalStatus::OPEN_STATUS_STRS.iter().copied()),
+            )
             .exec(&self.db)
             .await
             .map_err(|err| {

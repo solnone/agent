@@ -10,8 +10,9 @@ use domain::{
     TokenRevocationStore, UserRepository,
 };
 use infrastructure::{
-    JwtService, MfaSecretCipher, NotificationOutboxConfig, NotificationOutboxService,
-    OperationalEndpointsConfig, ReadinessProbe, RefundExecutionService, TrustedProxyCidr,
+    AttachmentIngestionService, JwtService, MfaSecretCipher, NotificationOutboxConfig,
+    NotificationOutboxService, OperationalEndpointsConfig, ReadinessProbe, RefundExecutionService,
+    TrustedProxyCidr,
 };
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
@@ -201,6 +202,22 @@ impl AppState {
             Arc::clone(&self.payment_gateway),
         )
         .with_notification_max_attempts(self.notification_outbox_config.max_attempts)
+    }
+
+    /// Returns `true` when `user` must complete MFA enrollment before accessing protected routes.
+    pub fn is_mfa_setup_required(&self, user: &domain::User) -> bool {
+        self.require_mfa_for_privileged_roles
+            && user.role.is_privileged_human()
+            && !user.mfa_enabled
+    }
+
+    /// Builds an [`AttachmentIngestionService`] wired to the state's storage and repositories.
+    pub fn attachment_ingestion_service(&self) -> AttachmentIngestionService {
+        AttachmentIngestionService::new(
+            Arc::clone(&self.attachments),
+            Arc::clone(&self.attachment_storage),
+            Arc::clone(&self.audit_logs),
+        )
     }
 
     /// Builds a [`NotificationOutboxService`] with a unique per-invocation lease owner ID

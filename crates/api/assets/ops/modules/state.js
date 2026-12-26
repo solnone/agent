@@ -1,14 +1,19 @@
 let jwtToken = "";
 let currentUserRole = "";
 let activeObjectUrls = [];
-let activeInspectSeq = 0;
-let activeOrderLoadSeq = 0;
-let activeApprovalsSeq = 0;
-let activeCasesSeq = 0;
-let activeNotificationsSeq = 0;
-let activeUsersSeq = 0;
-let authGeneration = 0;
 let activeDetailTaskId = "";
+let activeDetailRequiredRole = "";
+
+const SEQ_CHANNELS = [
+  "inspect",
+  "orders",
+  "approvals",
+  "cases",
+  "notifications",
+  "users",
+];
+
+const seqByChannel = Object.fromEntries(SEQ_CHANNELS.map((name) => [name, 0]));
 
 export const getJwtToken = () => jwtToken;
 export const setJwtToken = (token) => {
@@ -20,57 +25,44 @@ export const setCurrentUserRole = (role) => {
   currentUserRole = role || "";
 };
 
-export const getAuthGeneration = () => authGeneration;
 export const bumpAuthGeneration = () => {
-  authGeneration += 1;
-  activeInspectSeq += 1;
-  activeOrderLoadSeq += 1;
-  activeApprovalsSeq += 1;
-  activeCasesSeq += 1;
-  activeNotificationsSeq += 1;
-  activeUsersSeq += 1;
-  return authGeneration;
+  for (const name of SEQ_CHANNELS) {
+    seqByChannel[name] += 1;
+  }
 };
 
-export const nextInspectSeq = () => {
-  activeInspectSeq += 1;
-  return activeInspectSeq;
+export const nextSeq = (channel) => {
+  seqByChannel[channel] = (seqByChannel[channel] || 0) + 1;
+  return seqByChannel[channel];
 };
-export const isCurrentInspectSeq = (seq) => seq === activeInspectSeq;
+export const isCurrentSeq = (channel, seq) => seq === seqByChannel[channel];
 
-export const nextOrderLoadSeq = () => {
-  activeOrderLoadSeq += 1;
-  return activeOrderLoadSeq;
-};
-export const isCurrentOrderLoadSeq = (seq) => seq === activeOrderLoadSeq;
+export const nextInspectSeq = () => nextSeq("inspect");
+export const isCurrentInspectSeq = (seq) => isCurrentSeq("inspect", seq);
 
-export const nextApprovalsSeq = () => {
-  activeApprovalsSeq += 1;
-  return activeApprovalsSeq;
-};
-export const isCurrentApprovalsSeq = (seq) => seq === activeApprovalsSeq;
+export const nextOrderLoadSeq = () => nextSeq("orders");
+export const isCurrentOrderLoadSeq = (seq) => isCurrentSeq("orders", seq);
 
-export const nextCasesSeq = () => {
-  activeCasesSeq += 1;
-  return activeCasesSeq;
-};
-export const isCurrentCasesSeq = (seq) => seq === activeCasesSeq;
+export const nextApprovalsSeq = () => nextSeq("approvals");
+export const isCurrentApprovalsSeq = (seq) => isCurrentSeq("approvals", seq);
 
-export const nextNotificationsSeq = () => {
-  activeNotificationsSeq += 1;
-  return activeNotificationsSeq;
-};
-export const isCurrentNotificationsSeq = (seq) => seq === activeNotificationsSeq;
+export const nextCasesSeq = () => nextSeq("cases");
+export const isCurrentCasesSeq = (seq) => isCurrentSeq("cases", seq);
 
-export const nextUsersSeq = () => {
-  activeUsersSeq += 1;
-  return activeUsersSeq;
-};
-export const isCurrentUsersSeq = (seq) => seq === activeUsersSeq;
+export const nextNotificationsSeq = () => nextSeq("notifications");
+export const isCurrentNotificationsSeq = (seq) => isCurrentSeq("notifications", seq);
+
+export const nextUsersSeq = () => nextSeq("users");
+export const isCurrentUsersSeq = (seq) => isCurrentSeq("users", seq);
 
 export const getActiveDetailTaskId = () => activeDetailTaskId;
 export const setActiveDetailTaskId = (taskId) => {
   activeDetailTaskId = taskId || "";
+};
+
+export const getActiveDetailRequiredRole = () => activeDetailRequiredRole;
+export const setActiveDetailRequiredRole = (role) => {
+  activeDetailRequiredRole = role || "";
 };
 
 export function trackObjectUrl(url) {

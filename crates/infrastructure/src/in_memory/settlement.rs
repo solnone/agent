@@ -9,9 +9,9 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
     DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome,
-    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTxStatus,
-    ReserveRefundCommand, SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
-    TransitionRefundTxOutcome,
+    NewAuditLog, NewNotificationOutbox, NotificationOutboxEntry, RefundCase, RefundCaseStatus,
+    RefundSettlementRepository, RefundTransaction, RefundTxStatus, ReserveRefundCommand,
+    SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand, TransitionRefundTxOutcome,
 };
 use uuid::Uuid;
 
@@ -64,6 +64,35 @@ impl InMemoryRefundSettlementRepository {
         self.notification_outbox = Some(notification_outbox);
         self
     }
+
+    fn finalize_tx_side_effects(
+        &self,
+        outbox_notification: Option<NewNotificationOutbox>,
+        audit_entry: Option<NewAuditLog>,
+    ) -> Result<Option<NotificationOutboxEntry>, DomainError> {
+        let enqueued = match (&self.notification_outbox, outbox_notification) {
+            (Some(outbox_repo), Some(notif)) => Some(outbox_repo.enqueue_sync(notif)?.0),
+            _ => None,
+        };
+        if let (Some(audit_repo), Some(entry)) = (&self.audit_logs, audit_entry) {
+            audit_repo.append_sync(entry)?;
+        }
+        Ok(enqueued)
+    }
+}
+
+fn load_optional_order_in_memory(
+    orders: &HashMap<Uuid, domain::Order>,
+    order_id: Option<Uuid>,
+) -> Result<Option<domain::Order>, DomainError> {
+    let Some(oid) = order_id else {
+        return Ok(None);
+    };
+    orders
+        .get(&oid)
+        .cloned()
+        .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))
+        .map(Some)
 }
 
 fn apply_case_status(
@@ -129,24 +158,40 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
             DomainError::NotFound(format!("refund case {} not found", cmd.case_id))
         })?;
         cmd.ensure_order_matches(case)?;
-        let order = orders
-            .get(&cmd.order_id)
-            .ok_or_else(|| DomainError::NotFound(format!("order {} not found", cmd.order_id)))?;
 
         if let Some(existing) = existing {
             if cmd.should_resume(case, existing)? {
+                let order = orders.get(&cmd.order_id).ok_or_else(|| {
+                    DomainError::NotFound(format!("order {} not found", cmd.order_id))
+                })?;
                 order.ensure_refund_capacity(existing.amount, reserved_minor)?;
                 apply_case_status(case, RefundCaseStatus::RefundExecuting, Utc::now())?;
             }
             return Ok(existing.clone());
         }
 
+        let order = orders
+            .get(&cmd.order_id)
+            .ok_or_else(|| DomainError::NotFound(format!("order {} not found", cmd.order_id)))?;
         cmd.ensure_order_owner(case, order)?;
         order.ensure_refund_capacity(cmd.amount, reserved_minor)?;
-        apply_case_status(case, RefundCaseStatus::RefundExecuting, Utc::now())?;
-        if case.order_id.is_none() {
-            case.order_id = Some(order.id);
-            case.updated_at = Utc::now();
+        let now = Utc::now();
+        let needs_status = case.status != RefundCaseStatus::RefundExecuting;
+        let needs_order = case.order_id.is_none();
+        if needs_status || needs_order {
+            if needs_status {
+                case.status = case
+                    .status
+                    .transition_to(RefundCaseStatus::RefundExecuting)?;
+            }
+            if needs_order {
+                case.order_id = Some(order.id);
+            }
+            case.version = case
+                .version
+                .checked_add(1)
+                .ok_or_else(|| DomainError::Conflict("refund case version overflow".to_owned()))?;
+            case.updated_at = now;
         }
         Ok(refund_tx::insert_pending(
             &mut txs,
@@ -186,9 +231,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                 .status
                 .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
             set_case_status(case, next_case_status, Utc::now())?;
-            let order = case
-                .order_id
-                .and_then(|oid| orders_guard.get(&oid).cloned());
+            let order = load_optional_order_in_memory(&orders_guard, case.order_id)?;
             let outbox_notification = match (&self.notification_outbox, cmd.outbox_notification) {
                 (Some(outbox_repo), Some(notif)) => {
                     outbox_repo.find_by_dedupe_sync(&notif.dedupe_key)?
@@ -235,14 +278,8 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
 
         set_case_status(case, next_case_status, now)?;
 
-        let outbox_notification = match (&self.notification_outbox, cmd.outbox_notification) {
-            (Some(outbox_repo), Some(notif)) => Some(outbox_repo.enqueue_sync(notif)?.0),
-            _ => None,
-        };
-
-        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
-            audit_repo.append_sync(audit_entry)?;
-        }
+        let outbox_notification =
+            self.finalize_tx_side_effects(cmd.outbox_notification, cmd.audit_entry)?;
 
         Ok(SettleRefundOutcome {
             tx: tx.clone(),
@@ -287,10 +324,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         }
         if let Some(reason) = cmd.failure_reason {
             tx.failure_reason = Some(reason);
-        } else if matches!(
-            next_tx_status,
-            RefundTxStatus::Succeeded | RefundTxStatus::Pending
-        ) {
+        } else if next_tx_status.clears_failure_reason() {
             tx.failure_reason = None;
         }
         if let Some(ts) = cmd.reconciled_at {
@@ -300,14 +334,8 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
 
         apply_case_status(case, cmd.next_case_status, now)?;
 
-        let outbox_notification = match (&self.notification_outbox, cmd.outbox_notification) {
-            (Some(outbox_repo), Some(notif)) => Some(outbox_repo.enqueue_sync(notif)?.0),
-            _ => None,
-        };
-
-        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
-            audit_repo.append_sync(audit_entry)?;
-        }
+        let outbox_notification =
+            self.finalize_tx_side_effects(cmd.outbox_notification, cmd.audit_entry)?;
 
         Ok(TransitionRefundTxOutcome {
             tx: tx.clone(),
@@ -337,14 +365,7 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
         let now = Utc::now();
         let updated_order = match cmd.resolution {
             ManualResolutionKind::MarkRefunded => {
-                let amount = case.requested_amount.ok_or_else(|| {
-                    DomainError::Validation(
-                        "refund case has no requested amount to settle".to_owned(),
-                    )
-                })?;
-                let oid = case.order_id.ok_or_else(|| {
-                    DomainError::Validation("refund case is not linked to an order".to_owned())
-                })?;
+                let (oid, amount) = case.manual_refund_target()?;
                 let order = orders_guard
                     .get_mut(&oid)
                     .ok_or_else(|| DomainError::NotFound(format!("order {oid} not found")))?;
@@ -358,23 +379,17 @@ impl RefundSettlementRepository for InMemoryRefundSettlementRepository {
                 order.updated_at = now;
                 Some(order.clone())
             }
-            ManualResolutionKind::CloseRejected => case
-                .order_id
-                .and_then(|oid| orders_guard.get(&oid).cloned()),
+            ManualResolutionKind::CloseRejected => {
+                load_optional_order_in_memory(&orders_guard, case.order_id)?
+            }
         };
 
         let mut case = case.clone();
         set_case_status(&mut case, next_status, now)?;
         cases_guard.insert(case.id, case.clone());
 
-        let outbox_notification = match (&self.notification_outbox, cmd.outbox_notification) {
-            (Some(outbox_repo), Some(notif)) => Some(outbox_repo.enqueue_sync(notif)?.0),
-            _ => None,
-        };
-
-        if let (Some(audit_repo), Some(audit_entry)) = (&self.audit_logs, cmd.audit_entry) {
-            audit_repo.append_sync(audit_entry)?;
-        }
+        let outbox_notification =
+            self.finalize_tx_side_effects(cmd.outbox_notification, cmd.audit_entry)?;
 
         Ok(ManualResolveCaseOutcome {
             case,

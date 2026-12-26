@@ -12,7 +12,7 @@ import {
   initDecisionDialog,
   loadApprovals,
   openDecisionDialog,
-  resetApprovalsPager,
+  resetApprovalsView,
   verifyAudit,
 } from "./modules/approvals.js";
 import {
@@ -28,7 +28,7 @@ import {
   loadCases,
   onCaseStatusFilterChange,
   openManualResolveDialog,
-  resetCasesPager,
+  resetCasesView,
 } from "./modules/cases.js";
 import {
   closeMfaDialog,
@@ -49,7 +49,7 @@ import {
   createOrder,
   loadCustomerOrders,
   loadRecentLineCustomers,
-  resetRecentLineUsersSelect,
+  resetOrdersView,
 } from "./modules/orders.js";
 import {
   bumpAuthGeneration,
@@ -69,10 +69,10 @@ import {
   loadUsers,
   openResetPasswordDialog,
   patchUser,
-  resetUsersPager,
+  resetUsersView,
 } from "./modules/users.js";
 
-window.__opsHelpers = { out, fetchJson };
+window.__opsHelpers = { out, fetchJson, withButtonBusy };
 
 function updateAuthUi(roleLabel) {
   const currentUserRole = roleLabel || "";
@@ -144,30 +144,14 @@ function clearSessionUi(statusMessage = null) {
     const statusEl = document.getElementById("authStatus");
     if (statusEl) statusEl.textContent = statusMessage;
   }
-  resetRecentLineUsersSelect();
-  resetApprovalsPager();
+  resetOrdersView();
+  resetApprovalsView();
   resetNotificationsView();
-  resetCasesPager();
-  resetUsersPager();
+  resetCasesView();
+  resetUsersView();
   for (const id of ["password", "totpCode", "orderCustomerLineId", "orderNoInput", "orderShippedAtInput"]) {
     const el = document.getElementById(id);
     if (el) el.value = "";
-  }
-  document.getElementById("approvalRows").innerHTML =
-    '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
-  const orderRows = document.getElementById("customerOrderRows");
-  if (orderRows) {
-    orderRows.innerHTML =
-      '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
-  }
-  const userRows = document.getElementById("userRows");
-  if (userRows) {
-    userRows.innerHTML =
-      '<tr><td colspan="6" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
-  }
-  const manualRows = document.getElementById("manualReviewRows");
-  if (manualRows) {
-    manualRows.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
   }
 }
 

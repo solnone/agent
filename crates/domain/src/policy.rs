@@ -10,6 +10,9 @@ use crate::{
     money::Money,
 };
 
+/// Rolling lookback window (in days) used to count recent customer refunds for risk review.
+pub const FREQUENT_REFUND_LOOKBACK_DAYS: i64 = 30;
+
 const fn default_escalated_approval_timeout_secs() -> u64 {
     86_400
 }

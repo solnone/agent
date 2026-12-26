@@ -131,53 +131,47 @@ impl FallbackRefundAgent {
     }
 
     fn try_acquire_primary(&self) -> PermitOutcome<'_> {
-        let Ok(mut guard) = self.breaker.lock() else {
-            return PermitOutcome::Allow(None);
-        };
+        let mut guard = self
+            .breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         match *guard {
             CircuitBreakerState::Closed { .. } => PermitOutcome::Allow(None),
-            CircuitBreakerState::Open { open_until } => {
-                if now < open_until {
-                    PermitOutcome::Bypass
-                } else {
-                    *guard = CircuitBreakerState::HalfOpen {
-                        probe_in_flight: true,
-                    };
-                    PermitOutcome::Allow(Some(HalfOpenProbeGuard {
-                        breaker: &self.breaker,
-                        active: true,
-                    }))
-                }
-            }
-            CircuitBreakerState::HalfOpen { probe_in_flight } => {
-                if probe_in_flight {
-                    PermitOutcome::Bypass
-                } else {
-                    *guard = CircuitBreakerState::HalfOpen {
-                        probe_in_flight: true,
-                    };
-                    PermitOutcome::Allow(Some(HalfOpenProbeGuard {
-                        breaker: &self.breaker,
-                        active: true,
-                    }))
-                }
+            CircuitBreakerState::Open { open_until } if now < open_until => PermitOutcome::Bypass,
+            CircuitBreakerState::HalfOpen {
+                probe_in_flight: true,
+            } => PermitOutcome::Bypass,
+            CircuitBreakerState::Open { .. }
+            | CircuitBreakerState::HalfOpen {
+                probe_in_flight: false,
+            } => {
+                *guard = CircuitBreakerState::HalfOpen {
+                    probe_in_flight: true,
+                };
+                PermitOutcome::Allow(Some(HalfOpenProbeGuard {
+                    breaker: &self.breaker,
+                    active: true,
+                }))
             }
         }
     }
 
     fn record_primary_success(&self) {
-        if let Ok(mut guard) = self.breaker.lock() {
-            *guard = CircuitBreakerState::Closed {
-                consecutive_failures: 0,
-            };
-        }
+        let mut guard = self
+            .breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = CircuitBreakerState::Closed {
+            consecutive_failures: 0,
+        };
     }
 
     fn record_primary_provider_failure(&self) -> bool {
-        let Ok(mut guard) = self.breaker.lock() else {
-            return false;
-        };
+        let mut guard = self
+            .breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *guard {
             CircuitBreakerState::Closed {
                 consecutive_failures,
@@ -205,12 +199,16 @@ impl FallbackRefundAgent {
         }
     }
 
-    fn trip_circuit_immediately(&self, cooldown: Duration) {
-        if let Ok(mut guard) = self.breaker.lock() {
-            *guard = CircuitBreakerState::Open {
-                open_until: Instant::now() + cooldown,
-            };
-        }
+    fn trip_circuit_immediately(&self, cooldown: Duration) -> bool {
+        let mut guard = self
+            .breaker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_open = matches!(*guard, CircuitBreakerState::Open { .. });
+        *guard = CircuitBreakerState::Open {
+            open_until: Instant::now() + cooldown,
+        };
+        !was_open
     }
 
     async fn failover_to_fallback(
@@ -296,7 +294,7 @@ impl RefundAgent for FallbackRefundAgent {
             }
             Err(err @ (AgentError::ModelNotFound { .. } | AgentError::Authentication { .. })) => {
                 let cooldown = self.model_not_found_cooldown;
-                self.trip_circuit_immediately(cooldown);
+                let tripped = self.trip_circuit_immediately(cooldown);
                 let stage = if matches!(err, AgentError::Authentication { .. }) {
                     error!(
                         primary = self.primary_name,
@@ -316,11 +314,13 @@ impl RefundAgent for FallbackRefundAgent {
                     );
                     "fallback provider (model not found)"
                 };
-                metrics::counter!(
-                    "llm_provider_circuit_opened_total",
-                    "primary" => self.primary_name
-                )
-                .increment(1);
+                if tripped {
+                    metrics::counter!(
+                        "llm_provider_circuit_opened_total",
+                        "primary" => self.primary_name
+                    )
+                    .increment(1);
+                }
                 self.failover_to_fallback(input, on_progress, stage, overall_deadline)
                     .await
             }

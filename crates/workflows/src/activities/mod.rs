@@ -1,12 +1,13 @@
 //! Role 2 Temporal Activities bridging `RefundWorkflow` to Role 1 (`agent`) and Role 3 (`domain`/`infrastructure`).
 
+mod approval;
 mod errors;
 mod evaluation;
 mod intake;
 mod lifecycle;
 mod payment;
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use agent::RefundAgent;
 use domain::{
@@ -19,7 +20,7 @@ use domain::{
 use infrastructure::NotificationOutboxConfig;
 use temporalio_macros::activities;
 use temporalio_sdk::activities::{ActivityContext, ActivityError};
-use tracing::{Instrument as _, info_span, warn};
+use tracing::{Instrument as _, Span, info_span, warn};
 use uuid::Uuid;
 
 use crate::types::{
@@ -30,6 +31,13 @@ use crate::types::{
 };
 
 use errors::{map_domain_error, non_retryable};
+
+pub(super) const WORKFLOW_ACTOR_ID: &str = "temporal-refund-worker";
+
+async fn run_traced<F: Future>(span: Span, traceparent: Option<&str>, fut: F) -> F::Output {
+    infrastructure::attach_parent_traceparent(&span, traceparent);
+    fut.instrument(span).await
+}
 
 /// Dependency container implementing `Temporal` activities for refund orchestration.
 #[derive(Clone)]
@@ -66,10 +74,13 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = ?input.case_id,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        intake::run_ingest_line_image(&self, input)
-            .instrument(span)
-            .await
+        let tp = input.traceparent.clone();
+        run_traced(
+            span,
+            tp.as_deref(),
+            intake::run_ingest_line_image(&self, input),
+        )
+        .await
     }
 
     /// Invokes Role 1 (`RefundAgent`) to interpret customer intent with read-only tools.
@@ -84,10 +95,13 @@ impl RefundActivities {
             workflow_id = ?input.analysis_input.workflow_id,
             trace_id = %input.analysis_input.trace_id,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        intake::run_analyze_customer_message(&self, &ctx, input)
-            .instrument(span)
-            .await
+        let tp = input.traceparent.clone();
+        run_traced(
+            span,
+            tp.as_deref(),
+            intake::run_analyze_customer_message(&self, &ctx, input),
+        )
+        .await
     }
 
     /// Runs deterministic eligibility & risk policy evaluation and persists case/approval records.
@@ -103,10 +117,12 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             order_no = %input.order_no,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        evaluation::run_evaluate_and_prepare(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            evaluation::run_evaluate_and_prepare(&self, &input),
+        )
+        .await
     }
 
     /// Escalates a pending human approval task and case when the SLA deadline elapses.
@@ -122,10 +138,12 @@ impl RefundActivities {
             trace_id = %input.trace_id,
             case_id = %input.case_id,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        evaluation::run_escalate_approval(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            approval::run_escalate_approval(&self, &input),
+        )
+        .await
     }
 
     /// Persists a validated human decision on the task/case idempotently.
@@ -142,10 +160,12 @@ impl RefundActivities {
             case_id = %input.case_id,
             decision = input.decision.as_str(),
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        evaluation::run_apply_human_decision(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            approval::run_apply_human_decision(&self, &input),
+        )
+        .await
     }
 
     /// Executes a two-phase payment refund; returns `TimeoutUnknown` instead of throwing so workflow reconciles first.
@@ -162,10 +182,12 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        payment::run_execute_refund_payment(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            payment::run_execute_refund_payment(&self, &input),
+        )
+        .await
     }
 
     /// Queries the payment gateway by `provider_idempotency_key` after an uncertain timeout.
@@ -182,10 +204,12 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        payment::run_reconcile_refund_payment(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            payment::run_reconcile_refund_payment(&self, &input),
+        )
+        .await
     }
 
     /// Reconciles the latest balance-holding transaction for a case after payment retries exhaust.
@@ -202,10 +226,12 @@ impl RefundActivities {
             case_id = %input.case_id,
             order_no = %input.order_no,
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        payment::run_reconcile_case_payment_on_exhaustion(&self, &input)
-            .instrument(span)
-            .await
+        run_traced(
+            span,
+            input.traceparent.as_deref(),
+            payment::run_reconcile_case_payment_on_exhaustion(&self, &input),
+        )
+        .await
     }
 
     /// Sends a `LINE` reply (or falls back to push notification) to the customer.
@@ -224,10 +250,13 @@ impl RefundActivities {
             trace_id = ?input.outbox.as_ref().map(|m| m.trace_id.as_str()),
             case_id = ?input.outbox.as_ref().and_then(|m| m.case_id),
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        lifecycle::run_notify_line_customer(&self, &ctx, input)
-            .instrument(span)
-            .await
+        let tp = input.traceparent.clone();
+        run_traced(
+            span,
+            tp.as_deref(),
+            lifecycle::run_notify_line_customer(&self, &ctx, input),
+        )
+        .await
     }
 
     /// Transitions a persisted `RefundCase` to a terminal state (`Expired`, `FailedManualReview`, etc.) idempotently.
@@ -243,10 +272,13 @@ impl RefundActivities {
             case_id = %input.case_id,
             target_status = input.target_status.as_str(),
         );
-        infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
-        lifecycle::run_mark_case_terminal(&self, input)
-            .instrument(span)
-            .await
+        let tp = input.traceparent.clone();
+        run_traced(
+            span,
+            tp.as_deref(),
+            lifecycle::run_mark_case_terminal(&self, input),
+        )
+        .await
     }
 }
 
@@ -275,7 +307,7 @@ pub(super) async fn append_case_audit(
             entity_type: "refund_case".to_owned(),
             entity_id: case.id.to_string(),
             actor_type: ActorType::Workflow,
-            actor_id: "temporal-refund-worker".to_owned(),
+            actor_id: WORKFLOW_ACTOR_ID.to_owned(),
             action: action.to_owned(),
             payload_json,
         })

@@ -21,8 +21,9 @@ use uuid::Uuid;
 use crate::{
     error::{ApiError, ErrorEnvelope},
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, MAX_REVIEW_NOTE_CHARS, append_audit_logged,
-        load_case, paginate_params, validate_bounded_text,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
+        MAX_REVIEW_NOTE_CHARS, append_audit_logged, load_case, paginate_params,
+        validate_bounded_text,
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -30,8 +31,6 @@ use crate::{
 };
 
 const APPROVAL_DECISION_SCOPE: &str = "api:approval:decision";
-const DEFAULT_APPROVAL_PAGE_LIMIT: u64 = 100;
-const MAX_APPROVAL_PAGE_LIMIT: u64 = 500;
 
 /// Pagination parameters for `GET /api/v1/approvals`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -123,8 +122,8 @@ pub async fn list_pending_approvals(
     let (limit, offset) = paginate_params(
         query.limit,
         query.offset,
-        DEFAULT_APPROVAL_PAGE_LIMIT,
-        MAX_APPROVAL_PAGE_LIMIT,
+        DEFAULT_LIST_LIMIT,
+        MAX_LIST_LIMIT,
     );
 
     let tasks = state
@@ -205,7 +204,10 @@ fn count_attachments_by_case(
     let mut counts = HashMap::with_capacity(cases_by_id.len());
     for (case_id, case) in cases_by_id {
         let mut seen: HashSet<Uuid> = bound_by_case.remove(case_id).unwrap_or_default();
-        if let Some(unlinked_ids) = unlinked_by_workflow.get(case.workflow_id.as_str()) {
+        // Match collect_case_attachments: only active cases include unlinked workflow attachments.
+        if !case.status.is_terminal()
+            && let Some(unlinked_ids) = unlinked_by_workflow.get(case.workflow_id.as_str())
+        {
             seen.extend(unlinked_ids.iter().copied());
         }
         counts.insert(*case_id, seen.len());

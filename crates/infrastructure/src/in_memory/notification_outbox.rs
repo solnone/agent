@@ -13,7 +13,7 @@ use domain::{
 };
 use uuid::Uuid;
 
-use super::lock_err;
+use super::{lock_err, paginate};
 
 /// Thread-safe in-memory [`NotificationOutboxRepository`] matching PostgreSQL semantics.
 #[derive(Debug, Default, Clone)]
@@ -110,9 +110,7 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
             .cloned()
             .collect();
         items.sort_by_key(|a| std::cmp::Reverse((a.created_at, a.id)));
-        let offset = usize::try_from(filter.offset).unwrap_or(usize::MAX);
-        let limit = usize::try_from(filter.limit.clamp(1, 500)).unwrap_or(500);
-        Ok(items.into_iter().skip(offset).take(limit).collect())
+        Ok(paginate(items, filter.limit.min(500), filter.offset))
     }
 
     async fn list_by_case(
@@ -201,9 +199,11 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         sent_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
-        let entry = guard
-            .get_mut(&id)
-            .ok_or_else(|| DomainError::NotFound(format!("notification {id} not found")))?;
+        let Some(entry) = guard.get_mut(&id) else {
+            return Err(DomainError::Conflict(format!(
+                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
+            )));
+        };
         if entry.status != NotificationStatus::Processing
             || entry.locked_by.as_deref() != Some(worker_id)
         {
@@ -232,9 +232,11 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         failed_at: DateTime<Utc>,
     ) -> Result<NotificationOutboxEntry, DomainError> {
         let mut guard = self.entries.lock().map_err(|e| lock_err(&e))?;
-        let entry = guard
-            .get_mut(&id)
-            .ok_or_else(|| DomainError::NotFound(format!("notification {id} not found")))?;
+        let Some(entry) = guard.get_mut(&id) else {
+            return Err(DomainError::Conflict(format!(
+                "notification outbox {id} lease lost or not processing for worker '{worker_id}'"
+            )));
+        };
         if entry.status != NotificationStatus::Processing
             || entry.locked_by.as_deref() != Some(worker_id)
         {
@@ -266,21 +268,8 @@ impl NotificationOutboxRepository for InMemoryNotificationOutboxRepository {
         let entry = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("notification {id} not found")))?;
-        if entry.status == NotificationStatus::Sent {
-            return Err(DomainError::Conflict(format!(
-                "notification {id} has already been delivered"
-            )));
-        }
-        if entry.status == NotificationStatus::Processing
-            && entry.locked_until.is_some_and(|until| until > now)
-        {
-            return Err(DomainError::Conflict(format!(
-                "notification {id} is currently being delivered by another worker"
-            )));
-        }
-        entry.max_attempts = entry
-            .max_attempts
-            .max(entry.attempt_count.saturating_add(extra_attempts.max(1)));
+        let new_max = entry.plan_requeue(now, extra_attempts)?;
+        entry.max_attempts = new_max;
         entry.status = NotificationStatus::Pending;
         entry.next_attempt_at = now;
         entry.locked_until = None;

@@ -1464,3 +1464,52 @@ fn mfa_config_validates_key_length_and_falls_back_to_jwt_secret() {
         })
     ));
 }
+
+#[test]
+fn s3_attachment_storage_validation_rejects_endpoint_path_query_and_bucket_slash() {
+    let base_lookup = |overrides: &[(&str, &str)]| {
+        AppConfig::from_lookup(|key| {
+            if let Some((_, val)) = overrides.iter().find(|(k, _)| *k == key) {
+                return Some((*val).to_owned());
+            }
+            match key {
+                "ATTACHMENT_STORAGE_PROVIDER" => Some("s3".to_owned()),
+                "ATTACHMENT_S3_ENDPOINT" => Some("https://s3.example.com".to_owned()),
+                "ATTACHMENT_S3_BUCKET" => Some("refund-attachments".to_owned()),
+                "ATTACHMENT_S3_REGION" => Some("us-east-1".to_owned()),
+                "ATTACHMENT_S3_ACCESS_KEY_ID" => Some("AKIAEXAMPLEKEY".to_owned()),
+                "ATTACHMENT_S3_SECRET_ACCESS_KEY" => Some("secret-example-key".to_owned()),
+                _ => None,
+            }
+        })
+    };
+
+    assert!(base_lookup(&[]).is_ok());
+
+    for bad_endpoint in [
+        "https://s3.example.com/custom-path",
+        "https://s3.example.com?foo=bar",
+        "https://s3.example.com#frag",
+    ] {
+        let err = base_lookup(&[("ATTACHMENT_S3_ENDPOINT", bad_endpoint)]);
+        assert!(
+            matches!(
+                err,
+                Err(ConfigError::InvalidValue {
+                    key: "ATTACHMENT_S3_ENDPOINT",
+                    ..
+                })
+            ),
+            "expected InvalidValue for endpoint {bad_endpoint}, got {err:?}"
+        );
+    }
+
+    let bad_bucket = base_lookup(&[("ATTACHMENT_S3_BUCKET", "team/refund-attachments")]);
+    assert!(matches!(
+        bad_bucket,
+        Err(ConfigError::InvalidValue {
+            key: "ATTACHMENT_S3_BUCKET",
+            ..
+        })
+    ));
+}

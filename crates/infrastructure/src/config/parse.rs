@@ -40,21 +40,24 @@ where
     F: Fn(&str) -> Option<String>,
 {
     Ok(LlmTuning {
-        call_timeout_secs: parse_u64_env(
+        call_timeout_secs: parse_parsed_env(
             get,
             "LLM_CALL_TIMEOUT_SECS",
             super::types::DEFAULT_LLM_CALL_TIMEOUT_SECS,
+            "unsigned integer",
         )?,
         max_tokens: parse_optional_u64_env(get, "LLM_MAX_TOKENS")?,
-        max_history_turns: parse_usize_env(
+        max_history_turns: parse_parsed_env(
             get,
             "LLM_MAX_HISTORY_TURNS",
             super::types::DEFAULT_LLM_MAX_HISTORY_TURNS,
+            "unsigned integer",
         )?,
-        max_turn_chars: parse_usize_env(
+        max_turn_chars: parse_parsed_env(
             get,
             "LLM_MAX_TURN_CHARS",
             super::types::DEFAULT_LLM_MAX_TURN_CHARS,
+            "unsigned integer",
         )?,
         fallback_provider: parse_optional_llm_provider(get, "LLM_FALLBACK_PROVIDER")?,
     })
@@ -119,7 +122,12 @@ where
 {
     let dir = env_non_empty(get, "LOG_DIR");
     let rotation = parse_log_rotation(get)?;
-    let max_files = match parse_usize_env(get, "LOG_MAX_FILES", DEFAULT_LOG_MAX_FILES)? {
+    let max_files = match parse_parsed_env(
+        get,
+        "LOG_MAX_FILES",
+        DEFAULT_LOG_MAX_FILES,
+        "unsigned integer",
+    )? {
         0 => None,
         n => Some(n),
     };
@@ -265,7 +273,7 @@ where
     }
 }
 
-fn parse_parsed_env<T, F>(
+pub(super) fn parse_parsed_env<T, F>(
     get: &F,
     key: &'static str,
     default: T,
@@ -282,34 +290,6 @@ where
             reason: format!("invalid {type_label} '{raw}'"),
         }),
     }
-}
-
-pub(super) fn parse_i64_env<F>(get: &F, key: &'static str, default: i64) -> Result<i64, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_parsed_env(get, key, default, "integer")
-}
-
-pub(super) fn parse_u32_env<F>(get: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_parsed_env(get, key, default, "unsigned integer")
-}
-
-pub(super) fn parse_u16_env<F>(get: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_parsed_env(get, key, default, "unsigned integer")
-}
-
-pub(super) fn parse_u64_env<F>(get: &F, key: &'static str, default: u64) -> Result<u64, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_parsed_env(get, key, default, "unsigned integer")
 }
 
 pub(super) fn parse_optional_u64_env<F>(
@@ -331,34 +311,35 @@ where
     }
 }
 
-pub(super) fn parse_usize_env<F>(
-    get: &F,
-    key: &'static str,
-    default: usize,
-) -> Result<usize, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_parsed_env(get, key, default, "unsigned integer")
-}
-
 pub(super) fn parse_db_pool_config<F>(get: &F) -> Result<DatabasePoolConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
     let defaults = DatabasePoolConfig::default();
     Ok(DatabasePoolConfig {
-        max_connections: parse_u32_env(get, "DB_MAX_CONNECTIONS", defaults.max_connections)?,
-        min_connections: parse_u32_env(get, "DB_MIN_CONNECTIONS", defaults.min_connections)?,
-        session_lock_max_connections: parse_u32_env(
+        max_connections: parse_parsed_env(
+            get,
+            "DB_MAX_CONNECTIONS",
+            defaults.max_connections,
+            "unsigned integer",
+        )?,
+        min_connections: parse_parsed_env(
+            get,
+            "DB_MIN_CONNECTIONS",
+            defaults.min_connections,
+            "unsigned integer",
+        )?,
+        session_lock_max_connections: parse_parsed_env(
             get,
             "DB_SESSION_LOCK_MAX_CONNECTIONS",
             defaults.session_lock_max_connections,
+            "unsigned integer",
         )?,
-        session_lock_timeout_ms: parse_u64_env(
+        session_lock_timeout_ms: parse_parsed_env(
             get,
             "SESSION_LOCK_TIMEOUT_MS",
             defaults.session_lock_timeout_ms,
+            "unsigned integer",
         )?,
     })
 }
@@ -376,7 +357,7 @@ where
     }
 }
 
-fn parse_keyed_secrets<F>(
+pub(super) fn parse_keyed_secrets<F>(
     get: &F,
     key: &'static str,
 ) -> Result<Vec<(String, SecretString)>, ConfigError>
@@ -411,15 +392,6 @@ where
     Ok(entries)
 }
 
-pub(super) fn parse_jwt_previous_secrets<F>(
-    get: &F,
-) -> Result<Vec<(String, SecretString)>, ConfigError>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    parse_keyed_secrets(get, "JWT_PREVIOUS_SECRETS")
-}
-
 pub(super) fn parse_operational_endpoints<F>(
     get: &F,
     app_env: AppEnvironment,
@@ -441,35 +413,41 @@ where
 {
     let default_policy = RefundPolicyConfig::default();
     Ok(RefundPolicyConfig {
-        refund_window_days: parse_i64_env(
+        refund_window_days: parse_parsed_env(
             get,
             "REFUND_WINDOW_DAYS",
             default_policy.refund_window_days,
+            "integer",
         )?,
-        human_review_threshold_minor: parse_i64_env(
+        human_review_threshold_minor: parse_parsed_env(
             get,
             "REFUND_HUMAN_REVIEW_THRESHOLD_TWD",
             default_policy.human_review_threshold_minor,
+            "integer",
         )?,
-        finance_approval_threshold_minor: parse_i64_env(
+        finance_approval_threshold_minor: parse_parsed_env(
             get,
             "REFUND_FINANCE_APPROVAL_THRESHOLD_TWD",
             default_policy.finance_approval_threshold_minor,
+            "integer",
         )?,
-        usd_human_review_threshold_minor: parse_i64_env(
+        usd_human_review_threshold_minor: parse_parsed_env(
             get,
             "REFUND_HUMAN_REVIEW_THRESHOLD_USD_CENTS",
             default_policy.usd_human_review_threshold_minor,
+            "integer",
         )?,
-        usd_finance_approval_threshold_minor: parse_i64_env(
+        usd_finance_approval_threshold_minor: parse_parsed_env(
             get,
             "REFUND_FINANCE_APPROVAL_THRESHOLD_USD_CENTS",
             default_policy.usd_finance_approval_threshold_minor,
+            "integer",
         )?,
-        frequent_refund_threshold: parse_u32_env(
+        frequent_refund_threshold: parse_parsed_env(
             get,
             "REFUND_FREQUENT_THRESHOLD",
             default_policy.frequent_refund_threshold,
+            "unsigned integer",
         )?,
     })
 }
@@ -480,40 +458,47 @@ where
 {
     let defaults = RefundWorkflowTimings::default();
     Ok(RefundWorkflowTimings {
-        clarification_timeout_secs: parse_u64_env(
+        clarification_timeout_secs: parse_parsed_env(
             get,
             "WORKFLOW_CLARIFICATION_TIMEOUT_SECS",
             defaults.clarification_timeout_secs,
+            "unsigned integer",
         )?,
-        approval_sla_secs: parse_u64_env(
+        approval_sla_secs: parse_parsed_env(
             get,
             "WORKFLOW_APPROVAL_SLA_SECS",
             defaults.approval_sla_secs,
+            "unsigned integer",
         )?,
-        escalated_approval_timeout_secs: parse_u64_env(
+        escalated_approval_timeout_secs: parse_parsed_env(
             get,
             "WORKFLOW_ESCALATED_APPROVAL_TIMEOUT_SECS",
             defaults.escalated_approval_timeout_secs,
+            "unsigned integer",
         )?,
-        reconcile_backoff_secs: parse_u64_env(
+        reconcile_backoff_secs: parse_parsed_env(
             get,
             "WORKFLOW_RECONCILE_BACKOFF_SECS",
             defaults.reconcile_backoff_secs,
+            "unsigned integer",
         )?,
-        max_clarification_turns: parse_u32_env(
+        max_clarification_turns: parse_parsed_env(
             get,
             "WORKFLOW_MAX_CLARIFICATION_TURNS",
             defaults.max_clarification_turns,
+            "unsigned integer",
         )?,
-        max_request_info_rounds: parse_u32_env(
+        max_request_info_rounds: parse_parsed_env(
             get,
             "WORKFLOW_MAX_REQUEST_INFO_ROUNDS",
             defaults.max_request_info_rounds,
+            "unsigned integer",
         )?,
-        max_payment_attempts: parse_u32_env(
+        max_payment_attempts: parse_parsed_env(
             get,
             "WORKFLOW_MAX_PAYMENT_ATTEMPTS",
             defaults.max_payment_attempts,
+            "unsigned integer",
         )?,
     })
 }
@@ -525,15 +510,6 @@ pub(super) fn parse_notification_outbox_config<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    let max_attempts_i64 = parse_i64_env(
-        get,
-        "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
-        i64::from(DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS),
-    )?;
-    let max_attempts = i32::try_from(max_attempts_i64).map_err(|_| ConfigError::InvalidValue {
-        key: "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
-        reason: "must fit in signed 32-bit integer".to_owned(),
-    })?;
     Ok(NotificationOutboxConfig {
         enabled: parse_bool_env(get, "NOTIFICATION_OUTBOX_ENABLED", true)?,
         api_relay_enabled: parse_bool_env(
@@ -541,41 +517,53 @@ where
             "NOTIFICATION_OUTBOX_API_RELAY_ENABLED",
             app_env != AppEnvironment::Production,
         )?,
-        poll_interval_secs: parse_u64_env(
+        poll_interval_secs: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS",
             DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS,
+            "unsigned integer",
         )?,
-        batch_size: parse_u64_env(
+        batch_size: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_BATCH_SIZE",
             DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE,
+            "unsigned integer",
         )?,
-        lease_secs: parse_i64_env(
+        lease_secs: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_LEASE_SECS",
             DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
+            "integer",
         )?,
-        base_backoff_secs: parse_u64_env(
+        base_backoff_secs: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS",
             DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS,
+            "unsigned integer",
         )?,
-        max_backoff_secs: parse_u64_env(
+        max_backoff_secs: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS",
             DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
+            "unsigned integer",
         )?,
-        max_attempts,
-        retention_days: parse_u64_env(
+        max_attempts: parse_parsed_env(
+            get,
+            "NOTIFICATION_OUTBOX_MAX_ATTEMPTS",
+            DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS,
+            "signed 32-bit integer",
+        )?,
+        retention_days: parse_parsed_env(
             get,
             "NOTIFICATION_OUTBOX_RETENTION_DAYS",
             DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
+            "unsigned integer",
         )?,
-        orphan_attachment_retention_days: parse_u64_env(
+        orphan_attachment_retention_days: parse_parsed_env(
             get,
             "ORPHAN_ATTACHMENT_RETENTION_DAYS",
             DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS,
+            "unsigned integer",
         )?,
     })
 }
@@ -586,15 +574,17 @@ where
 {
     Ok(AuditMonitorConfig {
         enabled: parse_bool_env(get, "AUDIT_MONITOR_ENABLED", true)?,
-        interval_secs: parse_u64_env(
+        interval_secs: parse_parsed_env(
             get,
             "AUDIT_MONITOR_INTERVAL_SECS",
             DEFAULT_AUDIT_MONITOR_INTERVAL_SECS,
+            "unsigned integer",
         )?,
-        max_entries_per_tick: parse_u64_env(
+        max_entries_per_tick: parse_parsed_env(
             get,
             "AUDIT_MONITOR_MAX_ENTRIES_PER_TICK",
             DEFAULT_AUDIT_MONITOR_MAX_ENTRIES_PER_TICK,
+            "unsigned integer",
         )?,
     })
 }
@@ -626,4 +616,18 @@ where
         service_name: env_non_empty(get, "OTEL_SERVICE_NAME"),
         sample_ratio,
     })
+}
+
+pub(super) fn env_secret_or_default<F>(get: &F, key: &str, default: &str) -> SecretString
+where
+    F: Fn(&str) -> Option<String>,
+{
+    SecretString::from(env_or_default(get, key, default))
+}
+
+pub(super) fn env_optional_secret<F>(get: &F, key: &str) -> Option<SecretString>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    env_non_empty(get, key).map(SecretString::from)
 }

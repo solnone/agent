@@ -1,15 +1,27 @@
-import { authHeaders, escapeHtml, fetchJson, formatBytes, formatMoney, out, riskBadge } from "./api.js";
-import { loadNotifications } from "./notifications.js";
+import {
+  authHeaders,
+  escapeHtml,
+  fetchBlob,
+  fetchJson,
+  formatBytes,
+  formatMoney,
+  out,
+  riskBadge,
+} from "./api.js";
+import { renderDecisionButtons } from "./dialog.js";
+import { retrySingleNotification } from "./notifications.js";
 import {
   canDecideTask,
   canReconcileTransactions,
   canRetryNotifications,
+  getActiveDetailRequiredRole,
   getActiveDetailTaskId,
   getCurrentUserRole,
   getJwtToken,
   isCurrentInspectSeq,
   nextInspectSeq,
   revokePreviewUrls,
+  setActiveDetailRequiredRole,
   setActiveDetailTaskId,
   trackObjectUrl,
 } from "./state.js";
@@ -24,6 +36,7 @@ const ALLOWED_IMAGE_MIME_TYPES = new Set([
 export function closeCaseDetail() {
   nextInspectSeq();
   setActiveDetailTaskId("");
+  setActiveDetailRequiredRole("");
   revokePreviewUrls();
   document.getElementById("caseDetailCard").classList.add("hidden");
 }
@@ -90,7 +103,7 @@ export async function reconcileTransaction(txId, caseId) {
   out(data);
   if (ok) {
     if (caseId) {
-      await inspectCase(caseId, getActiveDetailTaskId());
+      await inspectCase(caseId, getActiveDetailTaskId(), getActiveDetailRequiredRole());
     }
     return true;
   }
@@ -142,29 +155,17 @@ function renderCaseNotifications(el, caseId, notifResOk, items) {
 }
 
 export async function retryNotification(notificationId, caseId) {
-  if (!getJwtToken() || !canRetryNotifications(getCurrentUserRole())) {
-    out("權限不足，無法手動重送通知");
-    return;
-  }
-  const { ok, data } = await fetchJson(
-    `/api/v1/notifications/${encodeURIComponent(notificationId)}/retry`,
-    {
-      method: "POST",
-      headers: authHeaders(),
-    }
-  );
-  out(data);
-  if (ok) {
-    await loadNotifications();
+  await retrySingleNotification(notificationId, async () => {
     if (caseId) {
-      await inspectCase(caseId, getActiveDetailTaskId());
+      await inspectCase(caseId, getActiveDetailTaskId(), getActiveDetailRequiredRole());
     }
-  }
+  });
 }
 
 export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   const seq = nextInspectSeq();
   setActiveDetailTaskId(taskId);
+  setActiveDetailRequiredRole(requiredRole);
   revokePreviewUrls();
   const card = document.getElementById("caseDetailCard");
   const metaEl = document.getElementById("caseDetailMeta");
@@ -179,11 +180,7 @@ export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   if (notifEl) notifEl.innerHTML = '<span class="muted">載入顧客通知紀錄中...</span>';
   const activeTaskId = getActiveDetailTaskId();
   if (activeTaskId && canDecideTask(getCurrentUserRole(), requiredRole || "ADMIN")) {
-    const safeTask = escapeHtml(activeTaskId);
-    quickEl.innerHTML = `
-      <button type="button" class="approve" data-action="decide" data-task-id="${safeTask}" data-decision="APPROVE">核准</button>
-      <button type="button" class="reject" data-action="decide" data-task-id="${safeTask}" data-decision="REJECT">拒絕</button>
-      <button type="button" class="info" data-action="decide" data-task-id="${safeTask}" data-decision="REQUEST_INFO">要求補件</button>`;
+    quickEl.innerHTML = renderDecisionButtons(escapeHtml(activeTaskId));
   } else {
     quickEl.innerHTML = "";
   }
@@ -229,13 +226,13 @@ export async function inspectCase(caseId, taskId = "", requiredRole = "") {
   attEl.innerHTML = "";
   const results = await Promise.allSettled(
     attachments.map(async (att) => {
-      const contentRes = await fetch(`/api/v1/attachments/${encodeURIComponent(att.id)}/content`, {
+      const contentRes = await fetchBlob(`/api/v1/attachments/${encodeURIComponent(att.id)}/content`, {
         headers,
       });
-      if (!contentRes.ok) {
+      if (!contentRes.ok || !contentRes.blob) {
         return { att, ok: false, status: contentRes.status };
       }
-      const blob = await contentRes.blob();
+      const blob = contentRes.blob;
       const mime = String(blob.type || "").split(";")[0].trim().toLowerCase();
       if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
         return { att, ok: false, status: `unsupported mime: ${mime || "unknown"}` };

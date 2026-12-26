@@ -7,10 +7,11 @@ use chrono::{DateTime, Duration, Utc};
 use domain::{
     ActorType, ApprovalDecisionKind, ApprovalStatus, ApprovalTaskRepository, AuditLogEntry,
     AuditLogRepository, CreateRefundCase, Currency, DomainError, GatewayError, GatewayQueryResult,
-    GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore, LineNotifier, Money,
-    NewAuditLog, OrderRepository, OrderStatus, PaymentGateway, RefundCaseRepository,
-    RefundCaseStatus, RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus,
-    RiskLevel, SettleRefundCommand, TransitionRefundTxCommand, UserRole,
+    GatewayRefundRequest, IdempotencyBeginResult, IdempotencyStore, LineNotifier,
+    ManualResolutionKind, ManualResolveCaseCommand, Money, NewAuditLog, OrderRepository,
+    OrderStatus, PaymentGateway, RefundCaseRepository, RefundCaseStatus,
+    RefundSettlementRepository, RefundTransactionRepository, RefundTxStatus, ReserveRefundCommand,
+    RiskLevel, SettleRefundCommand, TokenRevocationStore, TransitionRefundTxCommand, UserRole,
 };
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use secrecy::SecretString;
@@ -2907,4 +2908,146 @@ async fn attachment_gc_purges_only_old_unlinked_orphans_and_blobs() {
             .unwrap()
             .is_some()
     );
+}
+
+#[tokio::test]
+async fn in_memory_settlement_reserve_bumps_version_on_order_bind_and_rejects_missing_linked_order()
+{
+    let orders = InMemoryOrderRepository::new();
+    let order = orders
+        .create(
+            "ORD-PARITY-1",
+            "U-PARITY",
+            Money::new(1_000, Currency::Twd).unwrap(),
+            OrderStatus::Paid,
+            None,
+        )
+        .await
+        .unwrap();
+    let cases = InMemoryRefundCaseRepository::new();
+    let txs = InMemoryRefundTransactionRepository::new();
+    let settlement = InMemoryRefundSettlementRepository::new(orders.clone(), cases.clone(), txs);
+
+    let unbound_case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-PARITY-1".to_owned(),
+            order_id: None,
+            workflow_id: "wf-parity-1".to_owned(),
+            customer_line_id: "U-PARITY".to_owned(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("test".to_owned()),
+            status: RefundCaseStatus::RefundExecuting,
+            risk_level: RiskLevel::Low,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(unbound_case.version, 1);
+
+    let _ = settlement
+        .reserve_refund(ReserveRefundCommand {
+            case_id: unbound_case.id,
+            order_id: order.id,
+            provider_idempotency_key: "idem-parity-1".to_owned(),
+            amount: Money::new(500, Currency::Twd).unwrap(),
+        })
+        .await
+        .unwrap();
+    let bound = cases.find_by_id(unbound_case.id).await.unwrap().unwrap();
+    assert_eq!(bound.order_id, Some(order.id));
+    assert_eq!(bound.version, 2);
+
+    // A case referencing a non-existent order returns NotFound on CloseRejected.
+    let missing_order_case = cases
+        .create(CreateRefundCase {
+            case_no: "CASE-PARITY-MISSING".to_owned(),
+            order_id: Some(Uuid::new_v4()),
+            workflow_id: "wf-parity-missing".to_owned(),
+            customer_line_id: "U-PARITY".to_owned(),
+            requested_amount: Some(Money::new(500, Currency::Twd).unwrap()),
+            reason: Some("test".to_owned()),
+            status: RefundCaseStatus::FailedManualReview,
+            risk_level: RiskLevel::High,
+            initiator_user_id: None,
+        })
+        .await
+        .unwrap();
+    let res = settlement
+        .resolve_manual_review(ManualResolveCaseCommand {
+            case_id: missing_order_case.id,
+            resolution: ManualResolutionKind::CloseRejected,
+            outbox_notification: None,
+            audit_entry: None,
+        })
+        .await;
+    assert!(matches!(res, Err(DomainError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn refund_tx_update_status_clears_failure_reason_on_retry_to_pending() {
+    let txs = InMemoryRefundTransactionRepository::new();
+    let tx = txs
+        .create_pending(
+            Uuid::new_v4(),
+            "idem-clear-reason",
+            Money::new(300, Currency::Twd).unwrap(),
+        )
+        .await
+        .unwrap();
+    let timed_out = txs
+        .update_status(
+            tx.id,
+            RefundTxStatus::UnknownTimeout,
+            None,
+            Some("gateway timeout".to_owned()),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(timed_out.failure_reason.as_deref(), Some("gateway timeout"));
+
+    let retried = txs
+        .update_status(tx.id, RefundTxStatus::Pending, None, None, false, None)
+        .await
+        .unwrap();
+    assert_eq!(retried.status, RefundTxStatus::Pending);
+    assert_eq!(retried.failure_reason, None);
+}
+
+#[tokio::test]
+async fn in_memory_idempotency_and_revocation_purge_oldest_first_and_clamp_batch_limit() {
+    let now = Utc::now();
+    let idem = InMemoryIdempotencyStore::new();
+    for (key, age_secs) in [("k-newer", 5_i64), ("k-oldest", 60_i64)] {
+        let IdempotencyBeginResult::Acquired { lease_token } =
+            idem.begin("scope", key, "fp", 60).await.unwrap()
+        else {
+            panic!("expected acquired");
+        };
+        let ttl = -age_secs;
+        idem.complete("scope", key, lease_token, 200, json!({}), ttl)
+            .await
+            .unwrap();
+    }
+    // batch_limit = 0 clamps to 1 and deletes the oldest expired key first.
+    assert_eq!(idem.purge_expired(now, 0).await.unwrap(), 1);
+    assert!(matches!(
+        idem.begin("scope", "k-oldest", "fp", 60).await.unwrap(),
+        IdempotencyBeginResult::Acquired { .. }
+    ));
+    assert_eq!(idem.purge_expired(now, 10).await.unwrap(), 1);
+
+    let rev = InMemoryTokenRevocationStore::new();
+    let oldest_jti = Uuid::new_v4();
+    let newer_jti = Uuid::new_v4();
+    rev.revoke(newer_jti, now - Duration::seconds(5))
+        .await
+        .unwrap();
+    rev.revoke(oldest_jti, now - Duration::seconds(60))
+        .await
+        .unwrap();
+    assert_eq!(rev.purge_expired(now, 0).await.unwrap(), 1);
+    assert!(!rev.is_revoked(oldest_jti).await.unwrap());
+    assert_eq!(rev.purge_expired(now, 10).await.unwrap(), 1);
 }

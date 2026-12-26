@@ -1,17 +1,11 @@
 //! Self-service RFC 6238 TOTP MFA enrollment, verification, status, and disable endpoints.
 
-use std::{fmt, net::SocketAddr};
+use std::fmt;
 
-use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
-};
-use chrono::Utc;
-use domain::NewAuditLog;
+use axum::{Json, extract::State, http::StatusCode};
 use infrastructure::{
-    MAX_USER_PASSWORD_LEN, TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS, build_otpauth_uri,
-    encode_base32_nopad, generate_totp_secret, verify_totp_code,
+    TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS, build_otpauth_uri, encode_base32_nopad,
+    generate_totp_secret,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -19,12 +13,15 @@ use serde_json::json;
 use utoipa::ToSchema;
 
 use crate::{
-    error::ApiError,
+    error::{ApiError, ResultExt as _},
     handlers::{
         auth::verify_password_guarded,
-        common::{actor_type_for_role, append_audit_logged},
+        common::{
+            audit_user_event, decrypt_and_verify_user_totp, validate_password_max_len,
+            verify_and_consume_user_totp,
+        },
     },
-    middleware::{AuthenticatedUser, TraceId, extract_client_ip},
+    middleware::{AuthenticatedUser, ClientIp, TraceId},
     state::AppState,
 };
 
@@ -103,51 +100,22 @@ async fn load_current_user(
         .users
         .find_by_id(user_id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
+        .map_api_err(trace_id)?
         .ok_or_else(|| {
             ApiError::unauthorized("authenticated user no longer exists").with_trace_id(trace_id)
         })
 }
 
-async fn audit_mfa_event(
-    state: &AppState,
-    trace_id: &str,
-    user: &domain::User,
-    action: &'static str,
-    payload_json: serde_json::Value,
-) {
-    append_audit_logged(
-        state,
-        NewAuditLog {
-            trace_id: trace_id.to_owned(),
-            workflow_id: None,
-            entity_type: "user".to_owned(),
-            entity_id: user.id.to_string(),
-            actor_type: actor_type_for_role(user.role),
-            actor_id: user.id.to_string(),
-            action: action.to_owned(),
-            payload_json,
-        },
-    )
-    .await;
-}
-
 async fn enforce_mfa_rate_limit(
     state: &AppState,
-    headers: &HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    client_ip: &str,
     user_id: uuid::Uuid,
     operation: &'static str,
     trace_id: &str,
-) -> Result<String, ApiError> {
-    let client_ip = extract_client_ip(
-        headers,
-        connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
-        &state.trusted_proxy_cidrs,
-    );
+) -> Result<(), ApiError> {
     if let Err(rate_err) = state
         .mfa_rate_limiter
-        .check_and_record_mfa(&client_ip, user_id)
+        .check_and_record_mfa(client_ip, user_id)
         .await
     {
         metrics::counter!(
@@ -159,7 +127,7 @@ async fn enforce_mfa_rate_limit(
         tracing::warn!(operation, client_ip, trace_id, "MFA request rate limited");
         return Err(rate_err.into_mfa_api_error(trace_id));
     }
-    Ok(client_ip)
+    Ok(())
 }
 
 async fn record_mfa_failure(
@@ -184,10 +152,11 @@ async fn record_mfa_failure(
         trace_id,
         "MFA operation rejected"
     );
-    audit_mfa_event(
+    audit_user_event(
         state,
         trace_id,
-        user,
+        user.id,
+        user.role,
         action,
         json!({ "client_ip": client_ip, "reason": reason }),
     )
@@ -219,9 +188,7 @@ pub async fn mfa_status(
     TraceId(trace_id): TraceId,
 ) -> Result<Json<MfaStatusResponse>, ApiError> {
     let user = load_current_user(&state, claims.sub, &trace_id).await?;
-    let mfa_setup_required = state.require_mfa_for_privileged_roles
-        && user.role.is_privileged_human()
-        && !user.mfa_enabled;
+    let mfa_setup_required = state.is_mfa_setup_required(&user);
     Ok(Json(MfaStatusResponse {
         mfa_enabled: user.mfa_enabled,
         mfa_setup_required,
@@ -246,22 +213,20 @@ pub async fn mfa_enroll(
     TraceId(trace_id): TraceId,
 ) -> Result<Json<MfaEnrollResponse>, ApiError> {
     let secret = generate_totp_secret();
-    let encrypted = state
-        .mfa_cipher
-        .encrypt(&secret)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let encrypted = state.mfa_cipher.encrypt(&secret).map_api_err(&trace_id)?;
     let user = state
         .users
         .set_pending_mfa_secret(claims.sub, encrypted)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let secret_base32 = encode_base32_nopad(&secret);
     let otpauth_uri = build_otpauth_uri(TOTP_ISSUER, &user.email, &secret_base32);
-    audit_mfa_event(
+    audit_user_event(
         &state,
         &trace_id,
-        &user,
+        user.id,
+        user.role,
         "USER_MFA_ENROLL_STARTED",
         json!({ "mfa_enabled": user.mfa_enabled }),
     )
@@ -294,19 +259,10 @@ pub async fn mfa_verify(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     TraceId(trace_id): TraceId,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<MfaVerifyRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
-    let client_ip = enforce_mfa_rate_limit(
-        &state,
-        &headers,
-        connect_info,
-        claims.sub,
-        "verify",
-        &trace_id,
-    )
-    .await?;
+    enforce_mfa_rate_limit(&state, &client_ip, claims.sub, "verify", &trace_id).await?;
     let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if user.mfa_enabled {
         return Err(ApiError::new(
@@ -316,20 +272,16 @@ pub async fn mfa_verify(
         )
         .with_trace_id(&trace_id));
     }
-    let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
+    if user.mfa_totp_secret_enc.is_none() {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "CONFLICT",
             "MFA enrollment has not been started; call /api/v1/auth/mfa/enroll first",
         )
         .with_trace_id(&trace_id));
-    };
-    let secret = state
-        .mfa_cipher
-        .decrypt(encrypted)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    let Some(matched_step) = verify_totp_code(&secret, &req.totp_code, Utc::now().timestamp())
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+    }
+    let Some(matched_step) =
+        decrypt_and_verify_user_totp(&state, &user, &req.totp_code, &trace_id)?
     else {
         record_mfa_failure(
             &state,
@@ -353,11 +305,12 @@ pub async fn mfa_verify(
         .users
         .enable_mfa(user.id, matched_step)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    audit_mfa_event(
+        .map_api_err(&trace_id)?;
+    audit_user_event(
         &state,
         &trace_id,
-        &updated,
+        updated.id,
+        updated.role,
         "USER_MFA_ENABLED",
         json!({ "mfa_enabled": updated.mfa_enabled }),
     )
@@ -385,25 +338,11 @@ pub async fn mfa_disable(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     TraceId(trace_id): TraceId,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<MfaDisableRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
-    let client_ip = enforce_mfa_rate_limit(
-        &state,
-        &headers,
-        connect_info,
-        claims.sub,
-        "disable",
-        &trace_id,
-    )
-    .await?;
-    if req.password.chars().count() > MAX_USER_PASSWORD_LEN {
-        return Err(ApiError::bad_request(format!(
-            "password must not exceed {MAX_USER_PASSWORD_LEN} characters"
-        ))
-        .with_trace_id(&trace_id));
-    }
+    enforce_mfa_rate_limit(&state, &client_ip, claims.sub, "disable", &trace_id).await?;
+    validate_password_max_len(&req.password, &trace_id)?;
     let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if !user.mfa_enabled {
         return Err(ApiError::new(
@@ -432,27 +371,7 @@ pub async fn mfa_disable(
         .await;
         return Err(invalid_mfa_credentials_error(&trace_id));
     }
-    let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
-        return Err(ApiError::from(domain::DomainError::Infrastructure(
-            "MFA is enabled for this account but encrypted secret is missing".to_owned(),
-        ))
-        .with_trace_id(&trace_id));
-    };
-    let secret = state
-        .mfa_cipher
-        .decrypt(encrypted)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    let matched_step = verify_totp_code(&secret, &req.totp_code, Utc::now().timestamp())
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    let accepted = match matched_step {
-        Some(step) => state
-            .users
-            .consume_mfa_step(user.id, step)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?,
-        None => false,
-    };
-    if !accepted {
+    if !verify_and_consume_user_totp(&state, &user, &req.totp_code, &trace_id).await? {
         record_mfa_failure(
             &state,
             &trace_id,
@@ -470,11 +389,12 @@ pub async fn mfa_disable(
         .users
         .disable_mfa(user.id)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    audit_mfa_event(
+        .map_api_err(&trace_id)?;
+    audit_user_event(
         &state,
         &trace_id,
-        &updated,
+        updated.id,
+        updated.role,
         "USER_MFA_DISABLED",
         json!({ "mfa_enabled": updated.mfa_enabled }),
     )

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{audit_pii::redact_pii_string, config::NotificationOutboxConfig};
+use crate::config::NotificationOutboxConfig;
 
 const MAX_ERROR_CHARS: usize = 1_024;
 const MAX_BATCHES_PER_TICK: usize = 5;
@@ -60,14 +60,17 @@ pub struct OutboxBatchSummary {
     pub dead_lettered: usize,
 }
 
-/// Derives a deterministic RFC 4122 `UUIDv4` string suitable for LINE's `X-Line-Retry-Key`
-/// header from a persistent notification outbox entry ID.
-pub fn line_retry_key_for_notification(notification_id: Uuid) -> String {
-    let mut bytes = *notification_id.as_bytes();
+fn format_uuid_v4_from_bytes(mut bytes: [u8; 16]) -> String {
     // Set version nibble to 4 and RFC 4122 variant bits (10xx).
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
+/// Derives a deterministic RFC 4122 `UUIDv4` string suitable for LINE's `X-Line-Retry-Key`
+/// header from a persistent notification outbox entry ID.
+pub fn line_retry_key_for_notification(notification_id: Uuid) -> String {
+    format_uuid_v4_from_bytes(*notification_id.as_bytes())
 }
 
 /// Derives a deterministic RFC 4122 `UUIDv4` string suitable for LINE's `X-Line-Retry-Key`
@@ -78,9 +81,7 @@ pub fn line_retry_key_from_seed(seed: &str) -> String {
     let digest = Sha256::digest(seed.as_bytes());
     let mut bytes = [0_u8; 16];
     bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes).hyphenated().to_string()
+    format_uuid_v4_from_bytes(bytes)
 }
 
 /// Computes bounded exponential retry backoff in seconds for the given failed `attempt_count`.
@@ -96,7 +97,7 @@ pub fn compute_retry_backoff_secs(attempt_count: i32, base_secs: u64, max_secs: 
 
 /// Truncates `raw` after PII redaction to at most `MAX_ERROR_CHARS` Unicode scalar values.
 fn sanitize_error_message(raw: &str) -> String {
-    let redacted = redact_pii_string(raw);
+    let redacted = domain::redact_pii_string(raw);
     if redacted.chars().count() <= MAX_ERROR_CHARS {
         redacted
     } else {
@@ -357,96 +358,114 @@ impl NotificationOutboxService {
         lease_owner: &str,
         reply_token: Option<&str>,
     ) -> Result<DeliveryAttemptResult, DomainError> {
-        let send_res = self.send_via_line(&entry, reply_token).await;
-        match send_res {
+        match self.send_via_line(&entry, reply_token).await {
             Ok(delivered_via) => {
-                let sent_at = Utc::now();
-                let updated = self
-                    .repo
-                    .mark_sent(entry.id, lease_owner, delivered_via, sent_at)
-                    .await?;
-                metrics::counter!(
-                    "notification_outbox_deliveries_total",
-                    "outcome" => "sent",
-                    "event_kind" => updated.event_kind.as_str(),
-                )
-                .increment(1);
-                self.append_delivery_audit(
-                    &updated,
-                    "CUSTOMER_NOTIFICATION_DELIVERED",
-                    json!({
-                        "notification_id": updated.id,
-                        "dedupe_key": updated.dedupe_key,
-                        "event_kind": updated.event_kind.as_str(),
-                        "delivered_via": delivered_via,
-                        "attempt_count": updated.attempt_count,
-                    }),
-                )
-                .await;
-                Ok(DeliveryAttemptResult::Sent(updated))
+                self.handle_delivery_success(entry.id, lease_owner, delivered_via)
+                    .await
             }
             Err(err) => {
-                let permanent = matches!(err, DomainError::Validation(_));
-                let sanitized = sanitize_error_message(&err.to_string());
-                let failed_at = Utc::now();
-                let next_attempt_num = entry.attempt_count.saturating_add(1);
-                let backoff_secs = compute_retry_backoff_secs(
-                    next_attempt_num,
-                    self.config.base_backoff_secs,
-                    self.config.max_backoff_secs,
-                );
-                let backoff_i64 = i64::try_from(backoff_secs).unwrap_or(i64::MAX);
-                let next_attempt_at = failed_at + Duration::seconds(backoff_i64);
-
-                let updated = self
-                    .repo
-                    .mark_attempt_failed(
-                        entry.id,
-                        lease_owner,
-                        &sanitized,
-                        next_attempt_at,
-                        permanent,
-                        failed_at,
-                    )
-                    .await?;
-
-                if updated.status == NotificationStatus::DeadLetter {
-                    metrics::counter!(
-                        "notification_outbox_deliveries_total",
-                        "outcome" => "dead_lettered",
-                        "event_kind" => updated.event_kind.as_str(),
-                    )
-                    .increment(1);
-                    self.append_delivery_audit(
-                        &updated,
-                        "CUSTOMER_NOTIFICATION_DEAD_LETTERED",
-                        json!({
-                            "notification_id": updated.id,
-                            "dedupe_key": updated.dedupe_key,
-                            "event_kind": updated.event_kind.as_str(),
-                            "attempt_count": updated.attempt_count,
-                            "permanent": permanent,
-                            "error": sanitized,
-                        }),
-                    )
-                    .await;
-                    Ok(DeliveryAttemptResult::DeadLettered {
-                        entry: updated,
-                        error: sanitized,
-                    })
-                } else {
-                    metrics::counter!(
-                        "notification_outbox_deliveries_total",
-                        "outcome" => "retry_scheduled",
-                        "event_kind" => updated.event_kind.as_str(),
-                    )
-                    .increment(1);
-                    Ok(DeliveryAttemptResult::FailedRetryable {
-                        entry: updated,
-                        error: sanitized,
-                    })
-                }
+                self.handle_delivery_failure(&entry, lease_owner, &err)
+                    .await
             }
+        }
+    }
+
+    async fn handle_delivery_success(
+        &self,
+        entry_id: Uuid,
+        lease_owner: &str,
+        delivered_via: &str,
+    ) -> Result<DeliveryAttemptResult, DomainError> {
+        let updated = self
+            .repo
+            .mark_sent(entry_id, lease_owner, delivered_via, Utc::now())
+            .await?;
+        metrics::counter!(
+            "notification_outbox_deliveries_total",
+            "outcome" => "sent",
+            "event_kind" => updated.event_kind.as_str(),
+        )
+        .increment(1);
+        self.append_delivery_audit(
+            &updated,
+            "CUSTOMER_NOTIFICATION_DELIVERED",
+            json!({
+                "notification_id": updated.id,
+                "dedupe_key": updated.dedupe_key,
+                "event_kind": updated.event_kind.as_str(),
+                "delivered_via": delivered_via,
+                "attempt_count": updated.attempt_count,
+            }),
+        )
+        .await;
+        Ok(DeliveryAttemptResult::Sent(updated))
+    }
+
+    async fn handle_delivery_failure(
+        &self,
+        entry: &NotificationOutboxEntry,
+        lease_owner: &str,
+        err: &DomainError,
+    ) -> Result<DeliveryAttemptResult, DomainError> {
+        let permanent = matches!(err, DomainError::Validation(_));
+        let sanitized = sanitize_error_message(&err.to_string());
+        let failed_at = Utc::now();
+        let next_attempt_num = entry.attempt_count.saturating_add(1);
+        let backoff_secs = compute_retry_backoff_secs(
+            next_attempt_num,
+            self.config.base_backoff_secs,
+            self.config.max_backoff_secs,
+        );
+        let backoff_i64 = i64::try_from(backoff_secs).unwrap_or(i64::MAX);
+        let next_attempt_at = failed_at + Duration::seconds(backoff_i64);
+
+        let updated = self
+            .repo
+            .mark_attempt_failed(
+                entry.id,
+                lease_owner,
+                &sanitized,
+                next_attempt_at,
+                permanent,
+                failed_at,
+            )
+            .await?;
+
+        if updated.status == NotificationStatus::DeadLetter {
+            metrics::counter!(
+                "notification_outbox_deliveries_total",
+                "outcome" => "dead_lettered",
+                "event_kind" => updated.event_kind.as_str(),
+            )
+            .increment(1);
+            self.append_delivery_audit(
+                &updated,
+                "CUSTOMER_NOTIFICATION_DEAD_LETTERED",
+                json!({
+                    "notification_id": updated.id,
+                    "dedupe_key": updated.dedupe_key,
+                    "event_kind": updated.event_kind.as_str(),
+                    "attempt_count": updated.attempt_count,
+                    "permanent": permanent,
+                    "error": sanitized,
+                }),
+            )
+            .await;
+            Ok(DeliveryAttemptResult::DeadLettered {
+                entry: updated,
+                error: sanitized,
+            })
+        } else {
+            metrics::counter!(
+                "notification_outbox_deliveries_total",
+                "outcome" => "retry_scheduled",
+                "event_kind" => updated.event_kind.as_str(),
+            )
+            .increment(1);
+            Ok(DeliveryAttemptResult::FailedRetryable {
+                entry: updated,
+                error: sanitized,
+            })
         }
     }
 

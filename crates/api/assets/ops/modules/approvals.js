@@ -9,22 +9,18 @@ import {
   withButtonBusy,
 } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
+import { initModalDialog, renderDecisionButtons } from "./dialog.js";
 import {
   bindPagerControls,
-  buildPageParams,
   createPagerState,
+  loadPaginatedTable,
   resetPager,
-  slicePageResult,
-  updatePagerControls,
 } from "./pagination.js";
 import {
   canDecideTask,
   canReadApprovals,
   getActiveDetailTaskId,
-  getCurrentUserRole,
   getJwtToken,
-  isCurrentApprovalsSeq,
-  nextApprovalsSeq,
 } from "./state.js";
 
 const approvalsPager = createPagerState();
@@ -35,53 +31,42 @@ export function initApprovalsPagination() {
   bindPagerControls("approvals", approvalsPager, loadApprovals);
 }
 
-export function resetApprovalsPager() {
+export function resetApprovalsView() {
   resetPager("approvals", approvalsPager);
+  const tbody = document.getElementById("approvalRows");
+  if (tbody) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">已登出，請重新登入</td></tr>';
+  }
 }
 
 export async function loadApprovals() {
-  const role = getCurrentUserRole();
-  if (!getJwtToken() || !canReadApprovals(role)) return;
-  const seq = nextApprovalsSeq();
-  const { fetchLimit, offset } = buildPageParams(approvalsPager);
-  const { ok, data } = await fetchJson(`/api/v1/approvals?limit=${fetchLimit}&offset=${offset}`, {
-    headers: authHeaders(),
-  });
-  if (!isCurrentApprovalsSeq(seq)) return;
-  const tbody = document.getElementById("approvalRows");
-  if (!ok || !Array.isArray(data)) {
-    out(data);
-    updatePagerControls("approvals", approvalsPager, 0);
-    return;
-  }
-  const { rows } = slicePageResult(data, approvalsPager);
-  if (rows.length === 0 && approvalsPager.page > 0) {
-    approvalsPager.page -= 1;
-    await loadApprovals();
-    return;
-  }
-  updatePagerControls("approvals", approvalsPager, rows.length);
-  if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無待審核任務</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows
-    .map((t) => {
-      const taskId = escapeHtml(t.id);
-      const caseId = escapeHtml(t.case_id);
-      const caseNo = escapeHtml(t.case_no || t.case_id.slice(0, 8));
-      const customer = escapeHtml(t.customer_line_id || "—");
-      const reason = escapeHtml(t.reason || "—");
-      const reqRole = escapeHtml(t.required_role);
-      const statusCls = t.status === "ESCALATED" ? "status-escalated" : "status-pending";
-      const attCount = Number(t.attachment_count ?? 0);
-      const allowAct = canDecideTask(role, t.required_role);
-      const actionHtml = allowAct
-        ? `<button type="button" class="approve" data-action="decide" data-task-id="${taskId}" data-decision="APPROVE">核准</button>
-           <button type="button" class="reject" data-action="decide" data-task-id="${taskId}" data-decision="REJECT">拒絕</button>
-           <button type="button" class="info" data-action="decide" data-task-id="${taskId}" data-decision="REQUEST_INFO">要求補件</button>`
-        : `<span class="muted">唯讀 / 需 ${reqRole}</span>`;
-      return `
+  await loadPaginatedTable({
+    tbodyId: "approvalRows",
+    colspan: 6,
+    prefix: "approvals",
+    pager: approvalsPager,
+    seqChannel: "approvals",
+    canLoad: canReadApprovals,
+    buildUrl: ({ fetchLimit, offset }) => `/api/v1/approvals?limit=${fetchLimit}&offset=${offset}`,
+    errorText: "載入待審核任務失敗",
+    emptyText: "目前無待審核任務",
+    renderRows: ({ tbody, rows, role }) => {
+      if (rows.length === 0) return;
+      tbody.innerHTML = rows
+        .map((t) => {
+          const taskId = escapeHtml(t.id);
+          const caseId = escapeHtml(t.case_id);
+          const caseNo = escapeHtml(t.case_no || t.case_id.slice(0, 8));
+          const customer = escapeHtml(t.customer_line_id || "—");
+          const reason = escapeHtml(t.reason || "—");
+          const reqRole = escapeHtml(t.required_role);
+          const statusCls = t.status === "ESCALATED" ? "status-escalated" : "status-pending";
+          const attCount = Number(t.attachment_count ?? 0);
+          const allowAct = canDecideTask(role, t.required_role);
+          const actionHtml = allowAct
+            ? renderDecisionButtons(taskId)
+            : `<span class="muted">唯讀 / 需 ${reqRole}</span>`;
+          return `
       <tr>
         <td>
           <div><strong>${caseNo}</strong></div>
@@ -102,8 +87,10 @@ export async function loadApprovals() {
         </td>
         <td class="row">${actionHtml}</td>
       </tr>`;
-    })
-    .join("");
+        })
+        .join("");
+    },
+  });
 }
 
 function getDecisionDialogEls() {
@@ -133,11 +120,13 @@ export function initDecisionDialog() {
   if (!dialog || !form || !noteEl) return;
   decisionDialogInitialized = true;
 
-  cancelBtn?.addEventListener("click", () => dialog.close("cancel"));
-  dialog.addEventListener("close", () => {
-    pendingDecision = null;
-    noteEl.value = "";
-    if (errorEl) errorEl.textContent = "";
+  initModalDialog(dialog, {
+    cancelBtn,
+    onClose: () => {
+      pendingDecision = null;
+      noteEl.value = "";
+      if (errorEl) errorEl.textContent = "";
+    },
   });
 
   form.addEventListener("submit", async (event) => {

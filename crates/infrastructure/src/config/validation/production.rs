@@ -72,9 +72,7 @@ impl AppConfig {
         {
             return Err(ConfigError::MissingEnv("LINE_CHANNEL_ACCESS_TOKEN"));
         }
-        if self.database_url.expose_secret()
-            == "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent"
-        {
+        if self.database_url.expose_secret() == crate::config::DEV_DATABASE_URL_DEFAULT {
             return Err(ConfigError::InsecureConfig {
                 key: "DATABASE_URL",
                 reason: "default development DATABASE_URL is forbidden in production".to_owned(),

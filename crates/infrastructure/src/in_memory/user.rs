@@ -10,7 +10,7 @@ use chrono::Utc;
 use domain::{DomainError, UpdateUserCommand, User, UserRepository, UserRole};
 use uuid::Uuid;
 
-use super::lock_err;
+use super::{lock_err, paginate};
 
 /// In-memory `UserRepository`.
 #[derive(Debug, Default, Clone)]
@@ -56,9 +56,7 @@ impl UserRepository for InMemoryUserRepository {
         let guard = self.users.lock().map_err(|e| lock_err(&e))?;
         let mut items: Vec<User> = guard.values().cloned().collect();
         items.sort_by_key(|u| (u.created_at, u.id));
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
-        Ok(items.into_iter().skip(skip).take(take).collect())
+        Ok(paginate(items, limit, offset))
     }
 
     async fn create(
@@ -97,18 +95,11 @@ impl UserRepository for InMemoryUserRepository {
 
     async fn update(&self, id: Uuid, patch: UpdateUserCommand) -> Result<User, DomainError> {
         let mut guard = self.users.lock().map_err(|e| lock_err(&e))?;
-        let (existing_role, existing_active) = guard
+        let existing = guard
             .get(&id)
-            .map(|u| (u.role, u.is_active))
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
 
-        let next_role = patch.role.unwrap_or(existing_role);
-        let next_active = patch.is_active.unwrap_or(existing_active);
-        let removing_active_admin = existing_role == UserRole::Admin
-            && existing_active
-            && (next_role != UserRole::Admin || !next_active);
-
-        if removing_active_admin {
+        if patch.removes_active_admin(existing) {
             let active_admin_count = guard
                 .values()
                 .filter(|u| u.role == UserRole::Admin && u.is_active)
@@ -120,11 +111,7 @@ impl UserRepository for InMemoryUserRepository {
             }
         }
 
-        let bump_token_version = crate::repositories::user_repo::should_bump_token_version(
-            existing_role,
-            existing_active,
-            &patch,
-        );
+        let bump_token_version = patch.should_bump_token_version(existing);
         let user = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
@@ -158,11 +145,7 @@ impl UserRepository for InMemoryUserRepository {
         let user = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        if user.mfa_enabled {
-            return Err(DomainError::Conflict(
-                "MFA is already enabled for this account".to_owned(),
-            ));
-        }
+        user.ensure_can_start_mfa_enrollment()?;
         user.mfa_totp_secret_enc = Some(encrypted_secret);
         user.updated_at = Utc::now();
         Ok(user.clone())
@@ -173,16 +156,7 @@ impl UserRepository for InMemoryUserRepository {
         let user = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        if user.mfa_enabled {
-            return Err(DomainError::Conflict(
-                "MFA is already enabled for this account".to_owned(),
-            ));
-        }
-        if user.mfa_totp_secret_enc.is_none() {
-            return Err(DomainError::Conflict(
-                "MFA enrollment has not been started for this account".to_owned(),
-            ));
-        }
+        user.ensure_can_enable_mfa()?;
         user.mfa_enabled = true;
         user.mfa_last_used_step = Some(verified_step);
         user.token_version = user.token_version.saturating_add(1);

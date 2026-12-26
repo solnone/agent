@@ -1,19 +1,16 @@
-import { authHeaders, escapeHtml, fetchJson, out } from "./api.js";
+import { authHeaders, escapeHtml, fetchJson, out, withButtonBusy } from "./api.js";
+import { initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
-  buildPageParams,
   createPagerState,
+  loadPaginatedTable,
   resetPager,
-  slicePageResult,
-  updatePagerControls,
 } from "./pagination.js";
 import {
   USER_ROLES,
   canManageUsers,
   getCurrentUserRole,
   getJwtToken,
-  isCurrentUsersSeq,
-  nextUsersSeq,
 } from "./state.js";
 
 const usersPager = createPagerState();
@@ -22,55 +19,46 @@ export function initUsersPagination() {
   bindPagerControls("users", usersPager, loadUsers);
 }
 
-export function resetUsersPager() {
+export function resetUsersView() {
   resetPager("users", usersPager);
+  const tbody = document.getElementById("userRows");
+  if (tbody) {
+    tbody.innerHTML = '<tr><td colspan="6" class="muted">請以 ADMIN 角色登入後載入</td></tr>';
+  }
 }
 
 export async function loadUsers() {
-  const tbody = document.getElementById("userRows");
-  if (!tbody || !getJwtToken() || !canManageUsers(getCurrentUserRole())) return;
-  const seq = nextUsersSeq();
-  const { fetchLimit, offset } = buildPageParams(usersPager);
-  const { ok, data } = await fetchJson(`/api/v1/users?limit=${fetchLimit}&offset=${offset}`, {
-    headers: authHeaders(),
-  });
-  if (!isCurrentUsersSeq(seq)) return;
-  if (!ok || !Array.isArray(data)) {
-    out(data);
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">載入帳號失敗</td></tr>';
-    updatePagerControls("users", usersPager, 0);
-    return;
-  }
-  const { rows } = slicePageResult(data, usersPager);
-  if (rows.length === 0 && usersPager.page > 0) {
-    usersPager.page -= 1;
-    await loadUsers();
-    return;
-  }
-  updatePagerControls("users", usersPager, rows.length);
-  if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無帳號</td></tr>';
-    return;
-  }
-  tbody.innerHTML = rows
-    .map((u) => {
-      const id = escapeHtml(u.id);
-      const options = USER_ROLES.map(
-        (role) =>
-          `<option value="${role}"${u.role === role ? " selected" : ""}>${role}</option>`
-      ).join("");
-      const statusBadge = u.is_active
-        ? '<span class="badge low">ACTIVE</span>'
-        : '<span class="badge critical">DISABLED</span>';
-      const mfaBadge = u.mfa_enabled
-        ? '<span class="badge low">ON</span>'
-        : '<span class="badge">OFF</span>';
-      const resetMfaBtn = u.mfa_enabled
-        ? `<button type="button" class="secondary" data-action="reset-user-mfa" data-user-id="${id}">重設 MFA</button>`
-        : "";
-      const toggleLabel = u.is_active ? "停用" : "啟用";
-      const toggleCls = u.is_active ? "reject" : "approve";
-      return `
+  await loadPaginatedTable({
+    tbodyId: "userRows",
+    colspan: 6,
+    prefix: "users",
+    pager: usersPager,
+    seqChannel: "users",
+    canLoad: canManageUsers,
+    buildUrl: ({ fetchLimit, offset }) => `/api/v1/users?limit=${fetchLimit}&offset=${offset}`,
+    errorText: "載入帳號失敗",
+    emptyText: "目前無帳號",
+    renderRows: ({ tbody, rows }) => {
+      if (rows.length === 0) return;
+      tbody.innerHTML = rows
+        .map((u) => {
+          const id = escapeHtml(u.id);
+          const options = USER_ROLES.map(
+            (role) =>
+              `<option value="${role}"${u.role === role ? " selected" : ""}>${role}</option>`
+          ).join("");
+          const statusBadge = u.is_active
+            ? '<span class="badge low">ACTIVE</span>'
+            : '<span class="badge critical">DISABLED</span>';
+          const mfaBadge = u.mfa_enabled
+            ? '<span class="badge low">ON</span>'
+            : '<span class="badge">OFF</span>';
+          const resetMfaBtn = u.mfa_enabled
+            ? `<button type="button" class="secondary" data-action="reset-user-mfa" data-user-id="${id}">重設 MFA</button>`
+            : "";
+          const toggleLabel = u.is_active ? "停用" : "啟用";
+          const toggleCls = u.is_active ? "reject" : "approve";
+          return `
       <tr>
         <td><strong>${escapeHtml(u.email)}</strong></td>
         <td class="row">
@@ -89,8 +77,10 @@ export async function loadUsers() {
           ${resetMfaBtn}
         </td>
       </tr>`;
-    })
-    .join("");
+        })
+        .join("");
+    },
+  });
 }
 
 export async function createUser() {
@@ -143,16 +133,6 @@ export async function patchUser(userId, payload) {
 let pendingResetUserId = "";
 let resetDialogInitialized = false;
 
-function isPointerOutsideDialog(event, dialog) {
-  const rect = dialog.getBoundingClientRect();
-  return (
-    event.clientX < rect.left ||
-    event.clientX > rect.right ||
-    event.clientY < rect.top ||
-    event.clientY > rect.bottom
-  );
-}
-
 function getResetPasswordElements() {
   return {
     dialog: document.getElementById("resetPasswordDialog"),
@@ -179,12 +159,9 @@ export function initResetPasswordDialog() {
   if (!dialog || !form || !inputEl) return;
   resetDialogInitialized = true;
 
-  cancelBtn?.addEventListener("click", () => {
-    dialog.close("cancel");
-  });
-
-  dialog.addEventListener("close", () => {
-    clearResetPasswordDialogState();
+  initModalDialog(dialog, {
+    cancelBtn,
+    onClose: clearResetPasswordDialogState,
   });
 
   form.addEventListener("submit", async (event) => {
@@ -203,30 +180,15 @@ export function initResetPasswordDialog() {
       return;
     }
     if (errorEl) errorEl.textContent = "";
-    if (submitBtn) submitBtn.disabled = true;
-    try {
+    await withButtonBusy(submitBtn, async () => {
       const ok = await patchUser(userId, { password });
       if (ok) {
         dialog.close("submitted");
       } else if (errorEl) {
         errorEl.textContent = "重設密碼失敗，請查看下方執行結果";
       }
-    } finally {
-      if (submitBtn) submitBtn.disabled = false;
-    }
+    });
   });
-
-  if (!("closedBy" in HTMLDialogElement.prototype)) {
-    let pressedOutside = false;
-    dialog.addEventListener("pointerdown", (event) => {
-      pressedOutside = isPointerOutsideDialog(event, dialog);
-    });
-    dialog.addEventListener("pointerup", (event) => {
-      if (pressedOutside && isPointerOutsideDialog(event, dialog)) {
-        dialog.close("backdrop");
-      }
-    });
-  }
 }
 
 export function closeResetPasswordDialog() {

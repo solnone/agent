@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -229,12 +229,8 @@ impl HttpPaymentGateway {
         if api_key.expose_secret().trim().is_empty() {
             return Err(ConfigError::MissingEnv("PAYMENT_GATEWAY_API_KEY"));
         }
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| ConfigError::InvalidValue {
+        let client =
+            crate::internal::build_http_client(10).map_err(|err| ConfigError::InvalidValue {
                 key: "PAYMENT_GATEWAY_BASE_URL",
                 reason: format!("failed to build HTTP client: {err}"),
             })?;
@@ -433,7 +429,9 @@ impl HttpPaymentGateway {
             "PENDING" => Err(GatewayError::TransientUnavailable(
                 "refund is still pending at the gateway".to_owned(),
             )),
-            other => Err(GatewayQueryResultParseError(other).into()),
+            other => Err(GatewayError::TransientUnavailable(format!(
+                "unknown gateway query status '{other}'"
+            ))),
         }
     }
 }
@@ -450,14 +448,6 @@ fn build_query_refund_url(base_url: &str, idempotency_key: &str) -> Result<Url, 
         .pop_if_empty()
         .extend(["v1", "refunds", "by-idempotency-key", idempotency_key]);
     Ok(url)
-}
-
-struct GatewayQueryResultParseError<'a>(&'a str);
-
-impl From<GatewayQueryResultParseError<'_>> for GatewayError {
-    fn from(err: GatewayQueryResultParseError<'_>) -> Self {
-        Self::TransientUnavailable(format!("unknown gateway query status '{}'", err.0))
-    }
 }
 
 /// Builds the configured [`PaymentGateway`] adapter from [`AppConfig`].

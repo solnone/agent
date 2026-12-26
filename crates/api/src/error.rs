@@ -91,6 +91,20 @@ impl ApiError {
     }
 }
 
+/// Extension trait attaching request `trace_id` when converting errors into [`ApiError`].
+pub trait ResultExt<T> {
+    fn map_api_err(self, trace_id: &str) -> Result<T, ApiError>;
+}
+
+impl<T, E> ResultExt<T> for Result<T, E>
+where
+    E: Into<ApiError>,
+{
+    fn map_api_err(self, trace_id: &str) -> Result<T, ApiError> {
+        self.map_err(|err| err.into().with_trace_id(trace_id))
+    }
+}
+
 impl From<DomainError> for ApiError {
     fn from(err: DomainError) -> Self {
         match err {

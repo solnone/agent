@@ -25,15 +25,11 @@ impl SubmitRefundDecisionTool {
     /// [`RefundIntentDecision`] fallback) and records the invocation in the audit trace.
     pub(crate) fn parse_checked(
         &self,
-        args_val: serde_json::Value,
+        args_val: &serde_json::Value,
     ) -> Result<RefundIntentDecision, String> {
-        let parsed = serde_json::from_value::<RefundIntentEnvelope>(args_val.clone())
-            .map(|env| env.decision)
-            .or_else(|_| serde_json::from_value::<RefundIntentDecision>(args_val));
-
-        match parsed {
+        match RefundIntentDecision::from_json_value(args_val) {
             Ok(decision) => {
-                let kind = decision_kind_label(&decision);
+                let kind = decision.kind_str();
                 record_tool_call(
                     &self.trace,
                     Self::NAME,
@@ -80,7 +76,7 @@ impl Tool for SubmitRefundDecisionTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> impl std::future::Future<Output = Result<Self::Output, Self::Error>> + Send {
-        let kind = decision_kind_label(&args.decision);
+        let kind = args.decision.kind_str();
         record_tool_call(
             &self.trace,
             Self::NAME,
@@ -88,13 +84,5 @@ impl Tool for SubmitRefundDecisionTool {
             true,
         );
         std::future::ready(Ok(serde_json::json!({ "accepted": true, "kind": kind })))
-    }
-}
-
-const fn decision_kind_label(decision: &RefundIntentDecision) -> &'static str {
-    match decision {
-        RefundIntentDecision::NeedClarification { .. } => "NeedClarification",
-        RefundIntentDecision::ReadyForEvaluation { .. } => "ReadyForEvaluation",
-        RefundIntentDecision::OutOfScope { .. } => "OutOfScope",
     }
 }

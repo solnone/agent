@@ -1,20 +1,18 @@
-//! Idempotent case preparation, eligibility evaluation, SLA escalation, and HITL decision activities.
+//! Idempotent case preparation and eligibility evaluation activity.
 
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use domain::{
-    CreateRefundCase, DomainError, EligibilityOutcome, Money, Order, OrderRepository, RefundCase,
-    RefundCaseRepository, RefundCaseStatus, RiskLevel, evaluate_refund_eligibility,
-    notification_templates,
+    CreateRefundCase, EligibilityOutcome, FREQUENT_REFUND_LOOKBACK_DAYS, Money, Order,
+    OrderRepository, RefundCase, RefundCaseRepository, RefundCaseStatus, RefundWorkflowTimings,
+    RiskLevel, evaluate_refund_eligibility, notification_templates,
 };
 use serde_json::json;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
-use crate::types::{
-    ApplyHumanDecisionInput, EscalateApprovalInput, EvaluateCaseInput, EvaluateCaseOutput,
-};
+use crate::types::{EvaluateCaseInput, EvaluateCaseOutput};
 
 use super::{
     RefundActivities, append_case_audit,
@@ -35,7 +33,7 @@ pub(super) async fn run_evaluate_and_prepare(
         .cases
         .count_recent_by_customer(
             &input.customer_line_id,
-            now - Duration::days(30),
+            now - Duration::days(FREQUENT_REFUND_LOOKBACK_DAYS),
             Some(case.id),
         )
         .await
@@ -81,118 +79,6 @@ pub(super) async fn run_evaluate_and_prepare(
         approval_task_id,
         customer_message,
     })
-}
-
-pub(super) async fn run_escalate_approval(
-    act: &RefundActivities,
-    input: &EscalateApprovalInput,
-) -> Result<(), ActivityError> {
-    match act.approvals.mark_escalated(input.approval_task_id).await {
-        Ok(_) | Err(DomainError::Conflict(_)) => {}
-        Err(err) => return Err(map_domain_error(err)),
-    }
-
-    let case = load_case(&act.cases, input.case_id).await?;
-    if case.status == RefundCaseStatus::PendingHumanApproval {
-        let updated = act
-            .cases
-            .update_status_optimistic(
-                case.id,
-                case.version,
-                RefundCaseStatus::EscalatedApproval,
-                Some(RiskLevel::Critical),
-            )
-            .await
-            .map_err(map_domain_error)?;
-
-        metrics::counter!("approval_sla_escalations_total").increment(1);
-
-        append_case_audit(
-            &act.audit_logs,
-            &input.trace_id,
-            &updated,
-            "APPROVAL_SLA_ESCALATED",
-            json!({
-                "approval_task_id": input.approval_task_id,
-                "workflow_id": input.workflow_id,
-            }),
-        )
-        .await;
-    }
-    Ok(())
-}
-
-async fn ensure_decision_recorded_idempotently(
-    act: &RefundActivities,
-    input: &ApplyHumanDecisionInput,
-) -> Result<(), ActivityError> {
-    match act
-        .approvals
-        .record_decision(
-            input.approval_task_id,
-            input.actor_id,
-            input.decision,
-            input.note.clone(),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
-        Err(DomainError::Conflict(msg)) => {
-            let existing = act
-                .approvals
-                .find_by_id(input.approval_task_id)
-                .await
-                .map_err(map_domain_error)?;
-            if matches!(
-                existing,
-                Some(task)
-                    if task.decided_by == Some(input.actor_id)
-                        && task.decision == Some(input.decision)
-            ) {
-                Ok(())
-            } else {
-                Err(map_domain_error(DomainError::Conflict(msg)))
-            }
-        }
-        Err(err) => Err(map_domain_error(err)),
-    }
-}
-
-pub(super) async fn run_apply_human_decision(
-    act: &RefundActivities,
-    input: &ApplyHumanDecisionInput,
-) -> Result<(), ActivityError> {
-    ensure_decision_recorded_idempotently(act, input).await?;
-
-    let target_status = match input.decision {
-        domain::ApprovalDecisionKind::Approve => RefundCaseStatus::RefundExecuting,
-        domain::ApprovalDecisionKind::Reject => RefundCaseStatus::HumanRejected,
-        domain::ApprovalDecisionKind::RequestInfo => RefundCaseStatus::WaitingCustomerInfo,
-    };
-
-    let case = load_case(&act.cases, input.case_id).await?;
-    if case.status.can_transition_to(target_status) {
-        let updated = act
-            .cases
-            .update_status_optimistic(case.id, case.version, target_status, None)
-            .await
-            .map_err(map_domain_error)?;
-
-        append_case_audit(
-            &act.audit_logs,
-            &input.trace_id,
-            &updated,
-            "WORKFLOW_HUMAN_DECISION_APPLIED",
-            json!({
-                "approval_task_id": input.approval_task_id,
-                "actor_id": input.actor_id,
-                "decision": input.decision.as_str(),
-                "note": input.note,
-            }),
-        )
-        .await;
-    }
-    Ok(())
 }
 
 async fn prepare_evaluating_case(
@@ -270,8 +156,6 @@ async fn prepare_evaluating_case(
         .await
         .map_err(map_domain_error)
 }
-
-const DEFAULT_APPROVAL_SLA_SECS: i64 = 14_400;
 
 async fn ensure_case_status(
     cases: &Arc<dyn RefundCaseRepository>,
@@ -376,7 +260,9 @@ async fn ensure_open_approval_task(
         return Ok(existing_task.id);
     }
 
-    let sla_secs = i64::try_from(input.approval_sla_secs).unwrap_or(DEFAULT_APPROVAL_SLA_SECS);
+    let default_sla_secs =
+        i64::try_from(RefundWorkflowTimings::default().approval_sla_secs).unwrap_or(14_400);
+    let sla_secs = i64::try_from(input.approval_sla_secs).unwrap_or(default_sla_secs);
     let task = act
         .approvals
         .create(

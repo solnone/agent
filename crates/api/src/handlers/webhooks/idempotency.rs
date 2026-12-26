@@ -4,19 +4,54 @@ use axum::http::StatusCode;
 use domain::IdempotencyBeginResult;
 use uuid::Uuid;
 
-use crate::{error::ApiError, rate_limiters::RateLimitError, state::AppState};
+use crate::{
+    error::{ApiError, ResultExt as _},
+    handlers::common::trim_non_empty as common_trim_non_empty,
+    idempotency_guard::{DEFAULT_COMPLETED_TTL_SECS, DEFAULT_IN_PROGRESS_LEASE_SECS},
+    rate_limiters::RateLimitError,
+    state::AppState,
+};
 
 use super::IngestedEvent;
 
 const LINE_WEBHOOK_SCOPE: &str = "line:webhook";
-const WEBHOOK_IN_PROGRESS_LEASE_SECS: i64 = 60;
-const WEBHOOK_COMPLETED_TTL_SECS: i64 = 86_400;
 
 pub(super) fn default_workflow_id(customer_line_id: &str) -> String {
-    workflows::deterministic_refund_workflow_id(
-        customer_line_id,
-        workflows::DEFAULT_REFUND_SESSION_KEY,
-    )
+    crate::session_router::default_workflow_id(customer_line_id)
+}
+
+pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    common_trim_non_empty(raw)
+}
+
+/// Acquires the per-customer session lock, resolves the target workflow ID, runs `op`, and
+/// deterministically awaits `session_guard.release().await` on both success and error paths.
+pub(super) async fn with_customer_session_workflow<T, F, Fut>(
+    state: &AppState,
+    customer_line_id: &str,
+    routing_text: &str,
+    trace_id: &str,
+    op: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ApiError>>,
+{
+    let session_guard = state
+        .session_lock
+        .acquire(customer_line_id)
+        .await
+        .map_api_err(trace_id)?;
+    let workflow_res =
+        crate::session_router::resolve_workflow_id(state, customer_line_id, routing_text)
+            .await
+            .map_api_err(trace_id);
+    let result = match workflow_res {
+        Ok(workflow_id) => op(workflow_id).await,
+        Err(err) => Err(err),
+    };
+    session_guard.release().await;
+    result
 }
 
 fn parse_replay_event(response_body: &serde_json::Value) -> IngestedEvent {
@@ -32,10 +67,6 @@ fn parse_replay_event(response_body: &serde_json::Value) -> IngestedEvent {
         workflow_id,
         attachment_id,
     }
-}
-
-pub(super) fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
-    raw.map(str::trim).filter(|s| !s.is_empty())
 }
 
 pub(super) async fn run_webhook_idempotent<F, Fut>(
@@ -78,7 +109,7 @@ where
                     retry_after_secs,
                     "LINE webhook event rate-limited for customer"
                 );
-                return Ok(IngestedEvent::RateLimited);
+                return Ok(IngestedEvent::RateLimited { retry_after_secs });
             }
             Err(err @ RateLimitError::StoreUnavailable) => {
                 release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
@@ -118,7 +149,7 @@ async fn begin_webhook_idempotency(
             LINE_WEBHOOK_SCOPE,
             event_id,
             fingerprint,
-            WEBHOOK_IN_PROGRESS_LEASE_SECS,
+            DEFAULT_IN_PROGRESS_LEASE_SECS,
         )
         .await
     {
@@ -157,7 +188,7 @@ async fn complete_webhook_idempotency(
             lease_token,
             200,
             body,
-            WEBHOOK_COMPLETED_TTL_SECS,
+            DEFAULT_COMPLETED_TTL_SECS,
         )
         .await
     {

@@ -74,6 +74,29 @@ pub(super) fn serialize_tool_output<T: Serialize>(
     })
 }
 
+pub(super) async fn run_checked_tool<Args, Out, F, Fut>(
+    trace: &ToolTraceRecorder,
+    tool_name: &str,
+    args_val: serde_json::Value,
+    exec: F,
+) -> Result<serde_json::Value, AgentError>
+where
+    Args: DeserializeOwned,
+    Out: Serialize,
+    F: FnOnce(Args) -> Fut,
+    Fut: std::future::Future<Output = Result<Out, DomainError>>,
+{
+    let args: Args = match parse_tool_args_or_record(trace, tool_name, args_val) {
+        Ok(parsed) => parsed,
+        Err(err_payload) => return Ok(err_payload),
+    };
+    match exec(args).await {
+        Ok(out) => serialize_tool_output(tool_name, &out),
+        Err(err @ DomainError::Infrastructure(_)) => Err(AgentError::Domain(err)),
+        Err(err) => Ok(serde_json::json!({ "error": err.to_string() })),
+    }
+}
+
 pub(super) fn domain_to_tool_err(err: DomainError) -> ToolExecutionError {
     ToolExecutionError::from_error(err)
 }

@@ -118,7 +118,7 @@ pub fn redact_pii(value: &Value) -> Value {
             Value::Object(out)
         }
         Value::Array(items) => Value::Array(items.iter().map(redact_pii).collect()),
-        Value::String(text) => Value::String(crate::audit_pii::redact_pii_string(text)),
+        Value::String(text) => Value::String(domain::redact_pii_string(text)),
         other => other.clone(),
     }
 }

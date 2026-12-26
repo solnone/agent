@@ -20,15 +20,13 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     handlers::common::{
-        ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES, ORDER_WRITE_ROLES, actor_type_for_role,
-        append_audit_logged, load_order, paginate_params, parse_money,
+        DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES,
+        ORDER_WRITE_ROLES, actor_type_for_role, append_audit_logged, load_order, paginate_params,
+        parse_money, require_non_empty,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
-
-const DEFAULT_ORDER_LIST_LIMIT: u64 = 100;
-const MAX_ORDER_LIST_LIMIT: u64 = 500;
 
 /// Serialized order view returned by `POST /api/v1/orders`, `GET /api/v1/orders`, and `GET /api/v1/orders/{order_no}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -86,16 +84,6 @@ struct ValidatedCreateOrder<'a> {
     customer_line_id: &'a str,
     amount: Money,
     status: OrderStatus,
-}
-
-fn require_non_empty<'a>(value: &'a str, field: &str, trace_id: &str) -> Result<&'a str, ApiError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(
-            ApiError::bad_request(format!("{field} must not be empty")).with_trace_id(trace_id)
-        );
-    }
-    Ok(trimmed)
 }
 
 fn parse_initial_order_status(
@@ -290,8 +278,8 @@ pub async fn list_orders(
     let (limit, offset) = paginate_params(
         query.limit,
         query.offset,
-        DEFAULT_ORDER_LIST_LIMIT,
-        MAX_ORDER_LIST_LIMIT,
+        DEFAULT_LIST_LIMIT,
+        MAX_LIST_LIMIT,
     );
 
     let orders = state
@@ -359,7 +347,11 @@ pub async fn check_eligibility(
     let now = Utc::now();
     let recent_count = state
         .cases
-        .count_recent_by_customer(&order.customer_line_id, now - Duration::days(30), None)
+        .count_recent_by_customer(
+            &order.customer_line_id,
+            now - Duration::days(domain::FREQUENT_REFUND_LOOKBACK_DAYS),
+            None,
+        )
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 

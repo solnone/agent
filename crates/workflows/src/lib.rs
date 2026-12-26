@@ -9,7 +9,10 @@ pub mod refund_workflow;
 pub mod types;
 
 pub use activities::RefundActivities;
-pub use client::connect_temporal_client;
+pub use client::{
+    DEFAULT_TEMPORAL_READINESS_TIMEOUT, TemporalReadinessProbe, check_temporal_health,
+    connect_temporal_client,
+};
 pub use refund_workflow::RefundWorkflow;
 pub use types::{
     CustomerMessageSignal, HumanDecisionAck, HumanDecisionUpdate, IngestLineImageInput,

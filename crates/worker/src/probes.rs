@@ -1,14 +1,10 @@
 //! Lightweight internal HTTP server exposing Worker liveness, readiness, and Prometheus metrics.
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::State,
@@ -16,51 +12,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use infrastructure::verify_bearer_secret;
 pub use infrastructure::{CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe};
+use infrastructure::{PROMETHEUS_CONTENT_TYPE, verify_bearer_secret};
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 use serde::Serialize;
-use temporalio_client::{Client, WorkflowCountOptions};
-
-const DEFAULT_TEMPORAL_READINESS_TIMEOUT: Duration = Duration::from_secs(3);
-
-/// Temporal connectivity probe issuing a bounded `count_workflows` RPC.
-#[derive(Clone)]
-pub struct TemporalReadinessProbe {
-    client: Client,
-    timeout: Duration,
-}
-
-impl TemporalReadinessProbe {
-    /// Wraps a connected Temporal [`Client`] as a readiness probe.
-    pub const fn new(client: Client) -> Self {
-        Self {
-            client,
-            timeout: DEFAULT_TEMPORAL_READINESS_TIMEOUT,
-        }
-    }
-}
-
-#[async_trait]
-impl ReadinessProbe for TemporalReadinessProbe {
-    async fn check(&self) -> Result<(), String> {
-        tokio::time::timeout(
-            self.timeout,
-            self.client
-                .count_workflows("", WorkflowCountOptions::default()),
-        )
-        .await
-        .map_err(|_| {
-            format!(
-                "Temporal health check timed out after {}ms",
-                self.timeout.as_millis()
-            )
-        })?
-        .map(|_| ())
-        .map_err(|err| format!("Temporal health check failed: {err}"))
-    }
-}
 
 /// Shared state served by the worker probe router.
 #[derive(Clone)]
@@ -113,7 +69,7 @@ async fn readyz(State(state): State<WorkerProbeState>) -> Response {
     }
 
     if let Err(err) = state.readiness.check().await {
-        tracing::error!(error = %err, "worker readiness probe database check failed");
+        tracing::error!(error = %err, "worker readiness probe dependency check failed");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(ReadyBody {
@@ -142,6 +98,10 @@ async fn metrics(State(state): State<WorkerProbeState>, headers: HeaderMap) -> R
         if !verify_bearer_secret(auth_header, expected) {
             return (
                 StatusCode::UNAUTHORIZED,
+                [
+                    (header::WWW_AUTHENTICATE, "Bearer"),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
                 Json(serde_json::json!({ "error": "unauthorized" })),
             )
                 .into_response();
@@ -150,10 +110,10 @@ async fn metrics(State(state): State<WorkerProbeState>, headers: HeaderMap) -> R
 
     (
         StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
-        )],
+        [
+            (header::CONTENT_TYPE, PROMETHEUS_CONTENT_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
         state.metrics_handle.render(),
     )
         .into_response()
@@ -161,27 +121,16 @@ async fn metrics(State(state): State<WorkerProbeState>, headers: HeaderMap) -> R
 
 #[cfg(test)]
 mod tests {
-    use async_trait::async_trait;
     use axum::{
         body::{Body, to_bytes},
         http::Request,
     };
+    use infrastructure::StubReadinessProbe;
     use metrics_exporter_prometheus::PrometheusBuilder;
     use serde_json::Value;
     use tower::ServiceExt;
 
     use super::*;
-
-    struct StubProbe {
-        result: Result<(), String>,
-    }
-
-    #[async_trait]
-    impl ReadinessProbe for StubProbe {
-        async fn check(&self) -> Result<(), String> {
-            self.result.clone()
-        }
-    }
 
     async fn read_json(resp: Response) -> (StatusCode, Value) {
         let status = resp.status();
@@ -195,7 +144,7 @@ mod tests {
         let recorder = PrometheusBuilder::new().build_recorder();
         let app = build_worker_probe_router(WorkerProbeState {
             ready: Arc::new(AtomicBool::new(false)),
-            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            readiness: Arc::new(StubReadinessProbe::ok()),
             metrics_handle: recorder.handle(),
             metrics_bearer_token: None,
         });
@@ -221,7 +170,7 @@ mod tests {
         let ready = Arc::new(AtomicBool::new(false));
         let ok_app = build_worker_probe_router(WorkerProbeState {
             ready: Arc::clone(&ready),
-            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            readiness: Arc::new(StubReadinessProbe::ok()),
             metrics_handle: recorder.handle(),
             metrics_bearer_token: None,
         });
@@ -256,9 +205,7 @@ mod tests {
 
         let failing_app = build_worker_probe_router(WorkerProbeState {
             ready: Arc::new(AtomicBool::new(true)),
-            readiness: Arc::new(StubProbe {
-                result: Err("secret-db-password@host".to_owned()),
-            }),
+            readiness: Arc::new(StubReadinessProbe::failing("secret-db-password@host")),
             metrics_handle: recorder.handle(),
             metrics_bearer_token: None,
         });
@@ -310,7 +257,7 @@ mod tests {
 
         let app = build_worker_probe_router(WorkerProbeState {
             ready: Arc::new(AtomicBool::new(true)),
-            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            readiness: Arc::new(StubReadinessProbe::ok()),
             metrics_handle: handle,
             metrics_bearer_token: None,
         });
@@ -345,7 +292,7 @@ mod tests {
         let recorder = PrometheusBuilder::new().build_recorder();
         let app = build_worker_probe_router(WorkerProbeState {
             ready: Arc::new(AtomicBool::new(true)),
-            readiness: Arc::new(StubProbe { result: Ok(()) }),
+            readiness: Arc::new(StubReadinessProbe::ok()),
             metrics_handle: recorder.handle(),
             metrics_bearer_token: Some(SecretString::from(
                 "worker-metrics-bearer-token-at-least-32-bytes".to_owned(),
@@ -399,13 +346,12 @@ mod tests {
         let composite = CompositeReadinessProbe::new([
             (
                 "postgres",
-                Arc::new(StubProbe { result: Ok(()) }) as Arc<dyn ReadinessProbe>,
+                Arc::new(StubReadinessProbe::ok()) as Arc<dyn ReadinessProbe>,
             ),
             (
                 "temporal",
-                Arc::new(StubProbe {
-                    result: Err("grpc unavailable".to_owned()),
-                }) as Arc<dyn ReadinessProbe>,
+                Arc::new(StubReadinessProbe::failing("grpc unavailable"))
+                    as Arc<dyn ReadinessProbe>,
             ),
         ]);
         let app = build_worker_probe_router(WorkerProbeState {

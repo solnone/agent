@@ -1,4 +1,5 @@
 import { authHeaders, fetchJson, out, withButtonBusy } from "./api.js";
+import { initModalDialog } from "./dialog.js";
 import { getJwtToken } from "./state.js";
 
 let mfaDialogInitialized = false;
@@ -66,7 +67,7 @@ function applyMfaStatusView(status) {
   }
 }
 
-export async function refreshMfaStatus() {
+async function refreshMfaStatus() {
   if (!getJwtToken()) return null;
   const { ok, data } = await fetchJson("/api/v1/auth/mfa/status", {
     headers: authHeaders(),
@@ -171,8 +172,7 @@ export function initMfaDialog() {
   if (!dialog) return;
   mfaDialogInitialized = true;
 
-  closeBtn?.addEventListener("click", () => dialog.close("cancel"));
-  dialog.addEventListener("close", resetMfaForms);
+  initModalDialog(dialog, { cancelBtn: closeBtn, onClose: resetMfaForms });
   startEnrollBtn?.addEventListener("click", () => withButtonBusy(startEnrollBtn, startEnroll));
   copySecretBtn?.addEventListener("click", async () => {
     const val = secretValue ? secretValue.textContent.trim() : "";

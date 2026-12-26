@@ -271,19 +271,10 @@ pub(super) fn take_pending_human_decision_input(
     // Clear approval_task_id before awaiting apply_human_decision so concurrent
     // submit_human_decision updates cannot slip into pending_decision while in flight.
     s.approval_task_id = None;
-    let trace_id = d
-        .trace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
+    let trace_id = super::non_empty_trimmed(d.trace_id.as_deref())
         .map_or_else(|| s.trace_id.clone(), str::to_owned);
-    let traceparent = d
-        .traceparent
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map_or_else(|| s.traceparent.clone(), |t| Some(t.to_owned()));
-    s.traceparent.clone_from(&traceparent);
+    s.update_traceparent(d.traceparent.as_deref());
+    let traceparent = s.traceparent.clone();
     let inp = ApplyHumanDecisionInput {
         workflow_id: s.workflow_id.clone(),
         trace_id,

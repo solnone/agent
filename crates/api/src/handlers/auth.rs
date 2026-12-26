@@ -1,17 +1,13 @@
 //! Operator and service-account authentication endpoint.
 
-use std::{fmt, net::SocketAddr, sync::Arc, sync::OnceLock};
+use std::{
+    fmt,
+    sync::{Arc, OnceLock},
+};
 
-use axum::{
-    Extension, Json,
-    extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode},
-};
+use axum::{Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Duration, Utc};
-use domain::NewAuditLog;
-use infrastructure::{
-    MAX_USER_EMAIL_LEN, MAX_USER_PASSWORD_LEN, PasswordService, verify_totp_code,
-};
+use infrastructure::{MAX_USER_EMAIL_LEN, PasswordService};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,9 +16,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    error::ApiError,
-    handlers::common::{actor_type_for_role, append_audit_logged},
-    middleware::{AuthenticatedUser, TraceId, extract_client_ip},
+    error::{ApiError, ResultExt as _},
+    handlers::common::{audit_user_event, validate_password_max_len, verify_and_consume_user_totp},
+    middleware::{AuthenticatedUser, ClientIp, TraceId},
     state::AppState,
 };
 
@@ -116,12 +112,7 @@ fn validate_login_input(req: &LoginRequest, trace_id: &str) -> Result<String, Ap
         ))
         .with_trace_id(trace_id));
     }
-    if req.password.chars().count() > MAX_USER_PASSWORD_LEN {
-        return Err(ApiError::bad_request(format!(
-            "password must not exceed {MAX_USER_PASSWORD_LEN} characters"
-        ))
-        .with_trace_id(trace_id));
-    }
+    validate_password_max_len(&req.password, trace_id)?;
     Ok(normalized_email)
 }
 
@@ -140,7 +131,7 @@ pub(crate) async fn verify_password_guarded(
             )))
             .with_trace_id(trace_id)
         })?
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+        .map_api_err(trace_id)
 }
 
 async fn verify_login_mfa(
@@ -155,10 +146,11 @@ async fn verify_login_mfa(
     }
     let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) else {
         record_login_failure("mfa_required", client_ip, trace_id);
-        audit_login_event(
+        audit_user_event(
             state,
             trace_id,
-            user,
+            user.id,
+            user.role,
             "USER_LOGIN_MFA_REQUIRED",
             json!({ "client_ip": client_ip }),
         )
@@ -171,33 +163,15 @@ async fn verify_login_mfa(
         .with_trace_id(trace_id));
     };
 
-    let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
-        return Err(ApiError::from(domain::DomainError::Infrastructure(
-            "MFA is enabled for this account but encrypted secret is missing".to_owned(),
-        ))
-        .with_trace_id(trace_id));
-    };
-    let secret = state
-        .mfa_cipher
-        .decrypt(encrypted)
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    let matched_step = verify_totp_code(&secret, code, Utc::now().timestamp())
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    let accepted = match matched_step {
-        Some(step) => state
-            .users
-            .consume_mfa_step(user.id, step)
-            .await
-            .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?,
-        None => false,
-    };
+    let accepted = verify_and_consume_user_totp(state, user, code, trace_id).await?;
 
     if !accepted {
         record_login_failure("invalid_mfa", client_ip, trace_id);
-        audit_login_event(
+        audit_user_event(
             state,
             trace_id,
-            user,
+            user.id,
+            user.role,
             "USER_LOGIN_MFA_FAILED",
             json!({ "client_ip": client_ip }),
         )
@@ -210,29 +184,6 @@ async fn verify_login_mfa(
         .with_trace_id(trace_id));
     }
     Ok(true)
-}
-
-async fn audit_login_event(
-    state: &AppState,
-    trace_id: &str,
-    user: &domain::User,
-    action: &'static str,
-    payload_json: serde_json::Value,
-) {
-    append_audit_logged(
-        state,
-        NewAuditLog {
-            trace_id: trace_id.to_owned(),
-            workflow_id: None,
-            entity_type: "user".to_owned(),
-            entity_id: user.id.to_string(),
-            actor_type: actor_type_for_role(user.role),
-            actor_id: user.id.to_string(),
-            action: action.to_owned(),
-            payload_json,
-        },
-    )
-    .await;
 }
 
 /// Authenticates an internal operator or service account and issues an HS256 JWT.
@@ -250,16 +201,10 @@ async fn audit_login_event(
 pub async fn login(
     State(state): State<AppState>,
     TraceId(trace_id): TraceId,
-    headers: HeaderMap,
-    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
     let normalized_email = validate_login_input(&req, &trace_id)?;
-    let client_ip = extract_client_ip(
-        &headers,
-        connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
-        &state.trusted_proxy_cidrs,
-    );
     if let Err(rate_err) = state
         .login_rate_limiter
         .check_and_record_login(&client_ip, &normalized_email)
@@ -273,7 +218,7 @@ pub async fn login(
         .users
         .find_by_email(&normalized_email)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     let password_secret = SecretString::from(req.password);
     let Some(user) = maybe_user else {
@@ -290,10 +235,11 @@ pub async fn login(
 
     if !valid {
         record_login_failure("invalid_credentials", &client_ip, &trace_id);
-        audit_login_event(
+        audit_user_event(
             &state,
             &trace_id,
-            &user,
+            user.id,
+            user.role,
             "USER_LOGIN_FAILED",
             json!({ "client_ip": client_ip }),
         )
@@ -303,10 +249,11 @@ pub async fn login(
 
     if !user.is_active {
         record_login_failure("account_disabled", &client_ip, &trace_id);
-        audit_login_event(
+        audit_user_event(
             &state,
             &trace_id,
-            &user,
+            user.id,
+            user.role,
             "USER_LOGIN_DISABLED",
             json!({ "client_ip": client_ip }),
         )
@@ -322,19 +269,18 @@ pub async fn login(
         &trace_id,
     )
     .await?;
-    let mfa_setup_required = state.require_mfa_for_privileged_roles
-        && user.role.is_privileged_human()
-        && !user.mfa_enabled;
+    let mfa_setup_required = state.is_mfa_setup_required(&user);
 
     let token = state
         .jwt_service
         .issue_token_for_user_with_mfa(&user, TOKEN_TTL_SECS, mfa_verified, mfa_setup_required)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
-    audit_login_event(
+    audit_user_event(
         &state,
         &trace_id,
-        &user,
+        user.id,
+        user.role,
         "USER_LOGIN",
         json!({
             "role": user.role.as_str(),
@@ -388,25 +334,20 @@ pub async fn logout(
             .token_revocations
             .revoke(jti, expires_at)
             .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+            .map_api_err(&trace_id)?;
         revoked = true;
     }
 
-    append_audit_logged(
+    audit_user_event(
         &state,
-        NewAuditLog {
-            trace_id,
-            workflow_id: None,
-            entity_type: "user".to_owned(),
-            entity_id: claims.sub.to_string(),
-            actor_type: actor_type_for_role(claims.role),
-            actor_id: claims.sub.to_string(),
-            action: "USER_LOGOUT".to_owned(),
-            payload_json: json!({
-                "role": claims.role.as_str(),
-                "revoked": revoked,
-            }),
-        },
+        &trace_id,
+        claims.sub,
+        claims.role,
+        "USER_LOGOUT",
+        json!({
+            "role": claims.role.as_str(),
+            "revoked": revoked,
+        }),
     )
     .await;
 

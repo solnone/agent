@@ -1,19 +1,15 @@
 import { authHeaders, escapeHtml, fetchJson, out } from "./api.js";
 import {
   bindPagerControls,
-  buildPageParams,
   createPagerState,
+  loadPaginatedTable,
   resetPager,
-  slicePageResult,
-  updatePagerControls,
 } from "./pagination.js";
 import {
   canReadApprovals,
   canRetryNotifications,
   getCurrentUserRole,
   getJwtToken,
-  isCurrentNotificationsSeq,
-  nextNotificationsSeq,
 } from "./state.js";
 
 const notificationsPager = createPagerState();
@@ -74,66 +70,51 @@ export function resetNotificationsView() {
 }
 
 export async function loadNotifications() {
-  const tbody = document.getElementById("notificationRows");
-  const currentUserRole = getCurrentUserRole();
-  if (!tbody || !getJwtToken() || !canReadApprovals(currentUserRole)) return;
-
   const filterVal = document.getElementById("notificationStatusFilter")?.value || "DEAD_LETTER";
-  const { fetchLimit, offset } = buildPageParams(notificationsPager);
-  const params = new URLSearchParams();
-  if (filterVal && filterVal !== "ALL") {
-    params.set("status", filterVal);
-  }
-  params.set("limit", String(fetchLimit));
-  params.set("offset", String(offset));
+  await loadPaginatedTable({
+    tbodyId: "notificationRows",
+    colspan: 6,
+    prefix: "notifications",
+    pager: notificationsPager,
+    seqChannel: "notifications",
+    canLoad: canReadApprovals,
+    buildUrl: ({ fetchLimit, offset }) => {
+      const params = new URLSearchParams();
+      if (filterVal && filterVal !== "ALL") {
+        params.set("status", filterVal);
+      }
+      params.set("limit", String(fetchLimit));
+      params.set("offset", String(offset));
+      return `/api/v1/notifications?${params.toString()}`;
+    },
+    errorText: "載入通知佇列失敗",
+    emptyText: "目前無符合條件的通知紀錄",
+    onError: () => {
+      currentPageNotifications = [];
+      updateBatchRetryButton();
+    },
+    renderRows: ({ tbody, rows, role }) => {
+      currentPageNotifications = rows;
+      updateBatchRetryButton();
+      if (rows.length === 0) return;
 
-  const seq = nextNotificationsSeq();
-  const { ok, data } = await fetchJson(`/api/v1/notifications?${params.toString()}`, {
-    headers: authHeaders(),
-  });
-  if (!isCurrentNotificationsSeq(seq)) return;
-  if (!ok || !Array.isArray(data)) {
-    out(data);
-    currentPageNotifications = [];
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">載入通知佇列失敗</td></tr>';
-    updatePagerControls("notifications", notificationsPager, 0);
-    updateBatchRetryButton();
-    return;
-  }
-
-  const { rows } = slicePageResult(data, notificationsPager);
-  if (rows.length === 0 && notificationsPager.page > 0) {
-    notificationsPager.page -= 1;
-    await loadNotifications();
-    return;
-  }
-
-  currentPageNotifications = rows;
-  updatePagerControls("notifications", notificationsPager, rows.length);
-  updateBatchRetryButton();
-
-  if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="6" class="muted">目前無符合條件的通知紀錄</td></tr>';
-    return;
-  }
-
-  const allowRetry = canRetryNotifications(currentUserRole);
-  tbody.innerHTML = rows
-    .map((n) => {
-      const id = escapeHtml(n.id);
-      const caseId = n.case_id ? escapeHtml(n.case_id) : "";
-      const caseBtn = caseId
-        ? `<button type="button" class="secondary" data-action="inspect-case" data-case-id="${caseId}">檢視案件</button>`
-        : "";
-      const retryBtn =
-        allowRetry && isRetryableStatus(n.status)
-          ? `<button type="button" class="info" data-action="retry-queue-notification" data-notification-id="${id}" data-case-id="${caseId}">重送通知</button>`
-          : "";
-      const msgSnippet = String(n.message || "").slice(0, 60);
-      const timeLabel = n.sent_at
-        ? `送達：${escapeHtml(n.sent_at)}`
-        : `下次重試：${escapeHtml(n.next_attempt_at)}`;
-      return `
+      const allowRetry = canRetryNotifications(role);
+      tbody.innerHTML = rows
+        .map((n) => {
+          const id = escapeHtml(n.id);
+          const caseId = n.case_id ? escapeHtml(n.case_id) : "";
+          const caseBtn = caseId
+            ? `<button type="button" class="secondary" data-action="inspect-case" data-case-id="${caseId}">檢視案件</button>`
+            : "";
+          const retryBtn =
+            allowRetry && isRetryableStatus(n.status)
+              ? `<button type="button" class="info" data-action="retry-queue-notification" data-notification-id="${id}" data-case-id="${caseId}">重送通知</button>`
+              : "";
+          const msgSnippet = String(n.message || "").slice(0, 60);
+          const timeLabel = n.sent_at
+            ? `送達：${escapeHtml(n.sent_at)}`
+            : `下次重試：${escapeHtml(n.next_attempt_at)}`;
+          return `
       <tr>
         <td>${statusBadge(n.status)}</td>
         <td><code>${escapeHtml(n.event_kind)}</code></td>
@@ -154,16 +135,18 @@ export async function loadNotifications() {
           ${caseBtn}
         </td>
       </tr>`;
-    })
-    .join("");
+        })
+        .join("");
+    },
+  });
 }
 
-export async function retrySingleNotification(notificationId) {
+export async function retrySingleNotification(notificationId, onSuccess = null) {
   if (!getJwtToken() || !canRetryNotifications(getCurrentUserRole())) {
     out("權限不足，無法手動重送通知");
-    return;
+    return false;
   }
-  const { data } = await fetchJson(
+  const { ok, data } = await fetchJson(
     `/api/v1/notifications/${encodeURIComponent(notificationId)}/retry`,
     {
       method: "POST",
@@ -171,7 +154,13 @@ export async function retrySingleNotification(notificationId) {
     }
   );
   out(data);
-  await loadNotifications();
+  if (ok) {
+    await loadNotifications();
+    if (typeof onSuccess === "function") {
+      await onSuccess();
+    }
+  }
+  return ok;
 }
 
 export async function batchRetryVisibleNotifications() {

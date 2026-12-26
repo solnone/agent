@@ -13,8 +13,8 @@ use serde::Serialize;
 
 use crate::error::ApiError;
 
-const DEFAULT_IN_PROGRESS_LEASE_SECS: i64 = 60;
-const DEFAULT_COMPLETED_TTL_SECS: i64 = 86_400;
+pub(crate) const DEFAULT_IN_PROGRESS_LEASE_SECS: i64 = 60;
+pub(crate) const DEFAULT_COMPLETED_TTL_SECS: i64 = 86_400;
 
 /// Extracts an optional non-empty `Idempotency-Key` header.
 pub fn extract_optional_idempotency_key(headers: &HeaderMap) -> Option<String> {

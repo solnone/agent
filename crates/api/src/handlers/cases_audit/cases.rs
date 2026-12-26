@@ -1,7 +1,5 @@
 //! Refund case, transaction, and live workflow status lookup endpoints.
 
-use std::str::FromStr;
-
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -15,13 +13,13 @@ use workflows::WorkflowStatusSnapshot;
 
 use crate::{
     error::ApiError,
-    handlers::common::{APPROVAL_QUEUE_ROLES, ORDER_READ_ROLES, load_case, paginate_params},
+    handlers::common::{
+        APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, ORDER_READ_ROLES, load_case,
+        paginate_params,
+    },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
-
-const DEFAULT_CASE_LIST_LIMIT: u64 = 100;
-const MAX_CASE_LIST_LIMIT: u64 = 500;
 
 /// Filter and pagination parameters for `GET /api/v1/cases`.
 #[derive(Debug, Clone, Deserialize, IntoParams)]
@@ -197,27 +195,27 @@ pub async fn list_cases(
 ) -> Result<Json<Vec<RefundCaseDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let status = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(RefundCaseStatus::from_str)
-        .transpose()
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let status = crate::handlers::common::parse_optional_from_str::<RefundCaseStatus>(
+        query.status.as_deref(),
+        "status",
+        &trace_id,
+    )?;
 
     let (limit, offset) = paginate_params(
         query.limit,
         query.offset,
-        DEFAULT_CASE_LIST_LIMIT,
-        MAX_CASE_LIST_LIMIT,
+        DEFAULT_LIST_LIMIT,
+        MAX_LIST_LIMIT,
     );
 
     let cases = state
         .cases
         .list_filtered(CaseListFilter {
             status,
-            customer_line_id: query.customer_line_id,
+            customer_line_id: crate::handlers::common::trim_non_empty(
+                query.customer_line_id.as_deref(),
+            )
+            .map(str::to_owned),
             limit,
             offset,
         })

@@ -13,7 +13,7 @@ use domain::{
 };
 use uuid::Uuid;
 
-use super::lock_err;
+use super::{lock_err, paginate};
 
 /// In-memory `ApprovalTaskRepository`.
 #[derive(Debug, Default, Clone)]
@@ -94,9 +94,7 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
             .cloned()
             .collect();
         pending.sort_by_key(|a| (a.sla_due_at, a.id));
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
-        Ok(pending.into_iter().skip(skip).take(take).collect())
+        Ok(paginate(pending, limit, offset))
     }
 
     async fn mark_escalated(&self, id: Uuid) -> Result<ApprovalTask, DomainError> {
@@ -104,14 +102,8 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         let task = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
-        if task.status == ApprovalStatus::Escalated {
+        if !task.status.escalate(id)? {
             return Ok(task.clone());
-        }
-        if task.status != ApprovalStatus::Pending {
-            return Err(DomainError::Conflict(format!(
-                "approval task {id} cannot be escalated from status {}",
-                task.status
-            )));
         }
         task.status = ApprovalStatus::Escalated;
         Ok(task.clone())
@@ -128,12 +120,7 @@ impl ApprovalTaskRepository for InMemoryApprovalTaskRepository {
         let task = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("approval task {id} not found")))?;
-        if !task.status.is_open() {
-            return Err(DomainError::Conflict(format!(
-                "approval task {id} is already finalized with status {}",
-                task.status
-            )));
-        }
+        task.status.ensure_open(id)?;
         task.status = decision.resulting_status();
         task.decided_by = Some(decided_by);
         task.decision = Some(decision);

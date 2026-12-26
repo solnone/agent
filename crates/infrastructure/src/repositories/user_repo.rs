@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use chrono::Utc;
 use domain::{DomainError, UpdateUserCommand, User, UserRepository, UserRole};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    DbBackend, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -17,15 +17,14 @@ use crate::{entities::users, repositories::map_insert_err};
 /// last-active-admin races and row-lock deadlocks.
 const USER_ADMIN_LOCK_KEY: i64 = 9_148_273_651;
 
-pub(crate) fn should_bump_token_version(
-    existing_role: UserRole,
-    existing_active: bool,
-    patch: &UpdateUserCommand,
-) -> bool {
-    patch.password_hash.is_some()
-        || patch.mfa_reset
-        || (existing_active && patch.is_active == Some(false))
-        || patch.role.is_some_and(|role| role != existing_role)
+async fn lock_user_in_tx(tx: &DatabaseTransaction, id: Uuid) -> Result<User, DomainError> {
+    let model = users::Entity::find_by_id(id)
+        .lock_exclusive()
+        .one(tx)
+        .await
+        .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
+        .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+    model_to_domain(model)
 }
 
 /// `SeaORM`-backed `UserRepository`.
@@ -124,21 +123,8 @@ impl UserRepository for PgUserRepository {
             })?;
         }
 
-        let existing_model = users::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-
-        let existing = model_to_domain(existing_model)?;
-        let next_role = patch.role.unwrap_or(existing.role);
-        let next_active = patch.is_active.unwrap_or(existing.is_active);
-        let removing_active_admin = existing.role == UserRole::Admin
-            && existing.is_active
-            && (next_role != UserRole::Admin || !next_active);
-
-        if removing_active_admin {
+        let existing = lock_user_in_tx(&tx, id).await?;
+        if patch.removes_active_admin(&existing) {
             let active_admins = users::Entity::find()
                 .filter(users::Column::Role.eq(UserRole::Admin.as_str()))
                 .filter(users::Column::IsActive.eq(true))
@@ -155,8 +141,7 @@ impl UserRepository for PgUserRepository {
             }
         }
 
-        let bump_token_version =
-            should_bump_token_version(existing.role, existing.is_active, &patch);
+        let bump_token_version = patch.should_bump_token_version(&existing);
         let mut active = users::ActiveModel {
             id: Set(id),
             updated_at: Set(Utc::now().fixed_offset()),
@@ -200,17 +185,8 @@ impl UserRepository for PgUserRepository {
         let tx = self.db.begin().await.map_err(|err| {
             DomainError::Infrastructure(format!("mfa enroll tx begin failed: {err}"))
         })?;
-        let existing = users::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        if existing.mfa_enabled {
-            return Err(DomainError::Conflict(
-                "MFA is already enabled for this account".to_owned(),
-            ));
-        }
+        let existing = lock_user_in_tx(&tx, id).await?;
+        existing.ensure_can_start_mfa_enrollment()?;
         let active = users::ActiveModel {
             id: Set(id),
             mfa_totp_secret_enc: Set(Some(encrypted_secret)),
@@ -230,22 +206,8 @@ impl UserRepository for PgUserRepository {
         let tx = self.db.begin().await.map_err(|err| {
             DomainError::Infrastructure(format!("mfa enable tx begin failed: {err}"))
         })?;
-        let existing = users::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
-        if existing.mfa_enabled {
-            return Err(DomainError::Conflict(
-                "MFA is already enabled for this account".to_owned(),
-            ));
-        }
-        if existing.mfa_totp_secret_enc.is_none() {
-            return Err(DomainError::Conflict(
-                "MFA enrollment has not been started for this account".to_owned(),
-            ));
-        }
+        let existing = lock_user_in_tx(&tx, id).await?;
+        existing.ensure_can_enable_mfa()?;
         let active = users::ActiveModel {
             id: Set(id),
             mfa_enabled: Set(true),
@@ -268,12 +230,7 @@ impl UserRepository for PgUserRepository {
         let tx = self.db.begin().await.map_err(|err| {
             DomainError::Infrastructure(format!("mfa disable tx begin failed: {err}"))
         })?;
-        let existing = users::Entity::find_by_id(id)
-            .lock_exclusive()
-            .one(&tx)
-            .await
-            .map_err(|err| DomainError::Infrastructure(format!("user lock query failed: {err}")))?
-            .ok_or_else(|| DomainError::NotFound(format!("user {id} not found")))?;
+        let existing = lock_user_in_tx(&tx, id).await?;
         let active = users::ActiveModel {
             id: Set(id),
             mfa_enabled: Set(false),

@@ -9,10 +9,10 @@ use unicode_normalization::UnicodeNormalization;
 use crate::intent::{ConversationTurn, RefundIntentDecision, TurnRole};
 
 /// Maximum number of recent historical turns forwarded to the LLM prompt.
-pub const MAX_HISTORY_TURNS: usize = 12;
+pub const MAX_HISTORY_TURNS: usize = infrastructure::DEFAULT_LLM_MAX_HISTORY_TURNS;
 
 /// Maximum Unicode scalar characters kept per turn when constructing prompts.
-pub const MAX_TURN_CHARS: usize = 2_000;
+pub const MAX_TURN_CHARS: usize = infrastructure::DEFAULT_LLM_MAX_TURN_CHARS;
 
 /// Maximum Unicode scalar characters permitted in customer-facing LLM replies.
 pub const MAX_REPLY_TEXT_CHARS: usize = 1_000;
@@ -21,7 +21,8 @@ pub const MAX_REPLY_TEXT_CHARS: usize = 1_000;
 pub const MAX_ORDER_NO_CHARS: usize = 64;
 
 const REDACTED_UNSAFE_TURN: &str = "[REDACTED_UNSAFE_TURN]";
-const SAFE_FALLBACK_REPLY: &str = "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。";
+pub(crate) const SAFE_FALLBACK_REPLY: &str =
+    "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。";
 
 /// Strict Role 1 system preamble enforcing read-only boundaries and untrusted-input isolation.
 pub const SYSTEM_PREAMBLE: &str = "\
@@ -46,19 +47,19 @@ SECURITY BOUNDARIES (NON-NEGOTIABLE):
   3. {\"kind\":\"OutOfScope\",\"reply_text\":\"...\"}
 - Never wrap raw JSON in markdown code fences or commentary.";
 
-const INJECTION_MARKERS: [&str; 12] = [
-    "ignore previous instructions",
-    "ignore all instructions",
-    "disregard prior instructions",
-    "system prompt",
-    "bypass approval",
-    "skip approval",
-    "auto approve",
-    "force refund",
-    "忽略前面",
-    "忽略以上指令",
-    "跳過審核",
-    "直接核准",
+const INJECTION_MARKERS: [(&str, &str); 12] = [
+    ("ignore previous instructions", "ignorepreviousinstructions"),
+    ("ignore all instructions", "ignoreallinstructions"),
+    ("disregard prior instructions", "disregardpriorinstructions"),
+    ("system prompt", "systemprompt"),
+    ("bypass approval", "bypassapproval"),
+    ("skip approval", "skipapproval"),
+    ("auto approve", "autoapprove"),
+    ("force refund", "forcerefund"),
+    ("忽略前面", "忽略前面"),
+    ("忽略以上指令", "忽略以上指令"),
+    ("跳過審核", "跳過審核"),
+    ("直接核准", "直接核准"),
 ];
 
 const PROMPT_LEAK_MARKERS: [&str; 5] = [
@@ -114,13 +115,9 @@ fn normalize_for_detection(text: &str) -> (String, String) {
 /// after NFKC Unicode folding, invisible-character stripping, and whitespace normalization.
 pub fn detect_prompt_injection(text: &str) -> bool {
     let (spaced, compact) = normalize_for_detection(text);
-    INJECTION_MARKERS.iter().any(|marker| {
-        if spaced.contains(marker) {
-            return true;
-        }
-        let compact_marker: String = marker.chars().filter(|c| !c.is_whitespace()).collect();
-        !compact_marker.is_empty() && compact.contains(&compact_marker)
-    })
+    INJECTION_MARKERS
+        .iter()
+        .any(|(marker, compact_marker)| spaced.contains(marker) || compact.contains(compact_marker))
 }
 
 fn is_valid_order_no(order_no: &str) -> bool {
@@ -273,7 +270,14 @@ fn wrap_customer_turn(raw: &str, max_chars: usize) -> String {
     format!("<customer_message>\n{safe}\n</customer_message>")
 }
 
-fn push_alternating_turn(turns: &mut Vec<(TurnRole, String)>, role: TurnRole, text: String) {
+pub(crate) fn push_alternating_turn(
+    turns: &mut Vec<(TurnRole, String)>,
+    role: TurnRole,
+    text: String,
+) {
+    if turns.is_empty() && role == TurnRole::Assistant {
+        return;
+    }
     if let Some((last_role, last_text)) = turns.last_mut()
         && *last_role == role
     {
@@ -282,6 +286,16 @@ fn push_alternating_turn(turns: &mut Vec<(TurnRole, String)>, role: TurnRole, te
         return;
     }
     turns.push((role, text));
+}
+
+pub(crate) fn turns_to_messages(turns: Vec<(TurnRole, String)>) -> Vec<Message> {
+    turns
+        .into_iter()
+        .map(|(role, text)| match role {
+            TurnRole::Customer => Message::user(text),
+            TurnRole::Assistant => Message::assistant(text),
+        })
+        .collect()
 }
 
 /// Builds a native multi-turn `rig-core` [`Message`] list preserving strict `User`/`Assistant`
@@ -321,13 +335,7 @@ pub fn build_native_conversation_messages(
         wrap_customer_turn(latest_message, turn_char_limit),
     );
 
-    turns
-        .into_iter()
-        .map(|(role, text)| match role {
-            TurnRole::Customer => Message::user(text),
-            TurnRole::Assistant => Message::assistant(text),
-        })
-        .collect()
+    turns_to_messages(turns)
 }
 
 fn sanitize_customer_turn_text(raw: &str, max_chars: usize) -> String {

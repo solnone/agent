@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use domain::{DomainError, Money, Order, OrderRepository, OrderStatus};
 use uuid::Uuid;
 
-use super::lock_err;
+use super::{lock_err, paginate};
 
 /// In-memory `OrderRepository`.
 #[derive(Debug, Default, Clone)]
@@ -66,10 +66,8 @@ impl OrderRepository for InMemoryOrderRepository {
         limit: u64,
         offset: u64,
     ) -> Result<Vec<Order>, DomainError> {
-        let skip = usize::try_from(offset).unwrap_or(usize::MAX);
-        let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
         let all = self.list_by_customer(customer_line_id).await?;
-        Ok(all.into_iter().skip(skip).take(take).collect())
+        Ok(paginate(all, limit, offset))
     }
 
     async fn create(

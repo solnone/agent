@@ -6,7 +6,6 @@ pub mod attachment_ingestion;
 pub mod audit;
 pub mod audit_checkpoint;
 pub mod audit_monitor;
-pub mod audit_pii;
 pub mod auth;
 pub mod bootstrap;
 pub mod config;
@@ -15,6 +14,7 @@ pub(crate) mod entities;
 pub mod idempotency;
 pub mod image_sanitizer;
 pub mod in_memory;
+pub(crate) mod internal;
 pub mod leader_lock;
 pub mod line;
 pub mod metrics_exporter;
@@ -48,7 +48,6 @@ pub use audit_checkpoint::{
     AuditVerifyCheckpointStore, InMemoryAuditVerifyCheckpointStore, PgAuditVerifyCheckpointStore,
 };
 pub use audit_monitor::{AuditChainMonitor, AuditMonitorCycleOutcome};
-pub use audit_pii::redact_pii_string;
 pub use auth::{
     AuthClaims, DEFAULT_JWT_KEY_ID, JWT_AUDIENCE, JWT_ISSUER, JwtService, MAX_USER_EMAIL_LEN,
     MAX_USER_PASSWORD_LEN, MIN_JWT_SECRET_LEN, MIN_METRICS_TOKEN_LEN, MIN_USER_PASSWORD_LEN,
@@ -75,6 +74,7 @@ pub use db::{
     DatabaseConnection, build_connect_options, connect_database, connect_database_url,
     connect_session_lock_database,
 };
+pub use domain::redact_pii_string;
 pub use idempotency::{InMemoryIdempotencyStore, PgIdempotencyStore, sha256_hex};
 pub use image_sanitizer::{SanitizedImage, sanitize_image_metadata};
 pub use in_memory::{
@@ -92,8 +92,8 @@ pub use line::{
     RecordedLineMessage, build_line_content_fetcher, build_line_notifier,
 };
 pub use metrics_exporter::{
-    DURATION_HISTOGRAM_BUCKETS, LLM_TOKEN_HISTOGRAM_BUCKETS, build_prometheus_builder,
-    install_prometheus_recorder,
+    DURATION_HISTOGRAM_BUCKETS, LLM_TOKEN_HISTOGRAM_BUCKETS, PROMETHEUS_CONTENT_TYPE,
+    build_prometheus_builder, install_prometheus_recorder,
 };
 pub use notification_outbox::{
     DeliveryAttemptResult, NotificationOutboxService, OutboxBatchSummary,
@@ -127,8 +127,7 @@ pub use storage::{
 };
 pub use telemetry::{
     TelemetryError, TelemetryGuard, attach_parent_trace_context, attach_parent_traceparent,
-    current_trace_headers, current_traceparent, init_telemetry, init_tracing,
-    init_tracing_with_file, inject_current_trace_headers,
+    current_trace_headers, current_traceparent, init_telemetry, inject_current_trace_headers,
 };
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};
 pub use totp::{

@@ -102,14 +102,33 @@ async fn evaluate_buckets(
     }
 }
 
+#[derive(Clone)]
+struct FixedWindowLimiter {
+    store: Arc<dyn RateLimitStore>,
+    max_requests: u32,
+    window_secs: u64,
+}
+
+impl FixedWindowLimiter {
+    fn new(store: Arc<dyn RateLimitStore>, max_requests: u32, window: Duration) -> Self {
+        Self {
+            store,
+            max_requests: max_requests.max(1),
+            window_secs: window.as_secs().max(1),
+        }
+    }
+
+    async fn evaluate(&self, buckets: &[(&str, u32)]) -> Result<(), RateLimitError> {
+        evaluate_buckets(self.store.as_ref(), buckets, self.window_secs).await
+    }
+}
+
 /// Pluggable fixed-window rate limiter protecting login endpoints against brute-force attempts.
 ///
 /// Uses `InMemoryRateLimitStore` in tests and `PgRateLimitStore` in multi-replica production.
 #[derive(Clone)]
 pub struct LoginRateLimiter {
-    store: Arc<dyn RateLimitStore>,
-    max_attempts: u32,
-    window_secs: u64,
+    inner: FixedWindowLimiter,
 }
 
 impl Default for LoginRateLimiter {
@@ -140,20 +159,14 @@ impl LoginRateLimiter {
     /// Creates a [`LoginRateLimiter`] backed by a shared [`RateLimitStore`].
     pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
         Self {
-            store,
-            max_attempts: max_attempts.max(1),
-            window_secs: window.as_secs().max(1),
+            inner: FixedWindowLimiter::new(store, max_attempts, window),
         }
     }
 
     /// Records an attempt for `key`; returns [`RateLimitError`] when limited or store fails.
+    #[cfg(test)]
     pub async fn check_and_record(&self, key: &str) -> Result<(), RateLimitError> {
-        evaluate_buckets(
-            self.store.as_ref(),
-            &[(key, self.max_attempts)],
-            self.window_secs,
-        )
-        .await
+        self.inner.evaluate(&[(key, self.inner.max_requests)]).await
     }
 
     /// Applies composite rate limiting on `(client_ip, email_hash)`, `email_hash`
@@ -171,29 +184,28 @@ impl LoginRateLimiter {
         let acct_key = format!("acct:{email_hash}");
         let ip_key = format!("ip:{ip}");
         let acct_limit = self
-            .max_attempts
+            .inner
+            .max_requests
             .saturating_mul(ACCOUNT_RATE_LIMIT_MULTIPLIER);
-        let ip_limit = self.max_attempts.saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
+        let ip_limit = self
+            .inner
+            .max_requests
+            .saturating_mul(IP_RATE_LIMIT_MULTIPLIER);
 
-        evaluate_buckets(
-            self.store.as_ref(),
-            &[
-                (&pair_key, self.max_attempts),
+        self.inner
+            .evaluate(&[
+                (&pair_key, self.inner.max_requests),
                 (&acct_key, acct_limit),
                 (&ip_key, ip_limit),
-            ],
-            self.window_secs,
-        )
-        .await
+            ])
+            .await
     }
 }
 
 /// Pluggable fixed-window rate limiter protecting LINE webhook/simulator ingress per customer.
 #[derive(Clone)]
 pub struct CustomerWebhookRateLimiter {
-    store: Arc<dyn RateLimitStore>,
-    max_events: u32,
-    window_secs: u64,
+    inner: FixedWindowLimiter,
 }
 
 impl Default for CustomerWebhookRateLimiter {
@@ -220,9 +232,7 @@ impl CustomerWebhookRateLimiter {
     /// Creates a [`CustomerWebhookRateLimiter`] backed by a shared [`RateLimitStore`].
     pub fn with_store(store: Arc<dyn RateLimitStore>, max_events: u32, window: Duration) -> Self {
         Self {
-            store,
-            max_events: max_events.max(1),
-            window_secs: window.as_secs().max(1),
+            inner: FixedWindowLimiter::new(store, max_events, window),
         }
     }
 
@@ -232,21 +242,16 @@ impl CustomerWebhookRateLimiter {
         customer_line_id: &str,
     ) -> Result<(), RateLimitError> {
         let key = format!("webhook:customer:{}", customer_line_id.trim());
-        evaluate_buckets(
-            self.store.as_ref(),
-            &[(&key, self.max_events)],
-            self.window_secs,
-        )
-        .await
+        self.inner
+            .evaluate(&[(&key, self.inner.max_requests)])
+            .await
     }
 }
 
 /// Pluggable fixed-window rate limiter protecting TOTP MFA verification and disable endpoints.
 #[derive(Clone)]
 pub struct MfaRateLimiter {
-    store: Arc<dyn RateLimitStore>,
-    max_attempts: u32,
-    window_secs: u64,
+    inner: FixedWindowLimiter,
 }
 
 impl Default for MfaRateLimiter {
@@ -277,9 +282,7 @@ impl MfaRateLimiter {
     /// Creates an [`MfaRateLimiter`] backed by a shared [`RateLimitStore`].
     pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
         Self {
-            store,
-            max_attempts: max_attempts.max(1),
-            window_secs: window.as_secs().max(1),
+            inner: FixedWindowLimiter::new(store, max_attempts, window),
         }
     }
 
@@ -293,15 +296,13 @@ impl MfaRateLimiter {
         let user_key = format!("mfa:user:{user_id}");
         let ip_key = format!("mfa:ip:{}", client_ip.trim());
         let ip_limit = self
-            .max_attempts
+            .inner
+            .max_requests
             .saturating_mul(MFA_IP_RATE_LIMIT_MULTIPLIER);
 
-        evaluate_buckets(
-            self.store.as_ref(),
-            &[(&user_key, self.max_attempts), (&ip_key, ip_limit)],
-            self.window_secs,
-        )
-        .await
+        self.inner
+            .evaluate(&[(&user_key, self.inner.max_requests), (&ip_key, ip_limit)])
+            .await
     }
 }
 

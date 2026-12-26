@@ -3,7 +3,6 @@
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -75,14 +74,9 @@ pub struct HttpLineNotifier {
 impl HttpLineNotifier {
     /// Constructs a new LINE HTTP notifier with a 10-second request timeout.
     pub fn new(channel_access_token: SecretString) -> Result<Self, DomainError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("failed to build LINE HTTP client: {err}"))
-            })?;
+        let client = crate::internal::build_http_client(10).map_err(|err| {
+            DomainError::Infrastructure(format!("failed to build LINE HTTP client: {err}"))
+        })?;
         Ok(Self {
             client,
             base_url: LINE_API_BASE_URL.to_owned(),
@@ -269,14 +263,9 @@ pub struct HttpLineContentFetcher {
 impl HttpLineContentFetcher {
     /// Constructs a content fetcher with a 15-second request timeout.
     pub fn new(channel_access_token: SecretString) -> Result<Self, DomainError> {
-        let client = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|err| {
-                DomainError::Infrastructure(format!("failed to build LINE content client: {err}"))
-            })?;
+        let client = crate::internal::build_http_client(15).map_err(|err| {
+            DomainError::Infrastructure(format!("failed to build LINE content client: {err}"))
+        })?;
         Ok(Self {
             client,
             channel_access_token,
@@ -409,21 +398,20 @@ impl LineContentFetcher for MockLineContentFetcher {
     }
 }
 
-/// Builds the configured [`LineNotifier`] adapter from [`AppConfig`].
-///
-/// When `ENABLE_LINE_SIMULATOR=true`, always uses [`MockLineNotifier::with_logging`] so
-/// simulator traffic never calls the real LINE API and outbound messages are visible in logs.
-pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, DomainError> {
+enum LineAdapterMode {
+    Simulator,
+    MockNoToken,
+    Http(SecretString),
+}
+
+fn resolve_line_adapter_mode(config: &AppConfig) -> Result<LineAdapterMode, DomainError> {
     if config.app_env == AppEnvironment::Production && config.enable_line_simulator {
         return Err(DomainError::Validation(
             "LINE simulator must be disabled in production".to_owned(),
         ));
     }
     if config.enable_line_simulator {
-        tracing::info!(
-            "ENABLE_LINE_SIMULATOR=true; using MockLineNotifier with outbound message logging"
-        );
-        return Ok(Arc::new(MockLineNotifier::with_logging()));
+        return Ok(LineAdapterMode::Simulator);
     }
     if config
         .line_channel_access_token
@@ -436,41 +424,40 @@ pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, 
                 "LINE_CHANNEL_ACCESS_TOKEN is required in production".to_owned(),
             ));
         }
-        return Ok(Arc::new(MockLineNotifier::new()));
+        return Ok(LineAdapterMode::MockNoToken);
     }
-    Ok(Arc::new(HttpLineNotifier::new(
+    Ok(LineAdapterMode::Http(
         config.line_channel_access_token.clone(),
-    )?))
+    ))
+}
+
+/// Builds the configured [`LineNotifier`] adapter from [`AppConfig`].
+///
+/// When `ENABLE_LINE_SIMULATOR=true`, always uses [`MockLineNotifier::with_logging`] so
+/// simulator traffic never calls the real LINE API and outbound messages are visible in logs.
+pub fn build_line_notifier(config: &AppConfig) -> Result<Arc<dyn LineNotifier>, DomainError> {
+    match resolve_line_adapter_mode(config)? {
+        LineAdapterMode::Simulator => {
+            tracing::info!(
+                "ENABLE_LINE_SIMULATOR=true; using MockLineNotifier with outbound message logging"
+            );
+            Ok(Arc::new(MockLineNotifier::with_logging()))
+        }
+        LineAdapterMode::MockNoToken => Ok(Arc::new(MockLineNotifier::new())),
+        LineAdapterMode::Http(token) => Ok(Arc::new(HttpLineNotifier::new(token)?)),
+    }
 }
 
 /// Builds the configured [`LineContentFetcher`] adapter from [`AppConfig`].
 pub fn build_line_content_fetcher(
     config: &AppConfig,
 ) -> Result<Arc<dyn LineContentFetcher>, DomainError> {
-    if config.app_env == AppEnvironment::Production && config.enable_line_simulator {
-        return Err(DomainError::Validation(
-            "LINE simulator must be disabled in production".to_owned(),
-        ));
-    }
-    if config.enable_line_simulator {
-        return Ok(Arc::new(MockLineContentFetcher::new()));
-    }
-    if config
-        .line_channel_access_token
-        .expose_secret()
-        .trim()
-        .is_empty()
-    {
-        if config.app_env == AppEnvironment::Production {
-            return Err(DomainError::Validation(
-                "LINE_CHANNEL_ACCESS_TOKEN is required in production".to_owned(),
-            ));
+    match resolve_line_adapter_mode(config)? {
+        LineAdapterMode::Simulator | LineAdapterMode::MockNoToken => {
+            Ok(Arc::new(MockLineContentFetcher::new()))
         }
-        return Ok(Arc::new(MockLineContentFetcher::new()));
+        LineAdapterMode::Http(token) => Ok(Arc::new(HttpLineContentFetcher::new(token)?)),
     }
-    Ok(Arc::new(HttpLineContentFetcher::new(
-        config.line_channel_access_token.clone(),
-    )?))
 }
 
 #[cfg(test)]

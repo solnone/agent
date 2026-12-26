@@ -25,3 +25,9 @@ pub use user::InMemoryUserRepository;
 pub(super) fn lock_err<T>(err: &std::sync::PoisonError<T>) -> DomainError {
     DomainError::Infrastructure(format!("in-memory repository lock poisoned: {err}"))
 }
+
+pub(super) fn paginate<T>(items: Vec<T>, limit: u64, offset: u64) -> Vec<T> {
+    let skip = usize::try_from(offset).unwrap_or(usize::MAX);
+    let take = usize::try_from(limit.max(1)).unwrap_or(usize::MAX);
+    items.into_iter().skip(skip).take(take).collect()
+}

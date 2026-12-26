@@ -4,6 +4,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::error::DomainError;
+
 /// Default maximum delivery attempts for durable customer notification outbox records.
 pub const DEFAULT_NOTIFICATION_MAX_ATTEMPTS: i32 = 10;
 
@@ -30,7 +32,10 @@ impl NotificationStatus {
         matches!(self, Self::Sent | Self::DeadLetter)
     }
 
-    /// Returns `true` when an operator may explicitly requeue the notification for delivery.
+    /// Returns `true` when an operator may explicitly requeue the notification based on status alone.
+    ///
+    /// For lease-aware requeue checks (including expired `Processing` leases), use
+    /// [`NotificationOutboxEntry::plan_requeue`].
     pub const fn can_manual_retry(self) -> bool {
         matches!(self, Self::Pending | Self::DeadLetter)
     }
@@ -109,6 +114,34 @@ pub struct NotificationOutboxEntry {
     pub sent_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl NotificationOutboxEntry {
+    /// Validates whether this entry may be manually requeued at `now` and returns the updated
+    /// `max_attempts` budget allowing at least `extra_attempts.max(1)` further deliveries.
+    pub fn plan_requeue(
+        &self,
+        now: DateTime<Utc>,
+        extra_attempts: i32,
+    ) -> Result<i32, DomainError> {
+        if self.status == NotificationStatus::Sent {
+            return Err(DomainError::Conflict(format!(
+                "notification {} has already been delivered",
+                self.id
+            )));
+        }
+        if self.status == NotificationStatus::Processing
+            && self.locked_until.is_some_and(|until| until > now)
+        {
+            return Err(DomainError::Conflict(format!(
+                "notification {} is currently being delivered by another worker",
+                self.id
+            )));
+        }
+        Ok(self
+            .max_attempts
+            .max(self.attempt_count.saturating_add(extra_attempts.max(1))))
+    }
 }
 
 /// Input payload for atomically enqueueing a new customer notification outbox record.

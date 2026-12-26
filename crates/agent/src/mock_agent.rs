@@ -86,7 +86,8 @@ impl RefundAgent for MockRefundAgent {
             InjectionDisposition::Continue { history_flagged } => history_flagged,
         };
 
-        let combined = collect_customer_text(&input);
+        let safe_turns = collect_safe_customer_turns(&input);
+        let combined = safe_turns.join("\n");
         if !has_refund_intent(&combined) && !is_order_inquiry(&combined) {
             let decision = RefundIntentDecision::OutOfScope {
                 reply_text: "您好！我是退款客服小幫手，目前僅能協助處理訂單退款查詢與申請。"
@@ -108,7 +109,7 @@ impl RefundAgent for MockRefundAgent {
         );
 
         let decision = sanitize_agent_decision(
-            run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?,
+            run_mock_reasoning(&lookup_tool, &policy_tool, &safe_turns, &combined).await?,
         );
 
         Ok(finalize_analysis(audit_ctx, decision, &trace, history_flagged, None).await)
@@ -118,12 +119,12 @@ impl RefundAgent for MockRefundAgent {
 async fn run_mock_reasoning(
     lookup_tool: &LookupOrderTool,
     policy_tool: &CheckRefundPolicyTool,
-    input: &AgentAnalysisInput,
+    safe_turns: &[&str],
     combined: &str,
 ) -> Result<RefundIntentDecision, AgentError> {
     let mut ctx = ToolContext::default();
     let order_no = extract_order_no(combined);
-    let reason = extract_refund_reason_from_input(input);
+    let reason = extract_refund_reason_from_turns(safe_turns);
 
     let Some(order_no) = order_no else {
         let lookup = lookup_tool
@@ -159,22 +160,28 @@ async fn run_mock_reasoning(
         });
     };
 
+    let formatted_amount =
+        format_order_amount(&summary.currency, summary.remaining_refundable_minor);
     let Some(reason) = reason else {
         return Ok(RefundIntentDecision::NeedClarification {
             missing_fields: vec!["reason".to_owned()],
             reply_text: format!(
-                "已為您查到訂單 {order_no}（金額 {} {}），請問您申請退款的原因是什麼？",
-                summary.currency, summary.remaining_refundable_minor
+                "已為您查到訂單 {order_no}（金額 {formatted_amount}），請問您申請退款的原因是什麼？"
             ),
         });
     };
+
+    // Emit `None` (full-refund sentinel) when remaining balance is 0 so deterministic policy
+    // rejects it as Ineligible instead of guardrails downgrading `Some(0)` to clarification.
+    let requested_minor =
+        (summary.remaining_refundable_minor > 0).then_some(summary.remaining_refundable_minor);
 
     let preview = policy_tool
         .call(
             &mut ctx,
             CheckRefundPolicyArgs {
                 order_no: order_no.clone(),
-                requested_minor: Some(summary.remaining_refundable_minor),
+                requested_minor,
             },
         )
         .await
@@ -182,25 +189,23 @@ async fn run_mock_reasoning(
 
     let summary_note = if preview.requires_human_review {
         format!(
-            "已收到訂單 {order_no} 退款申請（金額 {} {}），由於符合人工審核門檻，將轉交專員審核。",
-            summary.currency, summary.remaining_refundable_minor
+            "已收到訂單 {order_no} 退款申請（金額 {formatted_amount}），由於符合人工審核門檻，將轉交專員審核。"
         )
     } else {
         format!(
-            "已收到訂單 {order_no} 退款申請（金額 {} {}），正在為您送出評估與處理。",
-            summary.currency, summary.remaining_refundable_minor
+            "已收到訂單 {order_no} 退款申請（金額 {formatted_amount}），正在為您送出評估與處理。"
         )
     };
 
     Ok(RefundIntentDecision::ReadyForEvaluation {
         order_no,
-        requested_minor: Some(summary.remaining_refundable_minor),
+        requested_minor,
         reason,
         customer_summary: summary_note,
     })
 }
 
-fn collect_customer_text(input: &AgentAnalysisInput) -> String {
+fn collect_safe_customer_turns(input: &AgentAnalysisInput) -> Vec<&str> {
     let mut parts: Vec<&str> = input
         .history
         .iter()
@@ -208,7 +213,7 @@ fn collect_customer_text(input: &AgentAnalysisInput) -> String {
         .map(|t| t.text.as_str())
         .collect();
     parts.push(&input.latest_message);
-    parts.join("\n")
+    parts
 }
 
 fn format_order_amount(currency_raw: &str, minor: i64) -> String {
@@ -286,16 +291,17 @@ fn extract_refund_reason_from_turn(text: &str) -> Option<String> {
         .then(|| text.trim().to_owned())
 }
 
-fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String> {
-    if let Some(reason) = extract_refund_reason_from_turn(&input.latest_message) {
-        return Some(reason);
-    }
-    input
-        .history
+fn extract_refund_reason_from_turns(safe_turns: &[&str]) -> Option<String> {
+    safe_turns
         .iter()
         .rev()
-        .filter(|turn| turn.role == TurnRole::Customer && !detect_prompt_injection(&turn.text))
-        .find_map(|turn| extract_refund_reason_from_turn(&turn.text))
+        .find_map(|text| extract_refund_reason_from_turn(text))
+}
+
+#[cfg(test)]
+fn extract_refund_reason_from_input(input: &AgentAnalysisInput) -> Option<String> {
+    let safe_turns = collect_safe_customer_turns(input);
+    extract_refund_reason_from_turns(&safe_turns)
 }
 
 #[cfg(test)]

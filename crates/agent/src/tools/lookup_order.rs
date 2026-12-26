@@ -14,8 +14,8 @@ use tracing::warn;
 use crate::error::AgentError;
 
 use super::{
-    ToolTraceRecorder, domain_to_tool_err, parse_tool_args_or_record, read_only_tool_annotations,
-    record_tool_call, serialize_tool_output,
+    ToolTraceRecorder, domain_to_tool_err, read_only_tool_annotations, record_tool_call,
+    run_checked_tool,
 };
 
 /// Arguments accepted by `lookup_order`.
@@ -69,19 +69,16 @@ impl LookupOrderTool {
         &self,
         args_val: serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        let args: LookupOrderArgs =
-            match parse_tool_args_or_record(&self.trace, Self::NAME, args_val) {
-                Ok(parsed) => parsed,
-                Err(err_payload) => return Ok(err_payload),
-            };
-        match self.lookup_inner(&args).await {
-            Ok(out) => serialize_tool_output(Self::NAME, &out),
-            Err(err @ DomainError::Infrastructure(_)) => Err(AgentError::Domain(err)),
-            Err(err) => Ok(serde_json::json!({ "error": err.to_string() })),
-        }
+        run_checked_tool(
+            &self.trace,
+            Self::NAME,
+            args_val,
+            |args: LookupOrderArgs| self.lookup_inner(args),
+        )
+        .await
     }
 
-    async fn lookup_inner(&self, args: &LookupOrderArgs) -> Result<LookupOrderOutput, DomainError> {
+    async fn lookup_inner(&self, args: LookupOrderArgs) -> Result<LookupOrderOutput, DomainError> {
         let trimmed = args
             .order_no
             .as_deref()
@@ -160,7 +157,7 @@ impl Tool for LookupOrderTool {
         _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        self.lookup_inner(&args).await.map_err(domain_to_tool_err)
+        self.lookup_inner(args).await.map_err(domain_to_tool_err)
     }
 }
 

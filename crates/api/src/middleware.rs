@@ -1,9 +1,13 @@
 //! HTTP middleware & Axum extractors for trace correlation, security headers, JWT `AuthN`, and RBAC.
 
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use axum::{
-    extract::{FromRequestParts, MatchedPath, Request},
+    Extension,
+    extract::{ConnectInfo, FromRequestParts, MatchedPath, Request},
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
@@ -12,9 +16,14 @@ use domain::UserRole;
 use infrastructure::{AuthClaims, TrustedProxyCidr};
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::{ApiError, ResultExt as _},
+    state::AppState,
+};
 
-pub use crate::rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter, RateLimitError};
+pub use crate::rate_limiters::{
+    CustomerWebhookRateLimiter, LoginRateLimiter, MfaRateLimiter, RateLimitError,
+};
 
 const X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -98,6 +107,33 @@ pub fn extract_client_ip(
     canonical_peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string())
 }
 
+/// Client IP address extractor honoring `X-Forwarded-For` / `X-Real-IP` only for trusted proxies.
+#[derive(Debug, Clone)]
+pub struct ClientIp(pub String);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = ApiError;
+
+    fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &AppState,
+    ) -> impl Future<Output = Result<Self, Self::Rejection>> + Send {
+        let peer_ip = parts
+            .extensions
+            .get::<Extension<ConnectInfo<SocketAddr>>>()
+            .map(|Extension(ConnectInfo(addr))| addr.ip());
+        // Fall back to direct ConnectInfo extension inserted by axum's into_make_service_with_connect_info.
+        let peer_ip = peer_ip.or_else(|| {
+            parts
+                .extensions
+                .get::<ConnectInfo<SocketAddr>>()
+                .map(|ConnectInfo(addr)| addr.ip())
+        });
+        let ip = extract_client_ip(&parts.headers, peer_ip, &state.trusted_proxy_cidrs);
+        std::future::ready(Ok(Self(ip)))
+    }
+}
+
 /// Request trace identifier extracted from `x-request-id` or generated per request.
 #[derive(Debug, Clone)]
 pub struct TraceId(pub String);
@@ -163,14 +199,14 @@ async fn extract_authenticated_user(
     let mut claims = state
         .jwt_service
         .verify_token(token)
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+        .map_api_err(&trace_id)?;
 
     if let Some(jti) = claims.jti
         && state
             .token_revocations
             .is_revoked(jti)
             .await
-            .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+            .map_api_err(&trace_id)?
     {
         return Err(ApiError::unauthorized("token has been revoked").with_trace_id(&trace_id));
     }
@@ -179,7 +215,7 @@ async fn extract_authenticated_user(
         .users
         .find_by_id(claims.sub)
         .await
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
+        .map_api_err(&trace_id)?
         .ok_or_else(|| {
             ApiError::unauthorized("authenticated user no longer exists").with_trace_id(&trace_id)
         })?;
@@ -209,9 +245,7 @@ async fn extract_authenticated_user(
         .with_trace_id(&trace_id));
     }
 
-    claims.mfa_setup_required = state.require_mfa_for_privileged_roles
-        && user.role.is_privileged_human()
-        && !user.mfa_enabled;
+    claims.mfa_setup_required = state.is_mfa_setup_required(&user);
 
     Ok(AuthenticatedUser(claims))
 }

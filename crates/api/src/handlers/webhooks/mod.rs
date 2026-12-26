@@ -66,5 +66,7 @@ pub(super) enum IngestedEvent {
         workflow_id: Option<String>,
         attachment_id: Option<Uuid>,
     },
-    RateLimited,
+    RateLimited {
+        retry_after_secs: u64,
+    },
 }

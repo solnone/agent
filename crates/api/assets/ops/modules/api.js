@@ -76,6 +76,32 @@ export async function fetchJson(url, options = {}) {
   }
 }
 
+export async function fetchBlob(url, options = {}) {
+  const { skipUnauthorizedHandler = false, ...fetchOptions } = options;
+  try {
+    const res = await fetch(url, fetchOptions);
+    if (
+      res.status === 401 &&
+      hasAuthorizationHeader(fetchOptions) &&
+      !skipUnauthorizedHandler &&
+      unauthorizedHandler
+    ) {
+      unauthorizedHandler();
+    }
+    if (!res.ok) {
+      return { ok: false, status: res.status, blob: null };
+    }
+    return { ok: true, status: res.status, blob: await res.blob() };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      blob: null,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
 export const escapeHtml = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;",

@@ -12,6 +12,11 @@ pub const MAX_ACTIVE_CASES_PER_CUSTOMER: usize = 5;
 
 /// Resolves the target `Temporal` workflow ID for an incoming LINE customer text message.
 ///
+/// Returns the default intake workflow ID for `customer_line_id`.
+pub fn default_workflow_id(customer_line_id: &str) -> String {
+    deterministic_refund_workflow_id(customer_line_id, DEFAULT_REFUND_SESSION_KEY)
+}
+
 /// Routing rules:
 /// 1. If the message explicitly contains an `ORD-...` order number:
 ///    - Verify the order exists and belongs to `customer_line_id`; otherwise fall back to an
@@ -30,8 +35,7 @@ pub async fn resolve_workflow_id(
     customer_line_id: &str,
     text: &str,
 ) -> Result<String, DomainError> {
-    let default_active_wf =
-        deterministic_refund_workflow_id(customer_line_id, DEFAULT_REFUND_SESSION_KEY);
+    let default_active_wf = default_workflow_id(customer_line_id);
     let active_cases = state
         .cases
         .list_active_by_customer(customer_line_id)

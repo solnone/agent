@@ -25,6 +25,15 @@ export function resetRecentLineUsersSelect() {
   select.appendChild(placeholder);
 }
 
+export function resetOrdersView() {
+  resetRecentLineUsersSelect();
+  const orderRows = document.getElementById("customerOrderRows");
+  if (orderRows) {
+    orderRows.innerHTML =
+      '<tr><td colspan="5" class="muted">請選擇或輸入顧客 LINE ID 後查詢</td></tr>';
+  }
+}
+
 async function fetchRecentLineCustomerMap() {
   const discovered = new Map();
   const { ok, data } = await fetchJson(

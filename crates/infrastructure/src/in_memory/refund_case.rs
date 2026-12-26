@@ -13,7 +13,7 @@ use domain::{
 };
 use uuid::Uuid;
 
-use super::lock_err;
+use super::{lock_err, paginate};
 
 /// In-memory `RefundCaseRepository`.
 #[derive(Debug, Default, Clone)]
@@ -125,9 +125,7 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
             .cloned()
             .collect();
         items.sort_by_key(|c| std::cmp::Reverse((c.updated_at, c.id)));
-        let skip = usize::try_from(filter.offset).unwrap_or(usize::MAX);
-        let take = usize::try_from(filter.limit.max(1)).unwrap_or(usize::MAX);
-        Ok(items.into_iter().skip(skip).take(take).collect())
+        Ok(paginate(items, filter.limit, filter.offset))
     }
 
     async fn update_status_optimistic(
@@ -200,12 +198,7 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
                 c.customer_line_id == customer_line_id
                     && c.created_at >= since
                     && Some(c.id) != exclude_case_id
-                    && !matches!(
-                        c.status,
-                        RefundCaseStatus::AutoRejected
-                            | RefundCaseStatus::HumanRejected
-                            | RefundCaseStatus::Expired
-                    )
+                    && c.status.counts_toward_recent_refunds()
             })
             .count();
         Ok(u32::try_from(count).unwrap_or(u32::MAX))

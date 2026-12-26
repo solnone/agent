@@ -149,7 +149,7 @@ impl RefundTransactionRepository for PgRefundTransactionRepository {
         }
         if let Some(reason) = failure_reason {
             active.failure_reason = Set(Some(reason));
-        } else if validated == RefundTxStatus::Succeeded {
+        } else if validated.clears_failure_reason() {
             active.failure_reason = Set(None);
         }
         if let Some(ts) = reconciled_at {

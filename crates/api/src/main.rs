@@ -1,5 +1,7 @@
 //! Binary entrypoint for the Axum Business API server.
 
+mod background_gc;
+
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use anyhow::Context;
@@ -8,25 +10,19 @@ use api::{
     rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter, MfaRateLimiter},
     state::AppState,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use domain::{
-    AttachmentStorage, AuditLogRepository, CaseAttachmentRepository, CustomerSessionLock,
-    IdempotencyStore, NotificationOutboxRepository, RateLimitStore, TokenRevocationStore,
-};
+use background_gc::{BackgroundGcTargets, spawn_background_gc_task};
+use domain::{CustomerSessionLock, IdempotencyStore, RateLimitStore, TokenRevocationStore};
 use infrastructure::{
-    AppConfig, AttachmentIngestionService, BACKGROUND_GC_LEADER_LOCK_KEY, BackgroundLeaderLock,
-    CoreInfrastructure, JwtService, MfaSecretCipher, PgAdvisoryLeaderLock, PgCustomerSessionLock,
-    PgIdempotencyStore, PgRateLimitStore, PgReadinessProbe, PgTokenRevocationStore,
-    connect_database, connect_session_lock_database, init_telemetry, install_prometheus_recorder,
-    shutdown_signal,
+    AppConfig, BACKGROUND_GC_LEADER_LOCK_KEY, CoreInfrastructure, JwtService, MfaSecretCipher,
+    PgAdvisoryLeaderLock, PgCustomerSessionLock, PgIdempotencyStore, PgRateLimitStore,
+    PgReadinessProbe, PgTokenRevocationStore, connect_database, connect_session_lock_database,
+    init_telemetry, install_prometheus_recorder, shutdown_signal,
 };
 use migration::run_locked_migrations;
 use tokio::{net::TcpListener, sync::watch};
 use tracing::{info, warn};
 use workflows::connect_temporal_client;
 
-const BACKGROUND_GC_INTERVAL_SECS: u64 = 900;
-const BACKGROUND_GC_BATCH_LIMIT: u64 = 1_000;
 const ROOT_USAGE: &str = "\
 Usage:
   refund-api                                   Start the Business API HTTP server
@@ -199,13 +195,41 @@ async fn main() -> anyhow::Result<()> {
     .context("refund-api server exited with error")?;
 
     let _ = gc_shutdown_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(10), gc_task).await;
-    if let Some(handle) = outbox_relay_task {
-        let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
-    }
+    shutdown_background_tasks(gc_task, outbox_relay_task).await;
 
     info!("refund-api server shut down cleanly");
     Ok(())
+}
+
+async fn shutdown_background_tasks(
+    gc_task: tokio::task::JoinHandle<()>,
+    outbox_relay_task: Option<tokio::task::JoinHandle<()>>,
+) {
+    let shutdown_timeout = Duration::from_secs(10);
+    let gc_join = async {
+        if tokio::time::timeout(shutdown_timeout, gc_task)
+            .await
+            .is_err()
+        {
+            warn!(
+                timeout_secs = shutdown_timeout.as_secs(),
+                "background GC task did not exit before shutdown timeout"
+            );
+        }
+    };
+    let relay_join = async {
+        if let Some(handle) = outbox_relay_task
+            && tokio::time::timeout(shutdown_timeout, handle)
+                .await
+                .is_err()
+        {
+            warn!(
+                timeout_secs = shutdown_timeout.as_secs(),
+                "API notification outbox relay task did not exit before shutdown timeout"
+            );
+        }
+    };
+    tokio::join!(gc_join, relay_join);
 }
 
 type BuiltAppState = (
@@ -320,129 +344,6 @@ async fn build_workflow_dispatcher(
     Ok(Arc::new(RecordingWorkflowDispatcher::new()))
 }
 
-struct BackgroundGcTargets {
-    leader_lock: Arc<dyn BackgroundLeaderLock>,
-    idempotency: Arc<dyn IdempotencyStore>,
-    rate_limits: Arc<dyn RateLimitStore>,
-    token_revocations: Arc<dyn TokenRevocationStore>,
-    notification_outbox: Arc<dyn NotificationOutboxRepository>,
-    attachments: Arc<dyn CaseAttachmentRepository>,
-    attachment_storage: Arc<dyn AttachmentStorage>,
-    audit_logs: Arc<dyn AuditLogRepository>,
-    outbox_retention_days: u64,
-    orphan_attachment_retention_days: u64,
-}
-
-const BACKGROUND_GC_MAX_BATCHES_PER_TICK: usize = 10;
-
-async fn drain_gc_table<F, Fut>(label: &'static str, mut purge_once: F)
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<u64, domain::DomainError>>,
-{
-    let mut total = 0_u64;
-    for _ in 0..BACKGROUND_GC_MAX_BATCHES_PER_TICK {
-        match purge_once().await {
-            Ok(purged) => {
-                total = total.saturating_add(purged);
-                if purged < BACKGROUND_GC_BATCH_LIMIT {
-                    break;
-                }
-            }
-            Err(err) => {
-                warn!(target = label, error = %err, "background GC purge failed");
-                break;
-            }
-        }
-    }
-    if total > 0 {
-        info!(
-            purged = total,
-            target = label,
-            "background GC purged records"
-        );
-    }
-}
-
-async fn run_background_gc_cycle(targets: &BackgroundGcTargets, now: DateTime<Utc>) {
-    let lease = match targets.leader_lock.try_acquire().await {
-        Ok(Some(lease)) => lease,
-        Ok(None) => {
-            tracing::debug!("skipping background GC cycle; another replica holds the leader lock");
-            metrics::counter!("background_gc_skipped_total", "reason" => "not_leader").increment(1);
-            return;
-        }
-        Err(err) => {
-            warn!(error = %err, "failed to acquire background GC leader lock; skipping cycle");
-            return;
-        }
-    };
-
-    drain_gc_table("idempotency_keys", || {
-        targets
-            .idempotency
-            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-    })
-    .await;
-    drain_gc_table("rate_limit_buckets", || {
-        targets
-            .rate_limits
-            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-    })
-    .await;
-    drain_gc_table("revoked_tokens", || {
-        targets
-            .token_revocations
-            .purge_expired(now, BACKGROUND_GC_BATCH_LIMIT)
-    })
-    .await;
-
-    let outbox_days = i64::try_from(targets.outbox_retention_days).unwrap_or(30);
-    let outbox_cutoff = now - ChronoDuration::days(outbox_days);
-    drain_gc_table("notification_outbox", || {
-        targets
-            .notification_outbox
-            .purge_terminal_before(outbox_cutoff, BACKGROUND_GC_BATCH_LIMIT)
-    })
-    .await;
-
-    let orphan_days = i64::try_from(targets.orphan_attachment_retention_days).unwrap_or(7);
-    let orphan_cutoff = now - ChronoDuration::days(orphan_days);
-    let attachment_gc = AttachmentIngestionService::new(
-        Arc::clone(&targets.attachments),
-        Arc::clone(&targets.attachment_storage),
-        Arc::clone(&targets.audit_logs),
-    );
-    drain_gc_table("orphan_case_attachments", || {
-        attachment_gc.purge_expired_orphans(orphan_cutoff, BACKGROUND_GC_BATCH_LIMIT)
-    })
-    .await;
-
-    lease.release().await;
-}
-
-fn spawn_background_gc_task(
-    targets: BackgroundGcTargets,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(BACKGROUND_GC_INTERVAL_SECS));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip immediate startup tick so normal boot doesn't contend on cold connections.
-        interval.tick().await;
-        loop {
-            tokio::select! {
-                _ = interval.tick() => {
-                    run_background_gc_cycle(&targets, Utc::now()).await;
-                }
-                _ = shutdown_rx.changed() => {
-                    break;
-                }
-            }
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,78 +372,5 @@ mod tests {
             MigrateCliAction::Help(MIGRATE_USAGE)
         );
         assert!(parse_migrate_args(["--bogus"]).is_err());
-    }
-
-    #[tokio::test]
-    async fn background_gc_cycle_skips_when_leader_lock_held_and_runs_after_release() {
-        let lock = Arc::new(infrastructure::InMemoryLeaderLock::new());
-        let attachments = Arc::new(infrastructure::InMemoryCaseAttachmentRepository::new());
-        let storage = Arc::new(infrastructure::InMemoryAttachmentStorage::new());
-        let now = Utc::now();
-
-        let orphan = attachments
-            .create(domain::CreateCaseAttachment {
-                case_id: None,
-                workflow_id: "wf-gc-test".to_owned(),
-                customer_line_id: "U-GC".to_owned(),
-                line_message_id: "msg-gc-1".to_owned(),
-                content_type: "image/png".to_owned(),
-                size_bytes: 4,
-                sha256: "0".repeat(64),
-                storage_key: "evidence/U-GC/old.png".to_owned(),
-            })
-            .await
-            .unwrap();
-        storage
-            .put("evidence/U-GC/old.png", "image/png", vec![1, 2, 3, 4])
-            .await
-            .unwrap();
-        assert_eq!(
-            attachments
-                .list_orphans_older_than(now + ChronoDuration::seconds(1), 10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let targets = BackgroundGcTargets {
-            leader_lock: Arc::clone(&lock) as Arc<dyn BackgroundLeaderLock>,
-            idempotency: Arc::new(infrastructure::InMemoryIdempotencyStore::new()),
-            rate_limits: Arc::new(infrastructure::InMemoryRateLimitStore::new()),
-            token_revocations: Arc::new(infrastructure::InMemoryTokenRevocationStore::new()),
-            notification_outbox: Arc::new(
-                infrastructure::InMemoryNotificationOutboxRepository::new(),
-            ),
-            attachments: Arc::clone(&attachments) as Arc<dyn CaseAttachmentRepository>,
-            attachment_storage: Arc::clone(&storage) as Arc<dyn AttachmentStorage>,
-            audit_logs: Arc::new(infrastructure::InMemoryAuditLogRepository::new()),
-            outbox_retention_days: 30,
-            orphan_attachment_retention_days: 7,
-        };
-
-        // Use a future `now` so the newly created orphan falls past the 7-day retention window.
-        let future_now = now + ChronoDuration::days(10);
-        let held = lock.try_acquire().await.unwrap().expect("external leader");
-        run_background_gc_cycle(&targets, future_now).await;
-        assert!(attachments.find_by_id(orphan.id).await.unwrap().is_some());
-        assert!(
-            storage
-                .get("evidence/U-GC/old.png")
-                .await
-                .unwrap()
-                .is_some()
-        );
-        held.release().await;
-
-        run_background_gc_cycle(&targets, future_now).await;
-        assert!(attachments.find_by_id(orphan.id).await.unwrap().is_none());
-        assert!(
-            storage
-                .get("evidence/U-GC/old.png")
-                .await
-                .unwrap()
-                .is_none()
-        );
     }
 }

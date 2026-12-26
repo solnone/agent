@@ -58,7 +58,7 @@ pub(super) fn push_history_turn(history: &mut Vec<ConversationTurn>, turn: Conve
 #[workflow]
 pub struct RefundWorkflow {
     pub(super) workflow_id: String,
-    #[allow(dead_code)]
+    /// `run_id` kept for diagnostics / future replay-safe usage.
     run_id: String,
     pub(super) customer_line_id: String,
     pub(super) trace_id: String,
@@ -84,6 +84,12 @@ pub struct RefundWorkflow {
 
 #[workflow_methods]
 impl RefundWorkflow {
+    pub(super) fn update_traceparent(&mut self, raw: Option<&str>) {
+        if let Some(tp) = non_empty_trimmed(raw) {
+            self.traceparent = Some(tp.to_owned());
+        }
+    }
+
     /// Initializes deterministic workflow state from `RefundWorkflowInput`.
     #[init]
     pub fn new(ctx: &WorkflowContextView, input: RefundWorkflowInput) -> Self {
@@ -251,6 +257,10 @@ impl RefundWorkflow {
             }
         }
     }
+}
+
+pub(super) fn non_empty_trimmed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|t| !t.is_empty())
 }
 
 pub(super) fn standard_activity_options(start_to_close_secs: u64) -> ActivityOptions {

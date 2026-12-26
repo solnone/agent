@@ -19,15 +19,12 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     handlers::common::{
-        ADMIN_ONLY_ROLES, actor_type_for_role, append_audit_logged, hash_password_blocking,
-        paginate_params,
+        ADMIN_ONLY_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT, actor_type_for_role,
+        append_audit_logged, hash_password_blocking, paginate_params, parse_optional_from_str,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
-
-const DEFAULT_USER_PAGE_LIMIT: u64 = 100;
-const MAX_USER_PAGE_LIMIT: u64 = 500;
 
 /// Public operator account view (never includes password hashes).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -124,8 +121,8 @@ pub async fn list_users(
     let (limit, offset) = paginate_params(
         query.limit,
         query.offset,
-        DEFAULT_USER_PAGE_LIMIT,
-        MAX_USER_PAGE_LIMIT,
+        DEFAULT_LIST_LIMIT,
+        MAX_LIST_LIMIT,
     );
 
     let users = state
@@ -230,12 +227,7 @@ pub async fn update_user(
         .with_trace_id(&trace_id));
     }
 
-    let parsed_role = req
-        .role
-        .as_deref()
-        .map(UserRole::from_str)
-        .transpose()
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let parsed_role = parse_optional_from_str::<UserRole>(req.role.as_deref(), "role", &trace_id)?;
 
     if user_id == actor.sub && mfa_reset {
         return Err(ApiError::from(DomainError::Conflict(

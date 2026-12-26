@@ -305,7 +305,7 @@ pub const DEFAULT_NOTIFICATION_OUTBOX_BASE_BACKOFF_SECS: u64 = 30;
 /// Default maximum exponential retry backoff (seconds).
 pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS: u64 = 1_800;
 /// Default maximum delivery attempts before dead-lettering a notification.
-pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS: i32 = 10;
+pub const DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS: i32 = domain::DEFAULT_NOTIFICATION_MAX_ATTEMPTS;
 /// Default retention period (days) for terminal (`SENT` / `DEAD_LETTER`) outbox records.
 pub const DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS: u64 = 30;
 /// Default retention period (days) for unlinked orphan evidence attachments (`case_id IS NULL`).

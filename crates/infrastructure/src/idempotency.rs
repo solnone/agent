@@ -356,18 +356,20 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
-        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX);
-        let expired_keys: Vec<(String, String)> = guard
+        let max_remove = usize::try_from(batch_limit).unwrap_or(usize::MAX).max(1);
+        let mut expired: Vec<((String, String), DateTime<Utc>)> = guard
             .iter()
             .filter(|(_, entry)| entry.expires_at <= now)
-            .take(max_remove)
-            .map(|(k, _)| k.clone())
+            .map(|(k, entry)| (k.clone(), entry.expires_at))
             .collect();
-        let removed = expired_keys.len();
-        for key in expired_keys {
-            guard.remove(&key);
+        expired.sort_by_key(|(_, exp)| *exp);
+        let mut removed = 0_u64;
+        for (key, _) in expired.into_iter().take(max_remove) {
+            if guard.remove(&key).is_some() {
+                removed += 1;
+            }
         }
-        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
+        Ok(removed)
     }
 }
 

@@ -423,22 +423,7 @@ impl NotificationOutboxRepository for PgNotificationOutboxRepository {
             .ok_or_else(|| DomainError::NotFound(format!("notification {id} not found")))?;
 
         let current = model_to_domain(model)?;
-        if current.status == NotificationStatus::Sent {
-            return Err(DomainError::Conflict(format!(
-                "notification {id} has already been delivered"
-            )));
-        }
-        if current.status == NotificationStatus::Processing
-            && current.locked_until.is_some_and(|until| until > now)
-        {
-            return Err(DomainError::Conflict(format!(
-                "notification {id} is currently being delivered by another worker"
-            )));
-        }
-
-        let new_max = current
-            .max_attempts
-            .max(current.attempt_count.saturating_add(extra_attempts.max(1)));
+        let new_max = current.plan_requeue(now, extra_attempts)?;
         let now_fixed = now.fixed_offset();
         let active = notification_outbox::ActiveModel {
             id: Set(current.id),

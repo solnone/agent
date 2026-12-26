@@ -29,10 +29,8 @@ use super::{
 
 pub(super) struct ReadyIntent {
     pub(super) order_no: String,
-    #[allow(dead_code)]
     pub(super) requested_minor: Option<i64>,
     pub(super) reason: String,
-    #[allow(dead_code)]
     pub(super) customer_summary: String,
 }
 
@@ -173,7 +171,7 @@ pub(super) async fn collect_and_analyze_intent(
             .await;
         };
 
-        let Some(message_text) = resolve_signal_message_text(ctx, signal.clone()).await? else {
+        let Some(message_text) = resolve_signal_message_text(ctx, &signal).await? else {
             continue;
         };
         let sanitized_text = domain::redact_pii_string(&message_text);
@@ -182,14 +180,7 @@ pub(super) async fn collect_and_analyze_intent(
             s.phase = RefundCaseStatus::Analyzing;
             s.clarification_turns += 1;
             s.last_reply_token.clone_from(&signal.reply_token);
-            if let Some(tp) = signal
-                .traceparent
-                .as_deref()
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-            {
-                s.traceparent = Some(tp.to_owned());
-            }
+            s.update_traceparent(signal.traceparent.as_deref());
             let input = AgentAnalysisInput {
                 customer_line_id: s.customer_line_id.clone(),
                 trace_id: s.trace_id.clone(),
@@ -233,43 +224,48 @@ pub(super) async fn collect_and_analyze_intent(
             }
             RefundIntentDecision::NeedClarification { reply_text, .. }
             | RefundIntentDecision::OutOfScope { reply_text } => {
-                ctx.state_mut(|s| {
-                    s.phase = RefundCaseStatus::WaitingCustomerInfo;
-                    push_history_turn(
-                        &mut s.history,
-                        ConversationTurn {
-                            role: TurnRole::Assistant,
-                            text: reply_text.clone(),
-                        },
-                    );
-                });
-                let _ = notify_customer_best_effort(ctx, &reply_text).await?;
+                record_and_notify_clarification(ctx, &reply_text, false).await?;
             }
         }
     }
 }
 
+async fn record_and_notify_clarification(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    reply_text: &str,
+    increment_turn: bool,
+) -> WorkflowResult<()> {
+    ctx.state_mut(|s| {
+        s.phase = RefundCaseStatus::WaitingCustomerInfo;
+        if increment_turn {
+            s.clarification_turns = s.clarification_turns.saturating_add(1);
+        }
+        push_history_turn(
+            &mut s.history,
+            ConversationTurn {
+                role: TurnRole::Assistant,
+                text: reply_text.to_owned(),
+            },
+        );
+    });
+    let _ = notify_customer_best_effort(ctx, reply_text).await?;
+    Ok(())
+}
+
 async fn resolve_signal_message_text(
     ctx: &mut WorkflowContext<RefundWorkflow>,
-    signal: CustomerMessageSignal,
+    signal: &CustomerMessageSignal,
 ) -> WorkflowResult<Option<String>> {
-    let Some(message_id) = signal.image_message_id else {
-        return Ok(Some(signal.text));
+    let Some(message_id) = signal.image_message_id.clone() else {
+        return Ok(Some(signal.text.clone()));
     };
 
     let ingest_input = ctx.state_mut(|s| {
         s.last_reply_token.clone_from(&signal.reply_token);
-        if let Some(tp) = signal
-            .traceparent
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            s.traceparent = Some(tp.to_owned());
-        }
+        s.update_traceparent(signal.traceparent.as_deref());
         IngestLineImageInput {
             trace_id: s.trace_id.clone(),
-            event_id: signal.event_id,
+            event_id: signal.event_id.clone(),
             workflow_id: s.workflow_id.clone(),
             case_id: s.case_id,
             customer_line_id: s.customer_line_id.clone(),
@@ -297,18 +293,7 @@ async fn resolve_signal_message_text(
                     "LINE image attachment ingestion failed; degrading to friendly text prompt"
                 );
             }
-            ctx.state_mut(|s| {
-                s.phase = RefundCaseStatus::WaitingCustomerInfo;
-                s.clarification_turns = s.clarification_turns.saturating_add(1);
-                push_history_turn(
-                    &mut s.history,
-                    ConversationTurn {
-                        role: TurnRole::Assistant,
-                        text: IMAGE_INGEST_UNAVAILABLE_REPLY.to_owned(),
-                    },
-                );
-            });
-            let _ = notify_customer_best_effort(ctx, IMAGE_INGEST_UNAVAILABLE_REPLY).await?;
+            record_and_notify_clarification(ctx, IMAGE_INGEST_UNAVAILABLE_REPLY, true).await?;
             return Ok(None);
         }
     };
@@ -319,18 +304,7 @@ async fn resolve_signal_message_text(
             let reply = format!(
                 "您上傳的圖片無法處理（{reason}），請重新上傳 5MB 以內的 JPEG / PNG / WebP 圖片。"
             );
-            ctx.state_mut(|s| {
-                s.phase = RefundCaseStatus::WaitingCustomerInfo;
-                s.clarification_turns = s.clarification_turns.saturating_add(1);
-                push_history_turn(
-                    &mut s.history,
-                    ConversationTurn {
-                        role: TurnRole::Assistant,
-                        text: reply.clone(),
-                    },
-                );
-            });
-            let _ = notify_customer_best_effort(ctx, &reply).await?;
+            record_and_notify_clarification(ctx, &reply, true).await?;
             Ok(None)
         }
     }

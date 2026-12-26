@@ -175,14 +175,35 @@ async fn reconcile_before_manual_review(
             None
         }
     };
-    if let Some(rec) = rec_opt {
-        match rec {
-            ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
-                let msg = notification_templates::refund_reconcile_succeeded_message(
-                    &eval.order_no,
-                    &provider_tx_id,
-                );
-                return finish_with_notification(
+    if let Some(rec) = rec_opt
+        && let Some(done) = complete_from_reconcile_outcome(
+            ctx,
+            eval,
+            rec,
+            "confirmed succeeded via post-exhaustion reconciliation",
+        )
+        .await?
+    {
+        return Ok(done);
+    }
+    let msg = notification_templates::refund_payment_retry_exhausted_message(&eval.order_no);
+    escalate_refund_to_manual_review(ctx, eval, failure_reason, &msg).await
+}
+
+async fn complete_from_reconcile_outcome(
+    ctx: &mut WorkflowContext<RefundWorkflow>,
+    eval: &EvaluateCaseOutput,
+    rec: ReconcileRefundActivityOutput,
+    succeeded_summary: &str,
+) -> WorkflowResult<Option<RefundWorkflowOutput>> {
+    match rec {
+        ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
+            let msg = notification_templates::refund_reconcile_succeeded_message(
+                &eval.order_no,
+                &provider_tx_id,
+            );
+            Ok(Some(
+                finish_with_notification(
                     ctx,
                     WorkflowCompletion {
                         phase: RefundCaseStatus::Refunded,
@@ -190,18 +211,17 @@ async fn reconcile_before_manual_review(
                         order_no: Some(eval.order_no.clone()),
                         provider_tx_id: Some(provider_tx_id),
                         customer_message: &msg,
-                        summary: "confirmed succeeded via post-exhaustion reconciliation"
-                            .to_owned(),
+                        summary: succeeded_summary.to_owned(),
                     },
                 )
-                .await;
-            }
-            ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
-                let msg = notification_templates::refund_reconcile_failed_message(
-                    &eval.order_no,
-                    &reason,
-                );
-                return finish_with_notification(
+                .await?,
+            ))
+        }
+        ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
+            let msg =
+                notification_templates::refund_reconcile_failed_message(&eval.order_no, &reason);
+            Ok(Some(
+                finish_with_notification(
                     ctx,
                     WorkflowCompletion {
                         phase: RefundCaseStatus::FailedManualReview,
@@ -212,13 +232,11 @@ async fn reconcile_before_manual_review(
                         summary: reason,
                     },
                 )
-                .await;
-            }
-            ReconcileRefundActivityOutput::NotFoundSafeToRetry => {}
+                .await?,
+            ))
         }
+        ReconcileRefundActivityOutput::NotFoundSafeToRetry => Ok(None),
     }
-    let msg = notification_templates::refund_payment_retry_exhausted_message(&eval.order_no);
-    escalate_refund_to_manual_review(ctx, eval, failure_reason, &msg).await
 }
 
 async fn reconcile_after_timeout(
@@ -264,45 +282,5 @@ async fn reconcile_after_timeout(
         }
     };
 
-    match rec {
-        ReconcileRefundActivityOutput::ConfirmedSucceeded { provider_tx_id } => {
-            let msg = notification_templates::refund_reconcile_succeeded_message(
-                &eval.order_no,
-                &provider_tx_id,
-            );
-            Ok(Some(
-                finish_with_notification(
-                    ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::Refunded,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: Some(provider_tx_id),
-                        customer_message: &msg,
-                        summary: "confirmed succeeded via reconciliation".to_owned(),
-                    },
-                )
-                .await?,
-            ))
-        }
-        ReconcileRefundActivityOutput::ConfirmedFailed { reason } => {
-            let msg =
-                notification_templates::refund_reconcile_failed_message(&eval.order_no, &reason);
-            Ok(Some(
-                finish_with_notification(
-                    ctx,
-                    WorkflowCompletion {
-                        phase: RefundCaseStatus::FailedManualReview,
-                        case_id: Some(eval.case_id),
-                        order_no: Some(eval.order_no.clone()),
-                        provider_tx_id: None,
-                        customer_message: &msg,
-                        summary: reason,
-                    },
-                )
-                .await?,
-            ))
-        }
-        ReconcileRefundActivityOutput::NotFoundSafeToRetry => Ok(None),
-    }
+    complete_from_reconcile_outcome(ctx, eval, rec, "confirmed succeeded via reconciliation").await
 }

@@ -16,20 +16,6 @@ use uuid::Uuid;
 
 use crate::{entities::refund_cases, repositories::map_insert_err};
 
-const EXCLUDED_FROM_RECENT_REFUND_COUNT: [&str; 3] = [
-    RefundCaseStatus::AutoRejected.as_str(),
-    RefundCaseStatus::HumanRejected.as_str(),
-    RefundCaseStatus::Expired.as_str(),
-];
-
-const TERMINAL_CASE_STATUSES: [&str; 5] = [
-    RefundCaseStatus::AutoRejected.as_str(),
-    RefundCaseStatus::HumanRejected.as_str(),
-    RefundCaseStatus::Refunded.as_str(),
-    RefundCaseStatus::FailedManualReview.as_str(),
-    RefundCaseStatus::Expired.as_str(),
-];
-
 /// `SeaORM`-backed `RefundCaseRepository`.
 #[derive(Clone)]
 pub struct PgRefundCaseRepository {
@@ -135,7 +121,10 @@ impl RefundCaseRepository for PgRefundCaseRepository {
     ) -> Result<Vec<RefundCase>, DomainError> {
         let rows = refund_cases::Entity::find()
             .filter(refund_cases::Column::CustomerLineId.eq(customer_line_id))
-            .filter(refund_cases::Column::Status.is_not_in(TERMINAL_CASE_STATUSES))
+            .filter(
+                refund_cases::Column::Status
+                    .is_not_in(RefundCaseStatus::TERMINAL_STATUS_STRS.iter().copied()),
+            )
             .order_by_desc(refund_cases::Column::UpdatedAt)
             .order_by_desc(refund_cases::Column::Id)
             .all(&self.db)
@@ -290,7 +279,13 @@ impl RefundCaseRepository for PgRefundCaseRepository {
         let mut query = refund_cases::Entity::find()
             .filter(refund_cases::Column::CustomerLineId.eq(customer_line_id))
             .filter(refund_cases::Column::CreatedAt.gte(since.fixed_offset()))
-            .filter(refund_cases::Column::Status.is_not_in(EXCLUDED_FROM_RECENT_REFUND_COUNT));
+            .filter(
+                refund_cases::Column::Status.is_not_in(
+                    RefundCaseStatus::EXCLUDED_FROM_RECENT_REFUND_COUNT_STRS
+                        .iter()
+                        .copied(),
+                ),
+            );
         if let Some(exclude_id) = exclude_case_id {
             query = query.filter(refund_cases::Column::Id.ne(exclude_id));
         }

@@ -54,8 +54,37 @@ pub enum RefundIntentDecision {
         reason: String,
         customer_summary: String,
     },
-    /// Message is unrelated to refunds or outside policy scope.
+    /// Out of scope or unrelated to refunds.
     OutOfScope { reply_text: String },
+}
+
+impl RefundIntentDecision {
+    /// Returns the canonical variant name used in audit summaries and evaluation reports.
+    pub const fn kind_str(&self) -> &'static str {
+        match self {
+            Self::NeedClarification { .. } => "NeedClarification",
+            Self::ReadyForEvaluation { .. } => "ReadyForEvaluation",
+            Self::OutOfScope { .. } => "OutOfScope",
+        }
+    }
+
+    /// Parses either an enveloped `{"decision": ...}` payload or a bare `RefundIntentDecision`
+    /// JSON value without cloning the input value.
+    pub fn from_json_value(val: &serde_json::Value) -> Result<Self, serde_json::Error> {
+        if let Ok(env) = RefundIntentEnvelope::deserialize(val) {
+            return Ok(env.decision);
+        }
+        Self::deserialize(val)
+    }
+
+    /// Parses either an enveloped `{"decision": ...}` payload or a bare `RefundIntentDecision`
+    /// JSON string.
+    pub fn from_json_str(raw: &str) -> Result<Self, serde_json::Error> {
+        if let Ok(env) = serde_json::from_str::<RefundIntentEnvelope>(raw) {
+            return Ok(env.decision);
+        }
+        serde_json::from_str::<Self>(raw)
+    }
 }
 
 /// Object-rooted wrapper schema required by strict OpenAI-compatible Structured Outputs

@@ -1,5 +1,7 @@
 //! Tool call partitioning, concurrent read-only dispatch, and decision submission validation.
 
+use std::borrow::Borrow;
+
 use rig_core::{
     completion::message::{ToolCall, ToolResultContent, UserContent},
     tool::Tool,
@@ -31,7 +33,7 @@ pub(super) async fn execute_turn_tool_calls(
         if call.function.name.as_str() == SubmitRefundDecisionTool::NAME {
             decision_calls.push(call);
         } else {
-            read_calls.push(call.clone());
+            read_calls.push(call);
         }
     }
 
@@ -63,7 +65,7 @@ pub(super) async fn execute_turn_tool_calls(
     }
 
     if let Some(call) = decision_calls.first() {
-        match decision_tool.parse_checked(call.function.arguments_value()) {
+        match decision_tool.parse_checked(&call.function.arguments_value()) {
             Ok(decision) => {
                 accepted = Some(decision);
                 results.push(json_tool_result(
@@ -82,12 +84,13 @@ pub(super) async fn execute_turn_tool_calls(
     Ok((results, accepted))
 }
 
-pub(super) async fn execute_read_only_calls(
+pub(super) async fn execute_read_only_calls<T: Borrow<ToolCall>>(
     lookup_tool: &LookupOrderTool,
     policy_tool: &CheckRefundPolicyTool,
-    calls: &[ToolCall],
+    calls: &[T],
 ) -> Result<Vec<UserContent>, AgentError> {
-    let futures = calls.iter().map(|call| async move {
+    let futures = calls.iter().map(|entry| async move {
+        let call = entry.borrow();
         let name = call.function.name.as_str();
         let args_val = call.function.arguments_value();
         let payload = match name {

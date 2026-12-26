@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::money::Money;
+use crate::{error::DomainError, money::Money};
 
 use super::user::UserRole;
 
@@ -42,9 +42,30 @@ impl_str_enum!(RefundCaseStatus, "refund case status", {
 });
 
 impl RefundCaseStatus {
+    /// Status strings excluded from the rolling recent-refund risk count.
+    pub const EXCLUDED_FROM_RECENT_REFUND_COUNT_STRS: &'static [&'static str] =
+        &["AUTO_REJECTED", "HUMAN_REJECTED", "EXPIRED"];
+
+    /// Terminal status strings that accept no further workflow transitions.
+    pub const TERMINAL_STATUS_STRS: &'static [&'static str] = &[
+        "AUTO_REJECTED",
+        "HUMAN_REJECTED",
+        "REFUNDED",
+        "FAILED_MANUAL_REVIEW",
+        "EXPIRED",
+    ];
+
     /// Returns `true` if the case is currently awaiting or analyzing customer input.
     pub const fn is_awaiting_customer_input(self) -> bool {
         matches!(self, Self::Analyzing | Self::WaitingCustomerInfo)
+    }
+
+    /// Returns `true` if the case counts toward the customer's recent refund frequency check.
+    pub const fn counts_toward_recent_refunds(self) -> bool {
+        !matches!(
+            self,
+            Self::AutoRejected | Self::HumanRejected | Self::Expired
+        )
     }
 
     /// Returns `true` if this state is terminal and accepts no further transitions.
@@ -148,9 +169,37 @@ impl_str_enum!(ApprovalStatus, "approval status", {
 });
 
 impl ApprovalStatus {
+    /// Status strings representing open tasks awaiting a human decision.
+    pub const OPEN_STATUS_STRS: &'static [&'static str] = &["PENDING", "ESCALATED"];
+
     /// Returns `true` when the task is still open and awaiting a human decision.
     pub const fn is_open(self) -> bool {
         matches!(self, Self::Pending | Self::Escalated)
+    }
+
+    /// Rejects decisions on already-finalized approval tasks.
+    pub fn ensure_open(self, task_id: Uuid) -> Result<(), DomainError> {
+        if self.is_open() {
+            Ok(())
+        } else {
+            Err(DomainError::Conflict(format!(
+                "approval task {task_id} is already finalized with status {self}"
+            )))
+        }
+    }
+
+    /// Validates SLA escalation from `self`.
+    ///
+    /// Returns `Ok(true)` when transitioning `Pending -> Escalated`, `Ok(false)` when already
+    /// `Escalated` (idempotent no-op), or `Err(Conflict)` from any finalized status.
+    pub fn escalate(self, task_id: Uuid) -> Result<bool, DomainError> {
+        match self {
+            Self::Pending => Ok(true),
+            Self::Escalated => Ok(false),
+            other => Err(DomainError::Conflict(format!(
+                "approval task {task_id} cannot be escalated from status {other}"
+            ))),
+        }
     }
 }
 
@@ -194,6 +243,20 @@ pub struct RefundCase {
     pub version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl RefundCase {
+    /// Validates and returns the `(order_id, requested_amount)` required to manually settle a case
+    /// as refunded.
+    pub fn manual_refund_target(&self) -> Result<(Uuid, Money), DomainError> {
+        let amount = self.requested_amount.ok_or_else(|| {
+            DomainError::Validation("refund case has no requested amount to settle".to_owned())
+        })?;
+        let order_id = self.order_id.ok_or_else(|| {
+            DomainError::Validation("refund case is not linked to an order".to_owned())
+        })?;
+        Ok((order_id, amount))
+    }
 }
 
 /// Human-in-the-loop approval task associated with a refund case.

@@ -3,7 +3,7 @@
 mod production;
 mod subsystems;
 
-use std::{collections::HashSet, fmt::Display, net::SocketAddr};
+use std::{fmt::Display, net::SocketAddr};
 
 use secrecy::{ExposeSecret, SecretString};
 
@@ -58,29 +58,31 @@ pub(super) fn validate_rotated_secret_entries(
     min_len: usize,
     validate_kid: impl Fn(&str) -> Result<(), String>,
 ) -> Result<(), ConfigError> {
-    let mut seen_kids = HashSet::with_capacity(previous.len() + 1);
-    seen_kids.insert(primary_kid.trim());
-    for (kid, secret) in previous {
-        let trimmed_kid = kid.trim();
-        if let Err(reason) = validate_kid(trimmed_kid) {
-            return Err(ConfigError::InvalidValue {
-                key: prev_env_key,
-                reason,
-            });
-        }
-        if !seen_kids.insert(trimmed_kid) {
-            return Err(ConfigError::InvalidValue {
-                key: prev_env_key,
-                reason: format!("duplicate {kind_label} key id '{trimmed_kid}'"),
-            });
-        }
-        if secret.expose_secret().len() < min_len {
-            return Err(ConfigError::InsecureConfig {
-                key: prev_env_key,
-                reason: format!("secret for key '{trimmed_kid}' must be at least {min_len} bytes"),
-            });
-        }
-    }
+    crate::internal::normalize_rotated_keys(
+        primary_kid,
+        previous.iter().cloned(),
+        |trimmed_kid, secret| {
+            if let Err(reason) = validate_kid(trimmed_kid) {
+                return Err(ConfigError::InvalidValue {
+                    key: prev_env_key,
+                    reason,
+                });
+            }
+            if secret.expose_secret().len() < min_len {
+                return Err(ConfigError::InsecureConfig {
+                    key: prev_env_key,
+                    reason: format!(
+                        "secret for key '{trimmed_kid}' must be at least {min_len} bytes"
+                    ),
+                });
+            }
+            Ok(())
+        },
+        |dup| ConfigError::InvalidValue {
+            key: prev_env_key,
+            reason: format!("duplicate {kind_label} key id '{dup}'"),
+        },
+    )?;
     Ok(())
 }
 
@@ -229,19 +231,30 @@ impl AppConfig {
         if self.attachment_storage_provider != AttachmentStorageKind::S3 {
             return Ok(());
         }
-        self.validate_service_url(
-            "ATTACHMENT_S3_ENDPOINT",
-            self.attachment_s3_endpoint.as_deref(),
+        let endpoint = self
+            .attachment_s3_endpoint
+            .as_deref()
+            .ok_or(ConfigError::MissingEnv("ATTACHMENT_S3_ENDPOINT"))?;
+        let bucket = self
+            .attachment_s3_bucket
+            .as_deref()
+            .ok_or(ConfigError::MissingEnv("ATTACHMENT_S3_BUCKET"))?;
+        let access_key = self
+            .attachment_s3_access_key_id
+            .as_ref()
+            .ok_or(ConfigError::MissingEnv("ATTACHMENT_S3_ACCESS_KEY_ID"))?;
+        let secret_key = self
+            .attachment_s3_secret_access_key
+            .as_ref()
+            .ok_or(ConfigError::MissingEnv("ATTACHMENT_S3_SECRET_ACCESS_KEY"))?;
+        self.validate_service_url("ATTACHMENT_S3_ENDPOINT", Some(endpoint))?;
+        crate::storage::validate_s3_config_fields(
+            endpoint,
+            bucket,
+            &self.attachment_s3_region,
+            access_key,
+            secret_key,
         )?;
-        if self.attachment_s3_bucket.is_none() {
-            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_BUCKET"));
-        }
-        if self.attachment_s3_access_key_id.is_none() {
-            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_ACCESS_KEY_ID"));
-        }
-        if self.attachment_s3_secret_access_key.is_none() {
-            return Err(ConfigError::MissingEnv("ATTACHMENT_S3_SECRET_ACCESS_KEY"));
-        }
         Ok(())
     }
 

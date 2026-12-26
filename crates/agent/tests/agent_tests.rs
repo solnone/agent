@@ -588,3 +588,76 @@ async fn customer_order_inquiry_lists_own_orders_and_handles_empty_account() {
         other => panic!("expected NeedClarification for empty account, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn mock_agent_formats_usd_minor_units_and_handles_zero_remaining_balance() {
+    let h = setup_harness().await.unwrap();
+    let usd_order = h
+        .orders
+        .create(
+            "ORD-USD-1250",
+            "U-USD-USER",
+            Money::new(1_250, Currency::Usd).unwrap(),
+            OrderStatus::Delivered,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let missing_reason = h
+        .agent
+        .analyze(AgentAnalysisInput {
+            customer_line_id: "U-USD-USER".to_owned(),
+            trace_id: "trace-usd-1".to_owned(),
+            workflow_id: None,
+            history: Vec::new(),
+            latest_message: "我要退款 ORD-USD-1250".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    match missing_reason.decision {
+        RefundIntentDecision::NeedClarification { reply_text, .. } => {
+            assert!(
+                reply_text.contains("USD 12.50"),
+                "expected formatted USD 12.50 in reply, got: {reply_text}"
+            );
+            assert!(!reply_text.contains("USD 1250"));
+        }
+        other => panic!("expected NeedClarification, got {other:?}"),
+    }
+
+    h.orders
+        .apply_refund_locked(usd_order.id, Money::new(1_250, Currency::Usd).unwrap())
+        .await
+        .unwrap();
+
+    let fully_refunded = h
+        .agent
+        .analyze(AgentAnalysisInput {
+            customer_line_id: "U-USD-USER".to_owned(),
+            trace_id: "trace-usd-2".to_owned(),
+            workflow_id: None,
+            history: Vec::new(),
+            latest_message: "我要退款 ORD-USD-1250 商品有瑕疵".to_owned(),
+        })
+        .await
+        .unwrap();
+
+    match fully_refunded.decision {
+        RefundIntentDecision::ReadyForEvaluation {
+            order_no,
+            requested_minor,
+            customer_summary,
+            ..
+        } => {
+            assert_eq!(order_no, "ORD-USD-1250");
+            assert_eq!(requested_minor, None);
+            assert!(
+                customer_summary.contains("USD 0.00"),
+                "expected formatted USD 0.00 in summary, got: {customer_summary}"
+            );
+        }
+        other => panic!("expected ReadyForEvaluation with requested_minor: None, got {other:?}"),
+    }
+}

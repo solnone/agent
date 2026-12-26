@@ -106,7 +106,7 @@ pub async fn metrics(
         StatusCode::OK,
         [(
             header::CONTENT_TYPE,
-            "text/plain; version=0.0.4; charset=utf-8",
+            infrastructure::PROMETHEUS_CONTENT_TYPE,
         )],
         body,
     )

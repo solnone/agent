@@ -6,6 +6,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::error::DomainError;
+
 /// Application RBAC roles for human operators and internal services.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -73,6 +75,29 @@ pub struct User {
     pub mfa_last_used_step: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl User {
+    /// Validates that TOTP MFA enrollment may be started for this account.
+    pub fn ensure_can_start_mfa_enrollment(&self) -> Result<(), DomainError> {
+        if self.mfa_enabled {
+            return Err(DomainError::Conflict(
+                "MFA is already enabled for this account".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates that a previously enrolled pending TOTP secret may be activated.
+    pub fn ensure_can_enable_mfa(&self) -> Result<(), DomainError> {
+        self.ensure_can_start_mfa_enrollment()?;
+        if self.mfa_totp_secret_enc.is_none() {
+            return Err(DomainError::Conflict(
+                "MFA enrollment has not been started for this account".to_owned(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for User {

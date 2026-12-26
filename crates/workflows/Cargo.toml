@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 agent.workspace = true
 anyhow.workspace = true
+async-trait.workspace = true
 chrono.workspace = true
 domain.workspace = true
 futures.workspace = true

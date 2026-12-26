@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::AgentError;
 
 use super::{
-    ToolTraceRecorder, domain_to_tool_err, parse_tool_args_or_record, read_only_tool_annotations,
-    record_tool_call, serialize_tool_output,
+    ToolTraceRecorder, domain_to_tool_err, read_only_tool_annotations, record_tool_call,
+    run_checked_tool,
 };
 
 /// Arguments accepted by `check_refund_policy`.
@@ -71,39 +71,41 @@ impl CheckRefundPolicyTool {
         &self,
         args_val: serde_json::Value,
     ) -> Result<serde_json::Value, AgentError> {
-        let args: CheckRefundPolicyArgs =
-            match parse_tool_args_or_record(&self.trace, Self::NAME, args_val) {
-                Ok(parsed) => parsed,
-                Err(err_payload) => return Ok(err_payload),
-            };
-        let order_no = args.order_no.trim().to_owned();
-        match self.evaluate_preview(&order_no, args.requested_minor).await {
+        run_checked_tool(
+            &self.trace,
+            Self::NAME,
+            args_val,
+            |args: CheckRefundPolicyArgs| {
+                let order_no = args.order_no.trim().to_owned();
+                async move { self.evaluate_preview(&order_no, args.requested_minor).await }
+            },
+        )
+        .await
+    }
+
+    async fn evaluate_preview(
+        &self,
+        order_no: &str,
+        requested_minor: Option<i64>,
+    ) -> Result<PolicyPreviewOutput, DomainError> {
+        match self.evaluate_preview_inner(order_no, requested_minor).await {
             Ok((preview, args_summary)) => {
                 record_tool_call(&self.trace, Self::NAME, args_summary, true);
-                serialize_tool_output(Self::NAME, &preview)
-            }
-            Err(err @ DomainError::Infrastructure(_)) => {
-                record_tool_call(
-                    &self.trace,
-                    Self::NAME,
-                    serde_json::json!({ "order_no": order_no }),
-                    false,
-                );
-                Err(AgentError::Domain(err))
+                Ok(preview)
             }
             Err(err) => {
-                record_tool_call(
-                    &self.trace,
-                    Self::NAME,
-                    serde_json::json!({ "order_no": order_no, "error": err.to_string() }),
-                    false,
-                );
-                Ok(serde_json::json!({ "error": err.to_string() }))
+                let summary = if matches!(err, DomainError::Infrastructure(_)) {
+                    serde_json::json!({ "order_no": order_no })
+                } else {
+                    serde_json::json!({ "order_no": order_no, "error": err.to_string() })
+                };
+                record_tool_call(&self.trace, Self::NAME, summary, false);
+                Err(err)
             }
         }
     }
 
-    async fn evaluate_preview(
+    async fn evaluate_preview_inner(
         &self,
         order_no: &str,
         requested_minor: Option<i64>,
@@ -133,7 +135,11 @@ impl CheckRefundPolicyTool {
         let now = Utc::now();
         let recent_count = self
             .cases
-            .count_recent_by_customer(&self.customer_line_id, now - Duration::days(30), None)
+            .count_recent_by_customer(
+                &self.customer_line_id,
+                now - Duration::days(domain::FREQUENT_REFUND_LOOKBACK_DAYS),
+                None,
+            )
             .await?;
 
         let outcome =
@@ -200,20 +206,8 @@ impl Tool for CheckRefundPolicyTool {
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
         let order_no = args.order_no.trim().to_owned();
-        match self.evaluate_preview(&order_no, args.requested_minor).await {
-            Ok((preview, args_summary)) => {
-                record_tool_call(&self.trace, Self::NAME, args_summary, true);
-                Ok(preview)
-            }
-            Err(err) => {
-                record_tool_call(
-                    &self.trace,
-                    Self::NAME,
-                    serde_json::json!({ "order_no": order_no }),
-                    false,
-                );
-                Err(domain_to_tool_err(err))
-            }
-        }
+        self.evaluate_preview(&order_no, args.requested_minor)
+            .await
+            .map_err(domain_to_tool_err)
     }
 }

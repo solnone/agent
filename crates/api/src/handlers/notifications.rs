@@ -1,7 +1,5 @@
 //! Customer notification outbox inspection and manual retry endpoints.
 
-use std::str::FromStr;
-
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -18,15 +16,13 @@ use uuid::Uuid;
 use crate::{
     error::ApiError,
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, ORDER_READ_ROLES, append_audit_logged,
-        load_case, paginate_params,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT,
+        ORDER_READ_ROLES, append_audit_logged, load_case, paginate_params,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
 };
 
-const DEFAULT_NOTIFICATION_LIST_LIMIT: u64 = 100;
-const MAX_NOTIFICATION_LIST_LIMIT: u64 = 500;
 const MANUAL_RETRY_EXTRA_ATTEMPTS: i32 = 3;
 
 /// Query filters and pagination for `GET /api/v1/notifications`.
@@ -109,20 +105,17 @@ pub async fn list_notifications(
 ) -> Result<Json<Vec<NotificationOutboxDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let status = query
-        .status
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(NotificationStatus::from_str)
-        .transpose()
-        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let status = crate::handlers::common::parse_optional_from_str::<NotificationStatus>(
+        query.status.as_deref(),
+        "status",
+        &trace_id,
+    )?;
 
     let (limit, offset) = paginate_params(
         query.limit,
         query.offset,
-        DEFAULT_NOTIFICATION_LIST_LIMIT,
-        MAX_NOTIFICATION_LIST_LIMIT,
+        DEFAULT_LIST_LIMIT,
+        MAX_LIST_LIMIT,
     );
 
     let items = state
@@ -130,7 +123,8 @@ pub async fn list_notifications(
         .list_filtered(NotificationListFilter {
             status,
             case_id: query.case_id,
-            recipient_id: query.recipient_id,
+            recipient_id: crate::handlers::common::trim_non_empty(query.recipient_id.as_deref())
+                .map(str::to_owned),
             limit,
             offset,
         })

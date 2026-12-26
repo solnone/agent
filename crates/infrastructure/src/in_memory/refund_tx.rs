@@ -123,7 +123,7 @@ impl RefundTransactionRepository for InMemoryRefundTransactionRepository {
         }
         if let Some(reason) = failure_reason {
             tx.failure_reason = Some(reason);
-        } else if tx.status == RefundTxStatus::Succeeded {
+        } else if tx.status.clears_failure_reason() {
             tx.failure_reason = None;
         }
         if let Some(ts) = reconciled_at {

@@ -116,7 +116,12 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 let order = lock_order(&db_tx, cmd.order_id).await?;
                 let reserved = reserved_refund_minor(&db_tx, order.id, Some(tx.id)).await?;
                 order.ensure_refund_capacity(tx.amount, reserved)?;
-                update_case_status_in_tx(&db_tx, case, RefundCaseStatus::RefundExecuting).await?;
+                if case.status != RefundCaseStatus::RefundExecuting {
+                    let validated = case
+                        .status
+                        .transition_to(RefundCaseStatus::RefundExecuting)?;
+                    persist_case_status_in_tx(&db_tx, case, validated).await?;
+                }
             }
             tx
         } else {
@@ -159,7 +164,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
                 .status
                 .resolve_gateway_settlement(cmd.allow_failed_manual_review_resolution)?;
             let final_case =
-                persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
+                persist_case_status_if_changed_in_tx(&db_tx, domain_case, next_case_status).await?;
             let order = load_optional_order(&db_tx, final_case.order_id, false).await?;
             let outbox_notification = match cmd.outbox_notification {
                 Some(notif) => find_outbox_by_dedupe_in_tx(&db_tx, &notif.dedupe_key).await?,
@@ -193,7 +198,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         )
         .await?;
         let final_case =
-            persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
+            persist_case_status_if_changed_in_tx(&db_tx, domain_case, next_case_status).await?;
 
         let outbox_notification = self
             .finalize_tx_side_effects(&db_tx, cmd.outbox_notification, cmd.audit_entry)
@@ -229,7 +234,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let updated_tx = update_tx_in_tx(&db_tx, &domain_tx, next_tx_status, &cmd).await?;
         let updated_case =
-            update_case_status_in_tx(&db_tx, domain_case, cmd.next_case_status).await?;
+            persist_case_status_if_changed_in_tx(&db_tx, domain_case, cmd.next_case_status).await?;
 
         let outbox_notification = self
             .finalize_tx_side_effects(&db_tx, cmd.outbox_notification, cmd.audit_entry)
@@ -275,14 +280,7 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let updated_order = match cmd.resolution {
             ManualResolutionKind::MarkRefunded => {
-                let amount = domain_case.requested_amount.ok_or_else(|| {
-                    DomainError::Validation(
-                        "refund case has no requested amount to settle".to_owned(),
-                    )
-                })?;
-                let order_id = domain_case.order_id.ok_or_else(|| {
-                    DomainError::Validation("refund case is not linked to an order".to_owned())
-                })?;
+                let (order_id, amount) = domain_case.manual_refund_target()?;
                 let order = lock_order(&db_tx, order_id).await?;
                 order.ensure_refund_capacity(
                     amount,
@@ -403,10 +401,7 @@ async fn update_tx_in_tx(
     };
     if let Some(reason) = &cmd.failure_reason {
         active.failure_reason = Set(Some(reason.clone()));
-    } else if matches!(
-        next_status,
-        RefundTxStatus::Succeeded | RefundTxStatus::Pending
-    ) {
+    } else if next_status.clears_failure_reason() {
         active.failure_reason = Set(None);
     }
     if let Some(ts) = cmd.reconciled_at {
@@ -533,19 +528,7 @@ async fn persist_case_reservation_in_tx(
     refund_case_repo::model_to_domain(updated)
 }
 
-async fn update_case_status_in_tx(
-    db_tx: &DatabaseTransaction,
-    case: RefundCase,
-    next_status: RefundCaseStatus,
-) -> Result<RefundCase, DomainError> {
-    if case.status == next_status {
-        return Ok(case);
-    }
-    let validated_status = case.status.transition_to(next_status)?;
-    persist_case_status_in_tx(db_tx, case, validated_status).await
-}
-
-async fn persist_settlement_case_status_in_tx(
+async fn persist_case_status_if_changed_in_tx(
     db_tx: &DatabaseTransaction,
     case: RefundCase,
     next_status: RefundCaseStatus,

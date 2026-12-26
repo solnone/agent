@@ -923,3 +923,64 @@ async fn simulator_image_upload_strips_jpeg_exif_before_storage_and_audits() {
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].payload_json["metadata_stripped"], true);
 }
+
+#[tokio::test]
+async fn line_simulator_deduplicates_retry_without_consuming_rate_limit_quota() {
+    let mut ctx = AppState::in_memory_for_test(TEST_JWT_SECRET, TEST_LINE_SECRET, true).unwrap();
+    ctx.state.webhook_rate_limiter =
+        api::rate_limiters::CustomerWebhookRateLimiter::new(1, std::time::Duration::from_secs(60));
+    let router = build_router(ctx.state);
+
+    let (first_st, first_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-SIM-DEDUP",
+            "text": "我要退款",
+            "event_id": "evt-sim-dedup-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_st, StatusCode::OK);
+    assert_eq!(first_body["deduplicated"], false);
+
+    // Retrying the same event_id succeeds as deduplicated instead of burning the 1-event budget.
+    let (retry_st, retry_body, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-SIM-DEDUP",
+            "text": "我要退款",
+            "event_id": "evt-sim-dedup-1"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(retry_st, StatusCode::OK);
+    assert_eq!(retry_body["deduplicated"], true);
+    assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 1);
+
+    // A genuinely new event still hits the rate limit.
+    let (second_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/dev/line-simulator/send",
+        None,
+        &[],
+        Some(json!({
+            "customer_line_id": "U-SIM-DEDUP",
+            "text": "第二則訊息",
+            "event_id": "evt-sim-dedup-2"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_st, StatusCode::TOO_MANY_REQUESTS);
+}

@@ -120,6 +120,12 @@ impl RefundTxStatus {
         matches!(self, Self::Pending | Self::UnknownTimeout)
     }
 
+    /// Returns whether transitioning into `self` with `failure_reason: None` clears any previous
+    /// transient failure message (both on settlement and on retry back to `Pending`).
+    pub const fn clears_failure_reason(self) -> bool {
+        matches!(self, Self::Succeeded | Self::Pending)
+    }
+
     /// Returns `true` if transitioning from `self` to `target` is permitted.
     pub const fn can_transition_to(self, target: Self) -> bool {
         matches!(

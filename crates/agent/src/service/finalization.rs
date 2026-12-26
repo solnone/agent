@@ -7,8 +7,11 @@ use rig_core::completion::{
 use tracing::warn;
 
 use crate::{
-    guardrails::{SYSTEM_PREAMBLE, sanitize_agent_decision},
-    intent::{RefundIntentDecision, RefundIntentEnvelope},
+    guardrails::{
+        SAFE_FALLBACK_REPLY, SYSTEM_PREAMBLE, push_alternating_turn, sanitize_agent_decision,
+        turns_to_messages,
+    },
+    intent::{RefundIntentDecision, TurnRole},
 };
 
 const FINALIZE_PREAMBLE_SUFFIX: &str = "\n\nFINALIZATION MODE:\n- Do NOT invoke any tools.\n- Convert the conversation and summarized tool findings into ONLY a valid JSON object matching the provided schema.";
@@ -73,48 +76,25 @@ pub(super) fn build_finalization_messages(
     messages: &[Message],
     instruction: &str,
 ) -> (Vec<Message>, Message) {
-    let mut turns: Vec<(bool, String)> = Vec::new();
+    let mut turns: Vec<(TurnRole, String)> = Vec::new();
     for msg in messages {
-        let (is_user, text) = match msg {
-            Message::User { content } => (true, render_user_message_text(content)),
-            Message::Assistant(assistant) => {
-                (false, render_assistant_message_text(&assistant.content))
-            }
-            Message::System { content } => (true, content.clone()),
+        let (role, text) = match msg {
+            Message::User { content } => (TurnRole::Customer, render_user_message_text(content)),
+            Message::Assistant(assistant) => (
+                TurnRole::Assistant,
+                render_assistant_message_text(&assistant.content),
+            ),
+            Message::System { content } => (TurnRole::Customer, content.clone()),
         };
         if text.trim().is_empty() {
             continue;
         }
-        if turns.is_empty() && !is_user {
-            continue;
-        }
-        if let Some((last_is_user, last_text)) = turns.last_mut()
-            && *last_is_user == is_user
-        {
-            last_text.push('\n');
-            last_text.push_str(&text);
-        } else {
-            turns.push((is_user, text));
-        }
+        push_alternating_turn(&mut turns, role, text);
     }
 
-    if let Some((true, last_text)) = turns.last_mut() {
-        last_text.push('\n');
-        last_text.push_str(instruction);
-    } else {
-        turns.push((true, instruction.to_owned()));
-    }
+    push_alternating_turn(&mut turns, TurnRole::Customer, instruction.to_owned());
 
-    let mut plain_messages: Vec<Message> = turns
-        .into_iter()
-        .map(|(is_user, text)| {
-            if is_user {
-                Message::user(text)
-            } else {
-                Message::assistant(text)
-            }
-        })
-        .collect();
+    let mut plain_messages = turns_to_messages(turns);
     let prompt = plain_messages
         .pop()
         .unwrap_or_else(|| Message::user(instruction));
@@ -122,10 +102,7 @@ pub(super) fn build_finalization_messages(
 }
 
 fn parse_decision_slice(slice: &str) -> Option<RefundIntentDecision> {
-    if let Ok(env) = serde_json::from_str::<RefundIntentEnvelope>(slice) {
-        return Some(env.decision);
-    }
-    serde_json::from_str::<RefundIntentDecision>(slice).ok()
+    RefundIntentDecision::from_json_str(slice).ok()
 }
 
 pub(super) fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
@@ -180,6 +157,6 @@ pub(super) fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision 
     warn!("LLM returned non-JSON or invalid RefundIntentDecision; falling back to clarification");
     RefundIntentDecision::NeedClarification {
         missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-        reply_text: "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。".to_owned(),
+        reply_text: SAFE_FALLBACK_REPLY.to_owned(),
     }
 }

@@ -14,7 +14,8 @@ use sea_orm::{
 use sha2::{Digest, Sha256};
 use tokio::sync::OwnedMutexGuard;
 
-const DEFAULT_LOCK_TIMEOUT_MS: u64 = 5_000;
+use crate::config::{DEFAULT_SESSION_LOCK_TIMEOUT_MS, MIN_SESSION_LOCK_TIMEOUT_MS};
+
 const IN_MEMORY_LOCK_PRUNE_THRESHOLD: usize = 1_024;
 
 /// Derives a deterministic 64-bit `PostgreSQL` advisory lock key scoped to a customer's session routing.
@@ -40,14 +41,14 @@ impl PgCustomerSessionLock {
     pub const fn new(db: DatabaseConnection) -> Self {
         Self {
             db,
-            lock_timeout_ms: DEFAULT_LOCK_TIMEOUT_MS,
+            lock_timeout_ms: DEFAULT_SESSION_LOCK_TIMEOUT_MS,
         }
     }
 
     /// Overrides the per-acquisition `lock_timeout` in milliseconds (clamped to at least 100ms).
     #[must_use]
     pub fn with_lock_timeout_ms(mut self, lock_timeout_ms: u64) -> Self {
-        self.lock_timeout_ms = lock_timeout_ms.max(100);
+        self.lock_timeout_ms = lock_timeout_ms.max(MIN_SESSION_LOCK_TIMEOUT_MS);
         self
     }
 }

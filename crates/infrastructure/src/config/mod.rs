@@ -13,13 +13,13 @@ use domain::{RefundPolicyConfig, RefundWorkflowTimings};
 use secrecy::SecretString;
 
 use parse::{
-    env_non_empty, env_or_default, parse_app_env, parse_attachment_storage_provider,
-    parse_audit_monitor_config, parse_bool_env, parse_cors_origins, parse_db_pool_config,
-    parse_jwt_previous_secrets, parse_llm_provider, parse_llm_tuning, parse_log_file_config,
-    parse_log_format, parse_mfa_config, parse_notification_outbox_config,
-    parse_operational_endpoints, parse_otel_config, parse_payment_gateway_provider,
-    parse_refund_policy, parse_trusted_proxy_cidrs, parse_u16_env, parse_worker_metrics_bind_addr,
-    parse_workflow_timings,
+    env_non_empty, env_optional_secret, env_or_default, env_secret_or_default, parse_app_env,
+    parse_attachment_storage_provider, parse_audit_monitor_config, parse_bool_env,
+    parse_cors_origins, parse_db_pool_config, parse_keyed_secrets, parse_llm_provider,
+    parse_llm_tuning, parse_log_file_config, parse_log_format, parse_mfa_config,
+    parse_notification_outbox_config, parse_operational_endpoints, parse_otel_config,
+    parse_parsed_env, parse_payment_gateway_provider, parse_refund_policy,
+    parse_trusted_proxy_cidrs, parse_worker_metrics_bind_addr, parse_workflow_timings,
 };
 pub use types::{
     AppEnvironment, AttachmentStorageKind, AuditMonitorConfig, ConfigError,
@@ -29,16 +29,18 @@ pub use types::{
     DEFAULT_NOTIFICATION_OUTBOX_BATCH_SIZE, DEFAULT_NOTIFICATION_OUTBOX_LEASE_SECS,
     DEFAULT_NOTIFICATION_OUTBOX_MAX_ATTEMPTS, DEFAULT_NOTIFICATION_OUTBOX_MAX_BACKOFF_SECS,
     DEFAULT_NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS, DEFAULT_NOTIFICATION_OUTBOX_RETENTION_DAYS,
-    DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DatabasePoolConfig, LlmProviderKind, LogFileConfig,
-    LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS, MAX_LLM_MAX_HISTORY_TURNS,
-    MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS, MIN_LLM_CALL_TIMEOUT_SECS,
-    MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS, MIN_LLM_MAX_TURN_CHARS, MfaConfig,
-    NotificationOutboxConfig, OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind,
-    TrustedProxyCidr,
+    DEFAULT_ORPHAN_ATTACHMENT_RETENTION_DAYS, DEFAULT_SESSION_LOCK_TIMEOUT_MS, DatabasePoolConfig,
+    LlmProviderKind, LogFileConfig, LogFormat, LogRotation, MAX_LLM_CALL_TIMEOUT_SECS,
+    MAX_LLM_MAX_HISTORY_TURNS, MAX_LLM_MAX_TOKENS, MAX_LLM_MAX_TURN_CHARS,
+    MIN_LLM_CALL_TIMEOUT_SECS, MIN_LLM_MAX_HISTORY_TURNS, MIN_LLM_MAX_TOKENS,
+    MIN_LLM_MAX_TURN_CHARS, MIN_SESSION_LOCK_TIMEOUT_MS, MfaConfig, NotificationOutboxConfig,
+    OperationalEndpointsConfig, OtelConfig, PaymentGatewayKind, TrustedProxyCidr,
 };
 
 pub(super) const DEV_JWT_DEFAULT: &str = "dev-only-change-in-production-32bytes-min";
 pub(super) const DEV_LINE_SECRET_DEFAULT: &str = "dev-line-secret";
+pub(super) const DEV_DATABASE_URL_DEFAULT: &str =
+    "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent";
 
 /// Centralized configuration shared across API and Temporal Worker binaries.
 #[derive(Debug, Clone)]
@@ -114,17 +116,12 @@ impl AppConfig {
         let llm_tuning = parse_llm_tuning(&get)?;
         let config = Self {
             app_env,
-            database_url: SecretString::from(env_or_default(
-                &get,
-                "DATABASE_URL",
-                "postgres://refund_agent:refund_agent_dev@localhost:5432/refund_agent",
-            )),
+            database_url: env_secret_or_default(&get, "DATABASE_URL", DEV_DATABASE_URL_DEFAULT),
             run_migrations_on_startup: parse_bool_env(&get, "RUN_MIGRATIONS_ON_STARTUP", true)?,
             db_pool: parse_db_pool_config(&get)?,
             api_bind_addr: env_or_default(&get, "API_BIND_ADDR", "0.0.0.0:3000"),
             worker_metrics_bind_addr: parse_worker_metrics_bind_addr(&get),
-            metrics_bearer_token: env_non_empty(&get, "METRICS_BEARER_TOKEN")
-                .map(SecretString::from),
+            metrics_bearer_token: env_optional_secret(&get, "METRICS_BEARER_TOKEN"),
             temporal_enabled: parse_bool_env(
                 &get,
                 "TEMPORAL_ENABLED",
@@ -142,25 +139,21 @@ impl AppConfig {
                 "refund-workflow-queue",
             ),
             jwt_key_id: env_or_default(&get, "JWT_KEY_ID", crate::auth::DEFAULT_JWT_KEY_ID),
-            jwt_secret: SecretString::from(env_or_default(&get, "JWT_SECRET", DEV_JWT_DEFAULT)),
-            jwt_previous_secrets: parse_jwt_previous_secrets(&get)?,
+            jwt_secret: env_secret_or_default(&get, "JWT_SECRET", DEV_JWT_DEFAULT),
+            jwt_previous_secrets: parse_keyed_secrets(&get, "JWT_PREVIOUS_SECRETS")?,
             mfa: parse_mfa_config(&get)?,
-            line_channel_secret: SecretString::from(env_or_default(
+            line_channel_secret: env_secret_or_default(
                 &get,
                 "LINE_CHANNEL_SECRET",
                 DEV_LINE_SECRET_DEFAULT,
-            )),
-            line_channel_access_token: SecretString::from(env_or_default(
-                &get,
-                "LINE_CHANNEL_ACCESS_TOKEN",
-                "",
-            )),
+            ),
+            line_channel_access_token: env_secret_or_default(&get, "LINE_CHANNEL_ACCESS_TOKEN", ""),
             llm_provider: parse_llm_provider(&get)?,
-            openai_api_key: env_non_empty(&get, "OPENAI_API_KEY").map(SecretString::from),
+            openai_api_key: env_optional_secret(&get, "OPENAI_API_KEY"),
             openai_model: env_or_default(&get, "OPENAI_MODEL", "gpt-6-luna"),
-            gemini_api_key: env_non_empty(&get, "GEMINI_API_KEY").map(SecretString::from),
+            gemini_api_key: env_optional_secret(&get, "GEMINI_API_KEY"),
             gemini_model: env_or_default(&get, "GEMINI_MODEL", "gemini-3.5-flash-lite"),
-            sidrune_api_key: env_non_empty(&get, "SIDRUNE_API_KEY").map(SecretString::from),
+            sidrune_api_key: env_optional_secret(&get, "SIDRUNE_API_KEY"),
             sidrune_base_url: env_or_default(
                 &get,
                 "SIDRUNE_BASE_URL",
@@ -174,8 +167,7 @@ impl AppConfig {
             llm_fallback_provider: llm_tuning.fallback_provider,
             payment_gateway_provider: parse_payment_gateway_provider(&get)?,
             payment_gateway_base_url: env_non_empty(&get, "PAYMENT_GATEWAY_BASE_URL"),
-            payment_gateway_api_key: env_non_empty(&get, "PAYMENT_GATEWAY_API_KEY")
-                .map(SecretString::from),
+            payment_gateway_api_key: env_optional_secret(&get, "PAYMENT_GATEWAY_API_KEY"),
             attachment_storage_provider: parse_attachment_storage_provider(&get)?,
             attachment_storage_dir: env_or_default(
                 &get,
@@ -185,12 +177,18 @@ impl AppConfig {
             attachment_s3_endpoint: env_non_empty(&get, "ATTACHMENT_S3_ENDPOINT"),
             attachment_s3_bucket: env_non_empty(&get, "ATTACHMENT_S3_BUCKET"),
             attachment_s3_region: env_or_default(&get, "ATTACHMENT_S3_REGION", "auto"),
-            attachment_s3_access_key_id: env_non_empty(&get, "ATTACHMENT_S3_ACCESS_KEY_ID")
-                .map(SecretString::from),
-            attachment_s3_secret_access_key: env_non_empty(&get, "ATTACHMENT_S3_SECRET_ACCESS_KEY")
-                .map(SecretString::from),
-            audit_chain_shards: parse_u16_env(&get, "AUDIT_CHAIN_SHARDS", 1)?,
-            audit_hmac_key: env_non_empty(&get, "AUDIT_HMAC_KEY").map(SecretString::from),
+            attachment_s3_access_key_id: env_optional_secret(&get, "ATTACHMENT_S3_ACCESS_KEY_ID"),
+            attachment_s3_secret_access_key: env_optional_secret(
+                &get,
+                "ATTACHMENT_S3_SECRET_ACCESS_KEY",
+            ),
+            audit_chain_shards: parse_parsed_env(
+                &get,
+                "AUDIT_CHAIN_SHARDS",
+                1_u16,
+                "unsigned integer",
+            )?,
+            audit_hmac_key: env_optional_secret(&get, "AUDIT_HMAC_KEY"),
             audit_monitor: parse_audit_monitor_config(&get)?,
             enable_line_simulator: parse_bool_env(
                 &get,

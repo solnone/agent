@@ -104,6 +104,13 @@ impl StubReadinessProbe {
         Self::default()
     }
 
+    /// Creates a failing probe returning `Err(err)`.
+    pub fn failing(err: impl Into<String>) -> Self {
+        let probe = Self::default();
+        probe.set_error(Some(err.into()));
+        probe
+    }
+
     /// Sets or clears the synthetic error returned by [`ReadinessProbe::check`].
     pub fn set_error(&self, err: Option<String>) {
         if let Ok(mut guard) = self.error.lock() {

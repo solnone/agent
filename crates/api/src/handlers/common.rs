@@ -2,12 +2,17 @@
 
 use std::str::FromStr;
 
-use domain::{ActorType, Currency, DomainError, Money, NewAuditLog, Order, RefundCase, UserRole};
-use infrastructure::PasswordService;
+use domain::{
+    ActorType, Currency, DomainError, Money, NewAuditLog, Order, RefundCase, User, UserRole,
+};
+use infrastructure::{MAX_USER_PASSWORD_LEN, PasswordService, verify_totp_code};
 use secrecy::SecretString;
 use uuid::Uuid;
 
-use crate::{error::ApiError, state::AppState};
+use crate::{
+    error::{ApiError, ResultExt as _},
+    state::AppState,
+};
 
 pub const ADMIN_ONLY_ROLES: &[UserRole] = &[UserRole::Admin];
 
@@ -114,9 +119,114 @@ pub async fn append_audit_logged(state: &AppState, entry: NewAuditLog) {
     }
 }
 
+pub async fn audit_user_event(
+    state: &AppState,
+    trace_id: &str,
+    user_id: Uuid,
+    role: UserRole,
+    action: &'static str,
+    payload_json: serde_json::Value,
+) {
+    append_audit_logged(
+        state,
+        NewAuditLog {
+            trace_id: trace_id.to_owned(),
+            workflow_id: None,
+            entity_type: "user".to_owned(),
+            entity_id: user_id.to_string(),
+            actor_type: actor_type_for_role(role),
+            actor_id: user_id.to_string(),
+            action: action.to_owned(),
+            payload_json,
+        },
+    )
+    .await;
+}
+
+pub fn validate_password_max_len(password: &str, trace_id: &str) -> Result<(), ApiError> {
+    if password.chars().count() > MAX_USER_PASSWORD_LEN {
+        return Err(ApiError::bad_request(format!(
+            "password must not exceed {MAX_USER_PASSWORD_LEN} characters"
+        ))
+        .with_trace_id(trace_id));
+    }
+    Ok(())
+}
+
+pub fn decrypt_and_verify_user_totp(
+    state: &AppState,
+    user: &User,
+    code: &str,
+    trace_id: &str,
+) -> Result<Option<i64>, ApiError> {
+    let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
+        return Err(ApiError::from(DomainError::Infrastructure(
+            "MFA is enabled for this account but encrypted secret is missing".to_owned(),
+        ))
+        .with_trace_id(trace_id));
+    };
+    let secret = state.mfa_cipher.decrypt(encrypted).map_api_err(trace_id)?;
+    verify_totp_code(&secret, code, chrono::Utc::now().timestamp()).map_api_err(trace_id)
+}
+
+pub async fn verify_and_consume_user_totp(
+    state: &AppState,
+    user: &User,
+    code: &str,
+    trace_id: &str,
+) -> Result<bool, ApiError> {
+    let Some(step) = decrypt_and_verify_user_totp(state, user, code, trace_id)? else {
+        return Ok(false);
+    };
+    state
+        .users
+        .consume_mfa_step(user.id, step)
+        .await
+        .map_api_err(trace_id)
+}
+
+pub const DEFAULT_LIST_LIMIT: u64 = 100;
+pub const MAX_LIST_LIMIT: u64 = 500;
 pub const MAX_LIST_OFFSET: u64 = 100_000;
 
 pub const MAX_REVIEW_NOTE_CHARS: usize = 500;
+
+pub fn trim_non_empty(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn require_non_empty<'a>(
+    raw: &'a str,
+    field: &str,
+    trace_id: &str,
+) -> Result<&'a str, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(
+            ApiError::bad_request(format!("{field} must not be empty")).with_trace_id(trace_id)
+        );
+    }
+    Ok(trimmed)
+}
+
+pub fn parse_optional_from_str<T>(
+    raw: Option<&str>,
+    label: &str,
+    trace_id: &str,
+) -> Result<Option<T>, ApiError>
+where
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    trim_non_empty(raw)
+        .map(|s| {
+            T::from_str(s).map_err(|err| {
+                ApiError::bad_request(format!("invalid {label} '{s}': {err}"))
+                    .with_trace_id(trace_id)
+            })
+        })
+        .transpose()
+}
 
 /// Normalizes `(limit, offset)` query parameters with a consistent upper bound on `offset`
 /// to prevent PostgreSQL `BIGINT` overflow and unbounded offset scans.

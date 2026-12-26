@@ -110,7 +110,7 @@ pub async fn line_webhook(
                 )
                 .await?
                 {
-                    IngestedEvent::RateLimited => rate_limited += 1,
+                    IngestedEvent::RateLimited { .. } => rate_limited += 1,
                     IngestedEvent::Processed { .. } | IngestedEvent::Deduplicated { .. } => {}
                 }
                 continue;
@@ -144,7 +144,7 @@ pub async fn line_webhook(
             IngestedEvent::Deduplicated { .. } => {
                 deduplicated += 1;
             }
-            IngestedEvent::RateLimited => {
+            IngestedEvent::RateLimited { .. } => {
                 rate_limited += 1;
             }
         }
@@ -196,7 +196,7 @@ async fn dispatch_line_message_event(
                     message_id,
                     reply_token,
                     inline_content: None,
-                    apply_rate_limit: true,
+                    require_completion: true,
                 },
             )
             .await
@@ -255,7 +255,7 @@ pub(super) async fn ingest_line_text_event(
     customer_line_id: &str,
     text: &str,
     reply_token: Option<&str>,
-    apply_rate_limit: bool,
+    require_completion: bool,
 ) -> Result<IngestedEvent, ApiError> {
     let fingerprint = sha256_hex(format!("{event_id}:{customer_line_id}:{text}").as_bytes());
     run_webhook_idempotent(
@@ -263,26 +263,29 @@ pub(super) async fn ingest_line_text_event(
         trace_id,
         event_id,
         &fingerprint,
-        apply_rate_limit.then_some(customer_line_id),
-        apply_rate_limit,
+        Some(customer_line_id),
+        require_completion,
         || async {
-            let session_guard = state
-                .session_lock
-                .acquire(customer_line_id)
-                .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
-            let workflow_id =
-                crate::session_router::resolve_workflow_id(state, customer_line_id, text)
-                    .await
-                    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-
-            let dispatched_workflow_id = state
-                .workflow_dispatcher
-                .dispatch_line_message(&workflow_id, event_id, customer_line_id, text, reply_token)
-                .await
-                .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-            session_guard.release().await;
+            let dispatched_workflow_id = super::idempotency::with_customer_session_workflow(
+                state,
+                customer_line_id,
+                text,
+                trace_id,
+                |workflow_id| async move {
+                    state
+                        .workflow_dispatcher
+                        .dispatch_line_message(
+                            &workflow_id,
+                            event_id,
+                            customer_line_id,
+                            text,
+                            reply_token,
+                        )
+                        .await
+                        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))
+                },
+            )
+            .await?;
 
             append_audit_logged(
                 state,

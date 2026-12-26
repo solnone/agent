@@ -51,21 +51,16 @@ impl From<CaseAttachment> for CaseAttachmentDto {
     }
 }
 
-pub(crate) async fn collect_case_attachments(
+async fn collect_case_attachments(
     state: &AppState,
     case: &RefundCase,
     trace_id: &str,
 ) -> Result<Vec<CaseAttachment>, ApiError> {
-    let mut combined = state
-        .attachments
-        .list_by_case(case.id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
-    let wf_attachments = state
-        .attachments
-        .list_by_workflow(&case.workflow_id)
-        .await
-        .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
+    let (mut combined, wf_attachments) = tokio::try_join!(
+        state.attachments.list_by_case(case.id),
+        state.attachments.list_by_workflow(&case.workflow_id),
+    )
+    .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
     let mut seen: HashSet<Uuid> = combined.iter().map(|a| a.id).collect();
     let include_unlinked = !case.status.is_terminal();

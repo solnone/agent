@@ -37,10 +37,22 @@
     }
   }
 
-  async function sendSim() {
-    const btn = document.getElementById("sendSimBtn");
+  async function withBusy(btn, fn) {
+    if (window.__opsHelpers && typeof window.__opsHelpers.withButtonBusy === "function") {
+      return window.__opsHelpers.withButtonBusy(btn, fn);
+    }
+    if (btn && btn.disabled) return;
     if (btn) btn.disabled = true;
     try {
+      return await fn();
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function sendSim() {
+    const btn = document.getElementById("sendSimBtn");
+    await withBusy(btn, async () => {
       const customer_line_id = document.getElementById("simUser").value;
       const text = document.getElementById("simText").value;
       const { data } = await safeFetchJson("/dev/line-simulator/send", {
@@ -49,9 +61,7 @@
         body: JSON.stringify({ customer_line_id, text }),
       });
       writeOut(data);
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    });
   }
 
   async function sendSimImage() {
@@ -67,32 +77,31 @@
       return;
     }
     const btn = document.getElementById("sendSimImageBtn");
-    if (btn) btn.disabled = true;
-    try {
-      const customer_line_id = document.getElementById("simUser").value;
-      const dataUrl = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ""));
-        reader.onerror = () => reject(new Error("讀取圖片失敗"));
-        reader.readAsDataURL(file);
-      });
-      const commaIdx = dataUrl.indexOf(",");
-      const content_base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
-      const { data } = await safeFetchJson("/dev/line-simulator/send-image", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          customer_line_id,
-          content_type: file.type || "image/png",
-          content_base64,
-        }),
-      });
-      writeOut(data);
-    } catch (err) {
-      writeOut({ error: err instanceof Error ? err.message : String(err) });
-    } finally {
-      if (btn) btn.disabled = false;
-    }
+    await withBusy(btn, async () => {
+      try {
+        const customer_line_id = document.getElementById("simUser").value;
+        const dataUrl = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("讀取圖片失敗"));
+          reader.readAsDataURL(file);
+        });
+        const commaIdx = dataUrl.indexOf(",");
+        const content_base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+        const { data } = await safeFetchJson("/dev/line-simulator/send-image", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            customer_line_id,
+            content_type: file.type || "image/png",
+            content_base64,
+          }),
+        });
+        writeOut(data);
+      } catch (err) {
+        writeOut({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
   }
 
   document.addEventListener("DOMContentLoaded", () => {

@@ -389,3 +389,61 @@ async fn approval_decision_propagates_request_trace_id_to_workflow_dispatcher() 
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0].trace_id, "trace-human-approve-999");
 }
+
+#[tokio::test]
+async fn approvals_queue_excludes_unlinked_workflow_attachments_for_terminal_case() {
+    use domain::CaseAttachmentRepository as _;
+
+    let (ctx, router) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    let case = create_test_refund_case(&ctx, "CASE-TERM-ATT", "wf-shared-att", None, 4_000)
+        .await
+        .unwrap();
+    let case = ctx
+        .cases
+        .update_status_optimistic(case.id, case.version, RefundCaseStatus::Refunded, None)
+        .await
+        .unwrap();
+    assert!(case.status.is_terminal());
+
+    ctx.attachments
+        .create(domain::CreateCaseAttachment {
+            case_id: None,
+            workflow_id: "wf-shared-att".to_owned(),
+            customer_line_id: "U-DEMO-CUSTOMER".to_owned(),
+            line_message_id: "msg-unlinked-term".to_owned(),
+            content_type: "image/png".to_owned(),
+            size_bytes: 16,
+            sha256: "a".repeat(64),
+            storage_key: "evidence/U-DEMO-CUSTOMER/unlinked.png".to_owned(),
+        })
+        .await
+        .unwrap();
+    ctx.approvals
+        .create(
+            case.id,
+            UserRole::RefundReviewer,
+            Utc::now() + Duration::hours(1),
+        )
+        .await
+        .unwrap();
+
+    let (status, body, _) = send_json(
+        &router,
+        Method::GET,
+        "/api/v1/approvals",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK);
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["attachment_count"], 0);
+}

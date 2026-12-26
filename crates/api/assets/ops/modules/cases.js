@@ -9,21 +9,18 @@ import {
   withButtonBusy,
 } from "./api.js";
 import { closeCaseDetail } from "./case_detail.js";
+import { initModalDialog } from "./dialog.js";
 import {
   bindPagerControls,
-  buildPageParams,
   createPagerState,
+  loadPaginatedTable,
   resetPager,
-  slicePageResult,
-  updatePagerControls,
 } from "./pagination.js";
 import {
   canReadApprovals,
   canResolveManualCases,
   getCurrentUserRole,
   getJwtToken,
-  isCurrentCasesSeq,
-  nextCasesSeq,
 } from "./state.js";
 
 const casesPager = createPagerState();
@@ -39,55 +36,46 @@ export function onCaseStatusFilterChange() {
   loadCases();
 }
 
-export function resetCasesPager() {
+export function resetCasesView() {
   resetPager("cases", casesPager);
+  const tbody = document.getElementById("manualReviewRows");
+  if (tbody) {
+    tbody.innerHTML = '<tr><td colspan="5" class="muted">請先登入後查詢案件</td></tr>';
+  }
 }
 
 export async function loadCases() {
-  const tbody = document.getElementById("manualReviewRows");
-  const currentUserRole = getCurrentUserRole();
-  if (!tbody || !getJwtToken() || !canReadApprovals(currentUserRole)) return;
-  const seq = nextCasesSeq();
   const filterVal = document.getElementById("caseStatusFilter")?.value || "FAILED_MANUAL_REVIEW";
-  const { fetchLimit, offset } = buildPageParams(casesPager);
-  const params = new URLSearchParams();
-  if (filterVal && filterVal !== "ALL") {
-    params.set("status", filterVal);
-  }
-  params.set("limit", String(fetchLimit));
-  params.set("offset", String(offset));
-
-  const { ok, data } = await fetchJson(`/api/v1/cases?${params.toString()}`, {
-    headers: authHeaders(),
-  });
-  if (!isCurrentCasesSeq(seq)) return;
-  if (!ok || !Array.isArray(data)) {
-    out(data);
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">載入案件失敗</td></tr>';
-    updatePagerControls("cases", casesPager, 0);
-    return;
-  }
-  const { rows } = slicePageResult(data, casesPager);
-  if (rows.length === 0 && casesPager.page > 0) {
-    casesPager.page -= 1;
-    await loadCases();
-    return;
-  }
-  updatePagerControls("cases", casesPager, rows.length);
-  if (rows.length === 0) {
-    tbody.innerHTML = '<tr><td colspan="5" class="muted">目前無符合條件的案件</td></tr>';
-    return;
-  }
-  const showResolve = canResolveManualCases(currentUserRole);
-  tbody.innerHTML = rows
-    .map((c) => {
-      const caseId = escapeHtml(c.id);
-      const canAct = showResolve && c.status === "FAILED_MANUAL_REVIEW";
-      const resolveButtons = canAct
-        ? `<button type="button" class="approve" data-action="manual-resolve" data-case-id="${caseId}" data-resolution="MARK_REFUNDED">人工標記已退</button>
+  await loadPaginatedTable({
+    tbodyId: "manualReviewRows",
+    colspan: 5,
+    prefix: "cases",
+    pager: casesPager,
+    seqChannel: "cases",
+    canLoad: canReadApprovals,
+    buildUrl: ({ fetchLimit, offset }) => {
+      const params = new URLSearchParams();
+      if (filterVal && filterVal !== "ALL") {
+        params.set("status", filterVal);
+      }
+      params.set("limit", String(fetchLimit));
+      params.set("offset", String(offset));
+      return `/api/v1/cases?${params.toString()}`;
+    },
+    errorText: "載入案件失敗",
+    emptyText: "目前無符合條件的案件",
+    renderRows: ({ tbody, rows, role }) => {
+      if (rows.length === 0) return;
+      const showResolve = canResolveManualCases(role);
+      tbody.innerHTML = rows
+        .map((c) => {
+          const caseId = escapeHtml(c.id);
+          const canAct = showResolve && c.status === "FAILED_MANUAL_REVIEW";
+          const resolveButtons = canAct
+            ? `<button type="button" class="approve" data-action="manual-resolve" data-case-id="${caseId}" data-resolution="MARK_REFUNDED">人工標記已退</button>
            <button type="button" class="reject" data-action="manual-resolve" data-case-id="${caseId}" data-resolution="CLOSE_REJECTED">駁回結案</button>`
-        : "";
-      return `
+            : "";
+          return `
       <tr>
         <td>
           <div><strong>${escapeHtml(c.case_no)}</strong></div>
@@ -107,8 +95,10 @@ export async function loadCases() {
           ${resolveButtons}
         </td>
       </tr>`;
-    })
-    .join("");
+        })
+        .join("");
+    },
+  });
 }
 
 function getManualDialogEls() {
@@ -143,12 +133,14 @@ export function initManualResolveDialog() {
   if (!dialog || !form || !refInput || !noteInput) return;
   manualDialogInitialized = true;
 
-  cancelBtn?.addEventListener("click", () => dialog.close("cancel"));
-  dialog.addEventListener("close", () => {
-    pendingManualResolve = null;
-    refInput.value = "";
-    noteInput.value = "";
-    if (errorEl) errorEl.textContent = "";
+  initModalDialog(dialog, {
+    cancelBtn,
+    onClose: () => {
+      pendingManualResolve = null;
+      refInput.value = "";
+      noteInput.value = "";
+      if (errorEl) errorEl.textContent = "";
+    },
   });
 
   form.addEventListener("submit", async (event) => {

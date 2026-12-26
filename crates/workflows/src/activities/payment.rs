@@ -15,7 +15,7 @@ use crate::types::{
     ReconcileRefundActivityInput, ReconcileRefundActivityOutput,
 };
 
-use super::{RefundActivities, errors::map_refund_execution_error};
+use super::{RefundActivities, WORKFLOW_ACTOR_ID, errors::map_refund_execution_error};
 
 fn build_executor(act: &RefundActivities) -> RefundExecutionService {
     RefundExecutionService::new(
@@ -42,7 +42,7 @@ pub(super) async fn run_execute_refund_payment(
             reason: input.reason.clone(),
             provider_idempotency_key: Some(input.provider_idempotency_key.clone()),
             actor_type: ActorType::Workflow,
-            actor_id: "temporal-refund-worker".to_owned(),
+            actor_id: WORKFLOW_ACTOR_ID.to_owned(),
         })
         .await
         .map_err(map_refund_execution_error)?;
@@ -81,7 +81,7 @@ pub(super) async fn run_reconcile_refund_payment(
             expected_case_id: Some(input.case_id),
             order_no: Some(input.order_no.clone()),
             actor_type: ActorType::Workflow,
-            actor_id: "temporal-refund-worker".to_owned(),
+            actor_id: WORKFLOW_ACTOR_ID.to_owned(),
             fail_on_not_found: input.fail_on_not_found,
         })
         .await
@@ -100,7 +100,7 @@ pub(super) async fn run_reconcile_case_payment_on_exhaustion(
             case_id: input.case_id,
             order_no: Some(input.order_no.clone()),
             actor_type: ActorType::Workflow,
-            actor_id: "temporal-refund-worker".to_owned(),
+            actor_id: WORKFLOW_ACTOR_ID.to_owned(),
             fail_on_not_found: true,
         })
         .await

@@ -19,6 +19,25 @@ pub struct UpdateUserCommand {
     pub mfa_reset: bool,
 }
 
+impl UpdateUserCommand {
+    /// Returns `true` when applying `self` demotes or deactivates a currently active admin.
+    pub fn removes_active_admin(&self, current: &User) -> bool {
+        let next_role = self.role.unwrap_or(current.role);
+        let next_active = self.is_active.unwrap_or(current.is_active);
+        current.role == UserRole::Admin
+            && current.is_active
+            && (next_role != UserRole::Admin || !next_active)
+    }
+
+    /// Returns `true` when applying `self` must increment `token_version` to revoke live JWTs.
+    pub fn should_bump_token_version(&self, current: &User) -> bool {
+        self.password_hash.is_some()
+            || self.mfa_reset
+            || (current.is_active && self.is_active == Some(false))
+            || self.role.is_some_and(|role| role != current.role)
+    }
+}
+
 /// Persistence port for internal user accounts.
 #[async_trait]
 pub trait UserRepository: Send + Sync {

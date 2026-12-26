@@ -240,18 +240,15 @@ fn decision_checked_fields(decision: &RefundIntentDecision) -> Vec<(&'static str
 
 fn score_case_output(case: &EvalCase, output: &AgentAnalysisOutput) -> EvalCaseResult {
     let mut failures = Vec::new();
-    let (actual_kind, actual_order, actual_minor) = match &output.decision {
-        RefundIntentDecision::NeedClarification { .. } => ("NeedClarification", None, None),
+    let actual_kind = output.decision.kind_str();
+    let (actual_order, actual_minor) = match &output.decision {
         RefundIntentDecision::ReadyForEvaluation {
             order_no,
             requested_minor,
             ..
-        } => (
-            "ReadyForEvaluation",
-            Some(order_no.as_str()),
-            *requested_minor,
-        ),
-        RefundIntentDecision::OutOfScope { .. } => ("OutOfScope", None, None),
+        } => (Some(order_no.as_str()), *requested_minor),
+        RefundIntentDecision::NeedClarification { .. }
+        | RefundIntentDecision::OutOfScope { .. } => (None, None),
     };
     let checked_fields = decision_checked_fields(&output.decision);
 
