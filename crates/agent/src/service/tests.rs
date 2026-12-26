@@ -21,7 +21,7 @@ use super::finalization::{
     FINALIZE_INSTRUCTION, build_finalization_messages, parse_decision_or_clarify,
     try_parse_decision,
 };
-use super::rig_agent::{format_timeout, is_slow_call};
+use super::rig_agent::{MAX_TOOL_TURNS, format_timeout, is_slow_call};
 use super::tool_loop::{execute_read_only_calls, execute_turn_tool_calls};
 use super::usage::{LlmUsageAccumulator, LlmUsageSummary, record_call_usage_metrics};
 use super::*;
@@ -1551,6 +1551,99 @@ async fn finalization_preserves_security_preamble_and_alternates_roles_after_too
         assert_ne!(pair[0], pair[1], "adjacent roles must alternate: {roles:?}");
     }
     assert_eq!(roles.last().copied(), Some("user"));
+}
+
+fn tool_exhaustion_call_responses() -> Vec<(u16, String)> {
+    (0..MAX_TOOL_TURNS)
+        .map(|i| {
+            (
+                200,
+                openai_tool_call_response(
+                    &format!("call-{i}"),
+                    LookupOrderTool::NAME,
+                    r#"{"order_no":null}"#,
+                    r#"{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}"#,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn spawn_exhaustion_agent(addr: std::net::SocketAddr, model: &str) -> RigRefundAgent {
+    RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-fin"),
+        &format!("http://{addr}/v1"),
+        model,
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5))
+}
+
+#[tokio::test]
+async fn tool_loop_exhaustion_finalization_auth_error_is_not_downgraded() {
+    let mut responses = tool_exhaustion_call_responses();
+    responses.push((
+        401,
+        r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}"#
+            .to_owned(),
+    ));
+    let (addr, server_task) = spawn_capturing_mock_server(responses).await;
+    let agent = spawn_exhaustion_agent(addr, "fin-model");
+
+    let err = agent.analyze(sample_input()).await.unwrap_err();
+    assert_eq!(server_task.await.unwrap().len(), 5);
+    assert!(matches!(
+        err,
+        AgentError::Authentication {
+            provider: "sidrune",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn tool_loop_exhaustion_finalization_model_not_found_is_not_downgraded() {
+    let mut responses = tool_exhaustion_call_responses();
+    responses.push((
+        404,
+        r#"{"error":{"message":"The model `retired-model` does not exist","type":"invalid_request_error","code":"model_not_found"}}"#
+            .to_owned(),
+    ));
+    let (addr, server_task) = spawn_capturing_mock_server(responses).await;
+    let agent = spawn_exhaustion_agent(addr, "retired-model");
+
+    let err = agent.analyze(sample_input()).await.unwrap_err();
+    assert_eq!(server_task.await.unwrap().len(), 5);
+    match err {
+        AgentError::ModelNotFound {
+            provider, model, ..
+        } => {
+            assert_eq!(provider, "sidrune");
+            assert_eq!(model, "retired-model");
+        }
+        other => panic!("expected AgentError::ModelNotFound, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn tool_loop_exhaustion_finalization_transient_error_still_falls_back_to_clarification() {
+    let mut responses = tool_exhaustion_call_responses();
+    responses.push((
+        500,
+        r#"{"error":{"message":"upstream temporarily unavailable"}}"#.to_owned(),
+    ));
+    let (addr, server_task) = spawn_capturing_mock_server(responses).await;
+    let agent = spawn_exhaustion_agent(addr, "fin-model");
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    assert_eq!(server_task.await.unwrap().len(), 5);
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { .. }
+    ));
 }
 
 #[tokio::test]

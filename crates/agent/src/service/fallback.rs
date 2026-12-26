@@ -286,7 +286,7 @@ impl RefundAgent for FallbackRefundAgent {
                 self.record_primary_success();
                 Ok(output)
             }
-            Err(err @ (AgentError::ModelNotFound { .. } | AgentError::Authentication { .. })) => {
+            Err(err) if err.is_fatal_provider_error() => {
                 let cooldown = self.model_not_found_cooldown;
                 let tripped = self.trip_circuit_immediately(cooldown);
                 let (stage, reason) = if matches!(err, AgentError::Authentication { .. }) {

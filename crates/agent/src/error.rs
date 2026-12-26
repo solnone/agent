@@ -41,3 +41,13 @@ pub enum AgentError {
     #[error(transparent)]
     Domain(#[from] DomainError),
 }
+
+impl AgentError {
+    /// Credential or model configuration failures that must not be masked by a fallback reply.
+    pub fn is_fatal_provider_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Authentication { .. } | Self::ModelNotFound { .. }
+        )
+    }
+}

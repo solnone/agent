@@ -46,7 +46,7 @@ use super::{
     },
 };
 
-const MAX_TOOL_TURNS: usize = 4;
+pub(super) const MAX_TOOL_TURNS: usize = 4;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
 
 static REFUND_INTENT_ENVELOPE_SCHEMA: LazyLock<schemars::Schema> =
@@ -510,7 +510,7 @@ impl RigRefundAgent {
         deadline: Instant,
         on_progress: Option<&AgentProgressCallback>,
         usage: &mut LlmUsageAccumulator,
-    ) -> RefundIntentDecision {
+    ) -> Result<RefundIntentDecision, AgentError> {
         if deadline > Instant::now() {
             match self
                 .finalize_structured_decision(
@@ -522,7 +522,8 @@ impl RigRefundAgent {
                 )
                 .await
             {
-                Ok(decision) => return decision,
+                Ok(decision) => return Ok(decision),
+                Err(err) if err.is_fatal_provider_error() => return Err(err),
                 Err(err) => {
                     warn!(
                         provider = self.meta.provider,
@@ -545,10 +546,10 @@ impl RigRefundAgent {
             "provider" => self.meta.provider
         )
         .increment(1);
-        RefundIntentDecision::NeedClarification {
+        Ok(RefundIntentDecision::NeedClarification {
             missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
             reply_text: "請提供您的訂單編號與退款原因，我們將盡快為您協助處理。".to_owned(),
-        }
+        })
     }
 
     async fn run_tool_loop(
@@ -620,7 +621,7 @@ impl RigRefundAgent {
 
         let decision = self
             .handle_tool_loop_exhaustion(messages, deadline, on_progress, &mut usage)
-            .await;
+            .await?;
         Ok((decision, usage.finish()))
     }
 }
