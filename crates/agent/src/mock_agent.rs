@@ -11,7 +11,7 @@ use rig_core::tool::{Tool, ToolContext};
 
 use crate::{
     error::AgentError,
-    guardrails::detect_prompt_injection,
+    guardrails::{detect_prompt_injection, sanitize_agent_decision},
     intent::{AgentAnalysisInput, AgentAnalysisOutput, RefundIntentDecision, TurnRole},
     service::{
         AnalysisAuditContext, InjectionDisposition, RefundAgent, build_read_only_tools,
@@ -107,7 +107,9 @@ impl RefundAgent for MockRefundAgent {
             &self.policy,
         );
 
-        let decision = run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?;
+        let decision = sanitize_agent_decision(
+            run_mock_reasoning(&lookup_tool, &policy_tool, &input, &combined).await?,
+        );
 
         Ok(finalize_analysis(audit_ctx, decision, &trace, history_flagged, None).await)
     }

@@ -13,7 +13,9 @@ use crate::{
     intent::{AgentAnalysisInput, AgentAnalysisOutput, AgentProgressCallback},
 };
 
-use super::{RefundAgent, report_progress};
+use super::{
+    MAX_TOTAL_ANALYSIS_BUDGET_SECS, PRIMARY_FAILOVER_BUDGET_SECS, RefundAgent, report_progress,
+};
 
 const DEFAULT_FAILOVER_BREAKER_THRESHOLD: u32 = 3;
 const DEFAULT_FAILOVER_BREAKER_COOLDOWN: Duration = Duration::from_secs(60);
@@ -77,6 +79,8 @@ pub struct FallbackRefundAgent {
     breaker_threshold: u32,
     breaker_cooldown: Duration,
     model_not_found_cooldown: Duration,
+    total_budget: Duration,
+    primary_budget: Duration,
     breaker: Mutex<CircuitBreakerState>,
 }
 
@@ -96,8 +100,19 @@ impl FallbackRefundAgent {
             breaker_threshold: DEFAULT_FAILOVER_BREAKER_THRESHOLD,
             breaker_cooldown: DEFAULT_FAILOVER_BREAKER_COOLDOWN,
             model_not_found_cooldown: DEFAULT_MODEL_NOT_FOUND_COOLDOWN,
+            total_budget: Duration::from_secs(MAX_TOTAL_ANALYSIS_BUDGET_SECS),
+            primary_budget: Duration::from_secs(PRIMARY_FAILOVER_BUDGET_SECS),
             breaker: Mutex::new(CircuitBreakerState::default()),
         }
+    }
+
+    /// Overrides the shared end-to-end analysis budget and primary-attempt cap before failover.
+    #[must_use]
+    pub fn with_budgets(mut self, total_budget: Duration, primary_budget: Duration) -> Self {
+        let total = total_budget.max(Duration::from_millis(1));
+        self.total_budget = total;
+        self.primary_budget = primary_budget.max(Duration::from_millis(1)).min(total);
+        self
     }
 
     /// Overrides the consecutive provider-failure threshold and transient bypass cooldown duration.
@@ -203,6 +218,7 @@ impl FallbackRefundAgent {
         input: AgentAnalysisInput,
         on_progress: Option<AgentProgressCallback>,
         progress_stage: &str,
+        overall_deadline: Instant,
     ) -> Result<AgentAnalysisOutput, AgentError> {
         metrics::counter!(
             "llm_provider_failover_total",
@@ -212,7 +228,7 @@ impl FallbackRefundAgent {
         .increment(1);
         report_progress(on_progress.as_ref(), progress_stage, 0);
         self.fallback
-            .analyze_with_progress(input, on_progress)
+            .analyze_with_deadline(input, on_progress, Some(overall_deadline))
             .await
     }
 }
@@ -220,7 +236,7 @@ impl FallbackRefundAgent {
 #[async_trait]
 impl RefundAgent for FallbackRefundAgent {
     async fn analyze(&self, input: AgentAnalysisInput) -> Result<AgentAnalysisOutput, AgentError> {
-        self.analyze_with_progress(input, None).await
+        self.analyze_with_deadline(input, None, None).await
     }
 
     async fn analyze_with_progress(
@@ -228,6 +244,19 @@ impl RefundAgent for FallbackRefundAgent {
         input: AgentAnalysisInput,
         on_progress: Option<AgentProgressCallback>,
     ) -> Result<AgentAnalysisOutput, AgentError> {
+        self.analyze_with_deadline(input, on_progress, None).await
+    }
+
+    async fn analyze_with_deadline(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+        deadline: Option<Instant>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        let now = Instant::now();
+        let own_deadline = now + self.total_budget;
+        let overall_deadline = deadline.map_or(own_deadline, |d| d.min(own_deadline));
+
         let mut probe_guard = match self.try_acquire_primary() {
             PermitOutcome::Allow(guard) => guard,
             PermitOutcome::Bypass => {
@@ -245,14 +274,15 @@ impl RefundAgent for FallbackRefundAgent {
                 report_progress(on_progress.as_ref(), "fallback provider (circuit open)", 0);
                 return self
                     .fallback
-                    .analyze_with_progress(input, on_progress)
+                    .analyze_with_deadline(input, on_progress, Some(overall_deadline))
                     .await;
             }
         };
 
+        let primary_deadline = (now + self.primary_budget).min(overall_deadline);
         let result = self
             .primary
-            .analyze_with_progress(input.clone(), on_progress.clone())
+            .analyze_with_deadline(input.clone(), on_progress.clone(), Some(primary_deadline))
             .await;
 
         if let Some(guard) = probe_guard.as_mut() {
@@ -291,7 +321,8 @@ impl RefundAgent for FallbackRefundAgent {
                     "primary" => self.primary_name
                 )
                 .increment(1);
-                self.failover_to_fallback(input, on_progress, stage).await
+                self.failover_to_fallback(input, on_progress, stage, overall_deadline)
+                    .await
             }
             Err(AgentError::Provider(err_msg)) => {
                 if self.record_primary_provider_failure() {
@@ -313,7 +344,7 @@ impl RefundAgent for FallbackRefundAgent {
                     error = %err_msg,
                     "primary LLM provider failed; failing over to fallback provider"
                 );
-                self.failover_to_fallback(input, on_progress, "fallback provider")
+                self.failover_to_fallback(input, on_progress, "fallback provider", overall_deadline)
                     .await
             }
             Err(other) => {

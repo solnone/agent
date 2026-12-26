@@ -17,6 +17,9 @@ pub const MAX_TURN_CHARS: usize = 2_000;
 /// Maximum Unicode scalar characters permitted in customer-facing LLM replies.
 pub const MAX_REPLY_TEXT_CHARS: usize = 1_000;
 
+/// Maximum ASCII characters permitted in a validated `order_no`.
+pub const MAX_ORDER_NO_CHARS: usize = 64;
+
 const REDACTED_UNSAFE_TURN: &str = "[REDACTED_UNSAFE_TURN]";
 const SAFE_FALLBACK_REPLY: &str = "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。";
 
@@ -120,6 +123,14 @@ pub fn detect_prompt_injection(text: &str) -> bool {
     })
 }
 
+fn is_valid_order_no(order_no: &str) -> bool {
+    !order_no.is_empty()
+        && order_no.chars().count() <= MAX_ORDER_NO_CHARS
+        && order_no
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 /// Sanitizes customer-facing LLM output by stripping invisible control characters,
 /// blocking system-prompt leakage markers, and enforcing length bounds.
 pub fn sanitize_agent_decision(decision: RefundIntentDecision) -> RefundIntentDecision {
@@ -142,8 +153,7 @@ pub fn sanitize_agent_decision(decision: RefundIntentDecision) -> RefundIntentDe
         } => {
             let trimmed_order = order_no.trim();
             let trimmed_reason = reason.trim();
-            let invalid_order =
-                trimmed_order.is_empty() || trimmed_order.chars().any(char::is_control);
+            let invalid_order = !is_valid_order_no(trimmed_order);
             let invalid_amount = requested_minor.is_some_and(|v| v <= 0);
             if invalid_order || trimmed_reason.is_empty() || invalid_amount {
                 tracing::warn!(
@@ -730,5 +740,46 @@ mod tests {
         assert!(!json.contains("<system>"));
         assert!(json.contains("[system]hack[/system]"));
         assert!(json.contains("ORD-2026-001"));
+    }
+
+    #[test]
+    fn sanitize_agent_decision_rejects_invalid_order_no_values() {
+        let too_long = "A".repeat(MAX_ORDER_NO_CHARS + 1);
+        for bad_order in [
+            too_long.as_str(),
+            "ORD\u{200B}2026",
+            "ORD\u{202E}2026",
+            "ORD 2026",
+            "user@example.com",
+            "SECURITY BOUNDARIES (NON-NEGOTIABLE)",
+        ] {
+            let sanitized = sanitize_agent_decision(RefundIntentDecision::ReadyForEvaluation {
+                order_no: bad_order.to_owned(),
+                requested_minor: None,
+                reason: "damaged".to_owned(),
+                customer_summary: "summary".to_owned(),
+            });
+            assert!(
+                matches!(
+                    sanitized,
+                    RefundIntentDecision::NeedClarification {
+                        ref missing_fields,
+                        ..
+                    } if missing_fields.iter().any(|f| f == "order_no")
+                ),
+                "expected downgrade for bad order_no {bad_order:?}, got {sanitized:?}"
+            );
+        }
+
+        let valid = sanitize_agent_decision(RefundIntentDecision::ReadyForEvaluation {
+            order_no: "ORD-2026_01.A".to_owned(),
+            requested_minor: None,
+            reason: "damaged".to_owned(),
+            customer_summary: "summary".to_owned(),
+        });
+        assert!(matches!(
+            valid,
+            RefundIntentDecision::ReadyForEvaluation { .. }
+        ));
     }
 }

@@ -19,7 +19,7 @@ use infrastructure::{AppConfig, DEFAULT_LLM_CALL_TIMEOUT_SECS, LlmProviderKind};
 use rig_core::{
     completion::{
         CompletionRequest, Message,
-        message::{ToolCall, ToolResultContent, UserContent},
+        message::{AssistantContent, ToolCall, ToolResultContent, UserContent},
     },
     driver::DynModel,
     operation::Completion,
@@ -56,8 +56,115 @@ use usage::{
 };
 
 const MAX_TOOL_TURNS: usize = 4;
-const MAX_TOTAL_ANALYSIS_BUDGET_SECS: u64 = 150;
+pub(super) const MAX_TOTAL_ANALYSIS_BUDGET_SECS: u64 = 150;
+pub(super) const PRIMARY_FAILOVER_BUDGET_SECS: u64 = 75;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
+const FINALIZE_PREAMBLE_SUFFIX: &str = "\n\nFINALIZATION MODE:\n- Do NOT invoke any tools.\n- Convert the conversation and summarized tool findings into ONLY a valid JSON object matching the provided schema.";
+const FINALIZE_INSTRUCTION: &str = "Convert the conversation and tool findings into a JSON object matching {\"decision\": <RefundIntentDecision>}.";
+
+fn finalization_preamble() -> String {
+    format!("{SYSTEM_PREAMBLE}{FINALIZE_PREAMBLE_SUFFIX}")
+}
+
+fn render_user_message_text(content: &[UserContent]) -> String {
+    let mut parts = Vec::with_capacity(content.len());
+    for item in content {
+        match item {
+            UserContent::Text(t) => parts.push(t.text.clone()),
+            UserContent::ToolResult(tr) => {
+                let body = tr
+                    .content
+                    .iter()
+                    .map(|c| {
+                        c.as_text().map_or_else(
+                            || serde_json::to_string(c).unwrap_or_default(),
+                            str::to_owned,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                parts.push(format!("[tool_result {}] {body}", tr.name.as_str()));
+            }
+            other => {
+                if let Ok(json) = serde_json::to_string(other) {
+                    parts.push(json);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn render_assistant_message_text(content: &[AssistantContent]) -> String {
+    let mut parts = Vec::with_capacity(content.len());
+    for item in content {
+        match item {
+            AssistantContent::Text(t) => parts.push(t.text.clone()),
+            AssistantContent::ToolCall(tc) => {
+                parts.push(format!(
+                    "[tool_call {}] {}",
+                    tc.function.name.as_str(),
+                    tc.function.arguments_value()
+                ));
+            }
+            other => {
+                if let Ok(json) = serde_json::to_string(other) {
+                    parts.push(json);
+                }
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+fn build_finalization_messages(messages: &[Message], instruction: &str) -> (Vec<Message>, Message) {
+    let mut turns: Vec<(bool, String)> = Vec::new();
+    for msg in messages {
+        let (is_user, text) = match msg {
+            Message::User { content } => (true, render_user_message_text(content)),
+            Message::Assistant(assistant) => {
+                (false, render_assistant_message_text(&assistant.content))
+            }
+            Message::System { content } => (true, content.clone()),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        if turns.is_empty() && !is_user {
+            continue;
+        }
+        if let Some((last_is_user, last_text)) = turns.last_mut()
+            && *last_is_user == is_user
+        {
+            last_text.push('\n');
+            last_text.push_str(&text);
+        } else {
+            turns.push((is_user, text));
+        }
+    }
+
+    if let Some((true, last_text)) = turns.last_mut() {
+        last_text.push('\n');
+        last_text.push_str(instruction);
+    } else {
+        turns.push((true, instruction.to_owned()));
+    }
+
+    let mut plain_messages: Vec<Message> = turns
+        .into_iter()
+        .map(|(is_user, text)| {
+            if is_user {
+                Message::user(text)
+            } else {
+                Message::assistant(text)
+            }
+        })
+        .collect();
+    let prompt = plain_messages
+        .pop()
+        .unwrap_or_else(|| Message::user(instruction));
+    (plain_messages, prompt)
+}
 
 struct ModelMetadata {
     provider: &'static str,
@@ -151,6 +258,17 @@ pub trait RefundAgent: Send + Sync {
     ) -> Result<AgentAnalysisOutput, AgentError> {
         report_progress(on_progress.as_ref(), "analyze", 0);
         self.analyze(input).await
+    }
+
+    /// Runs analysis constrained by an optional shared wall-clock deadline.
+    async fn analyze_with_deadline(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+        deadline: Option<Instant>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
+        let _ = deadline;
+        self.analyze_with_progress(input, on_progress).await
     }
 }
 
@@ -287,6 +405,16 @@ impl RefundAgent for RigRefundAgent {
         input: AgentAnalysisInput,
         on_progress: Option<AgentProgressCallback>,
     ) -> Result<AgentAnalysisOutput, AgentError> {
+        self.analyze_with_deadline(input, on_progress, None).await
+    }
+
+    #[tracing::instrument(skip_all, fields(trace_id = %input.trace_id, customer_line_id = %input.customer_line_id))]
+    async fn analyze_with_deadline(
+        &self,
+        input: AgentAnalysisInput,
+        on_progress: Option<AgentProgressCallback>,
+        deadline: Option<Instant>,
+    ) -> Result<AgentAnalysisOutput, AgentError> {
         let audit_ctx = AnalysisAuditContext {
             audit_logs: &self.audit_logs,
             input: &input,
@@ -316,6 +444,8 @@ impl RefundAgent for RigRefundAgent {
             self.meta.max_history_turns,
             self.meta.max_turn_chars,
         );
+        let own_deadline = Instant::now() + self.total_analysis_budget();
+        let effective_deadline = deadline.map_or(own_deadline, |d| d.min(own_deadline));
 
         let (raw_decision, llm_usage) = self
             .run_tool_loop(
@@ -324,6 +454,7 @@ impl RefundAgent for RigRefundAgent {
                 &decision_tool,
                 &mut messages,
                 on_progress.as_ref(),
+                effective_deadline,
             )
             .await?;
         let mut decision = sanitize_agent_decision(raw_decision);
@@ -339,12 +470,12 @@ impl RefundAgent for RigRefundAgent {
                     order_no = %order_no,
                     "downgrading ReadyForEvaluation with unowned or unknown order_no to NeedClarification"
                 );
-                decision = RefundIntentDecision::NeedClarification {
+                decision = sanitize_agent_decision(RefundIntentDecision::NeedClarification {
                     missing_fields: vec!["order_no".to_owned()],
                     reply_text: format!(
                         "查無屬於您帳號的訂單編號「{order_no}」，請確認訂單編號是否正確，或直接回覆「查詢現有訂單」。"
                     ),
-                };
+                });
             }
         }
 
@@ -360,6 +491,12 @@ impl RefundAgent for RigRefundAgent {
 }
 
 impl RigRefundAgent {
+    fn total_analysis_budget(&self) -> Duration {
+        self.meta
+            .call_timeout
+            .saturating_mul(3)
+            .min(Duration::from_secs(MAX_TOTAL_ANALYSIS_BUDGET_SECS))
+    }
     fn classify_provider_error(
         &self,
         err: &rig_core::error::ProviderError,
@@ -488,14 +625,14 @@ impl RigRefundAgent {
                     total_tokens = effective_total_tokens(&resp.usage),
                     "LLM provider call succeeded"
                 );
-                if is_slow_call(elapsed, self.meta.call_timeout) {
+                if is_slow_call(elapsed, effective_timeout) {
                     warn!(
                         provider = self.meta.provider,
                         model = %self.meta.model_name,
                         stage = log_ctx.stage,
                         turn = log_ctx.turn,
                         elapsed_ms,
-                        timeout_secs = self.meta.call_timeout.as_secs_f64(),
+                        timeout_secs = effective_timeout.as_secs_f64(),
                         "LLM provider call succeeded slowly (>=50% of timeout budget)"
                     );
                     metrics::counter!(
@@ -512,7 +649,7 @@ impl RigRefundAgent {
                 (label, Err(mapped))
             }
             Err(_) => {
-                let timeout_display = format_timeout(self.meta.call_timeout);
+                let timeout_display = format_timeout(effective_timeout);
                 let message_count = log_ctx.messages.len();
                 let prompt_bytes = estimate_prompt_bytes(log_ctx.messages);
                 warn!(
@@ -522,7 +659,7 @@ impl RigRefundAgent {
                     turn = log_ctx.turn,
                     message_count,
                     prompt_bytes,
-                    timeout_secs = self.meta.call_timeout.as_secs_f64(),
+                    timeout_secs = effective_timeout.as_secs_f64(),
                     elapsed_ms,
                     "LLM provider call timed out"
                 );
@@ -562,14 +699,13 @@ impl RigRefundAgent {
         on_progress: Option<&AgentProgressCallback>,
         usage: &mut LlmUsageAccumulator,
     ) -> Result<RefundIntentDecision, AgentError> {
-        let finalize_request = CompletionRequest::new(Message::user(
-            "Convert the conversation and tool findings into a JSON object matching {\"decision\": <RefundIntentDecision>}.",
-        ))
-        .preamble("Return ONLY valid JSON matching the provided schema.")
-        .messages(messages.to_vec())
-        .output_schema(schema)
-        .max_tokens(self.meta.max_tokens)
-        .temperature(0.0);
+        let (earlier, prompt) = build_finalization_messages(messages, FINALIZE_INSTRUCTION);
+        let finalize_request = CompletionRequest::new(prompt)
+            .preamble(finalization_preamble())
+            .messages(earlier)
+            .output_schema(schema)
+            .max_tokens(self.meta.max_tokens)
+            .temperature(0.0);
 
         report_progress(on_progress, "rig structured finalization", turn);
         let finalize_response = self
@@ -643,6 +779,7 @@ impl RigRefundAgent {
         decision_tool: &SubmitRefundDecisionTool,
         messages: &mut Vec<Message>,
         on_progress: Option<&AgentProgressCallback>,
+        deadline: Instant,
     ) -> Result<(RefundIntentDecision, Option<LlmUsageSummary>), AgentError> {
         let tool_defs = vec![
             Arc::new(tool_definition(lookup_tool)),
@@ -651,12 +788,6 @@ impl RigRefundAgent {
         ];
         let schema = schemars::schema_for!(RefundIntentEnvelope);
         let mut usage = LlmUsageAccumulator::new(self.meta.provider, self.meta.model_name.clone());
-        let total_budget = self
-            .meta
-            .call_timeout
-            .saturating_mul(3)
-            .min(Duration::from_secs(MAX_TOTAL_ANALYSIS_BUDGET_SECS));
-        let deadline = Instant::now() + total_budget;
 
         for turn in 0..MAX_TOOL_TURNS {
             let (last, earlier) = messages
@@ -741,7 +872,34 @@ async fn execute_turn_tool_calls(
 
     let mut results = execute_read_only_calls(lookup_tool, policy_tool, &read_calls).await?;
     let mut accepted = None;
-    for call in decision_calls {
+
+    if !read_calls.is_empty() && !decision_calls.is_empty() {
+        for call in decision_calls {
+            results.push(UserContent::tool_result(
+                call.id.clone(),
+                call.function.name.clone(),
+                vec![ToolResultContent::json(serde_json::json!({
+                    "error": "cannot call submit_refund_decision in the same turn as read-only tools; review the tool results first and submit your decision on the next turn"
+                }))],
+            ));
+        }
+        return Ok((results, None));
+    }
+
+    if decision_calls.len() > 1 {
+        for call in decision_calls {
+            results.push(UserContent::tool_result(
+                call.id.clone(),
+                call.function.name.clone(),
+                vec![ToolResultContent::json(serde_json::json!({
+                    "error": "submit_refund_decision must be called only once per turn"
+                }))],
+            ));
+        }
+        return Ok((results, None));
+    }
+
+    if let Some(call) = decision_calls.first() {
         match decision_tool.parse_checked(call.function.arguments_value()) {
             Ok(decision) => {
                 accepted = Some(decision);

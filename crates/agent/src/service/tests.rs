@@ -1383,3 +1383,356 @@ async fn rig_agent_sends_native_multi_turn_messages_with_alternating_roles() {
             .any(|t| t["function"]["name"] == SubmitRefundDecisionTool::NAME)
     );
 }
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = vec![0_u8; 16_384];
+    let mut received = Vec::new();
+    loop {
+        let n = stream.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        received.extend_from_slice(&buf[..n]);
+        let text = String::from_utf8_lossy(&received);
+        if let Some(header_end) = text.find("\r\n\r\n") {
+            let headers = &text[..header_end];
+            let content_len = headers
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if received.len() >= header_end + 4 + content_len {
+                break;
+            }
+        }
+    }
+    String::from_utf8_lossy(&received).into_owned()
+}
+
+async fn spawn_capturing_mock_server(
+    responses: Vec<(u16, String)>,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let mut captured = Vec::with_capacity(responses.len());
+        for (status, body) in responses {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let req = read_http_request(&mut stream).await;
+            captured.push(req);
+            let reason = if status == 200 { "OK" } else { "ERROR" };
+            let resp = format!(
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+        captured
+    });
+    (addr, handle)
+}
+
+#[test]
+fn build_finalization_messages_merges_trailing_user_tool_results_and_alternates() {
+    let dummy_call = ToolCall::from_wire(
+        "call-1",
+        ToolFunction::new(
+            ToolName::new(LookupOrderTool::NAME).unwrap(),
+            serde_json::json!({ "order_no": null }),
+        ),
+    );
+    let messages = vec![
+        Message::user("<customer_message>我想退貨</customer_message>"),
+        Message::assistant("請問訂單編號？"),
+        Message::User {
+            content: vec![UserContent::tool_result(
+                dummy_call.id,
+                dummy_call.function.name,
+                vec![ToolResultContent::json(serde_json::json!({ "orders": [] }))],
+            )],
+        },
+    ];
+
+    let (earlier, prompt) = build_finalization_messages(&messages, FINALIZE_INSTRUCTION);
+    assert_eq!(earlier.len(), 2);
+    assert!(matches!(earlier[0], Message::User { .. }));
+    assert!(matches!(earlier[1], Message::Assistant(_)));
+    assert!(matches!(prompt, Message::User { .. }));
+
+    let prompt_json = serde_json::to_string(&prompt).unwrap();
+    assert!(prompt_json.contains("[tool_result lookup_order]"));
+    assert!(prompt_json.contains("Convert the conversation and tool findings"));
+    assert!(!prompt_json.contains("\"tool_result\""));
+}
+
+#[tokio::test]
+async fn finalization_preserves_security_preamble_and_alternates_roles_after_tool_exhaustion() {
+    let parallel_lookup = |id: &str| {
+        openai_tool_call_response(
+            id,
+            LookupOrderTool::NAME,
+            r#"{"order_no":null}"#,
+            r#"{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110}"#,
+        )
+    };
+    let responses = vec![
+        (200, parallel_lookup("call-0")),
+        (200, parallel_lookup("call-1")),
+        (200, parallel_lookup("call-2")),
+        (200, parallel_lookup("call-3")),
+        (
+            200,
+            openai_text_response(
+                r#"{"decision":{"kind":"NeedClarification","missing_fields":["order_no"],"reply_text":"請提供訂單編號"}}"#,
+                Some(r#"{"prompt_tokens":200,"completion_tokens":20,"total_tokens":220}"#),
+            ),
+        ),
+    ];
+    let (addr, server_task) = spawn_capturing_mock_server(responses).await;
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-fin"),
+        &format!("http://{addr}/v1"),
+        "fin-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    let captured = server_task.await.unwrap();
+    assert_eq!(captured.len(), 5);
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { .. }
+    ));
+
+    let (_, body_str) = captured[4].split_once("\r\n\r\n").unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(body_str).unwrap();
+    let msgs = parsed["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"].as_str(), Some("system"));
+    let sys_content = msgs[0]["content"].to_string();
+    assert!(
+        sys_content.contains("SECURITY BOUNDARIES (NON-NEGOTIABLE)"),
+        "system message missing security preamble: {sys_content}"
+    );
+    let roles: Vec<&str> = msgs[1..]
+        .iter()
+        .map(|m| m["role"].as_str().unwrap_or(""))
+        .collect();
+    for pair in roles.windows(2) {
+        assert_ne!(pair[0], pair[1], "adjacent roles must alternate: {roles:?}");
+    }
+    assert_eq!(roles.last().copied(), Some("user"));
+}
+
+#[tokio::test]
+async fn execute_turn_tool_calls_rejects_parallel_read_and_decision_and_duplicate_decisions() {
+    let orders = Arc::new(InMemoryOrderRepository::new());
+    let cases = Arc::new(InMemoryRefundCaseRepository::new());
+    let trace = crate::tools::new_tool_trace_recorder();
+    let lookup_tool = LookupOrderTool::new("U-1", orders.clone(), trace.clone());
+    let policy_tool = CheckRefundPolicyTool::new(
+        "U-1",
+        orders,
+        cases,
+        RefundPolicyConfig::default(),
+        trace.clone(),
+    );
+    let decision_tool = SubmitRefundDecisionTool::new(trace);
+
+    let mk_decision = |id: &str| {
+        ToolCall::from_wire(
+            id,
+            ToolFunction::new(
+                ToolName::new(SubmitRefundDecisionTool::NAME).unwrap(),
+                serde_json::json!({
+                    "decision": {
+                        "kind": "NeedClarification",
+                        "missing_fields": ["order_no"],
+                        "reply_text": "請問訂單編號？"
+                    }
+                }),
+            ),
+        )
+    };
+    let lookup_call = ToolCall::from_wire(
+        "call-lookup",
+        ToolFunction::new(
+            ToolName::new(LookupOrderTool::NAME).unwrap(),
+            serde_json::json!({ "order_no": null }),
+        ),
+    );
+
+    // Parallel lookup_order + submit_refund_decision must NOT short-circuit.
+    let (res_parallel, accepted_parallel) = execute_turn_tool_calls(
+        &lookup_tool,
+        &policy_tool,
+        &decision_tool,
+        &[lookup_call, mk_decision("call-dec")],
+    )
+    .await
+    .unwrap();
+    assert!(accepted_parallel.is_none());
+    let rendered_parallel = serde_json::to_string(&res_parallel).unwrap();
+    assert!(rendered_parallel.contains("orders"));
+    assert!(rendered_parallel.contains("same turn as read-only tools"));
+
+    // Duplicate submit_refund_decision calls in one turn must be rejected.
+    let (res_dup, accepted_dup) = execute_turn_tool_calls(
+        &lookup_tool,
+        &policy_tool,
+        &decision_tool,
+        &[mk_decision("call-d1"), mk_decision("call-d2")],
+    )
+    .await
+    .unwrap();
+    assert!(accepted_dup.is_none());
+    let rendered_dup = serde_json::to_string(&res_dup).unwrap();
+    assert!(rendered_dup.contains("only once per turn"));
+}
+
+#[tokio::test]
+async fn rig_agent_parallel_read_and_decision_waits_for_next_informed_turn() {
+    let parallel_body = serde_json::json!({
+        "id": "chatcmpl-par",
+        "object": "chat.completion",
+        "model": "par-model",
+        "choices": [{
+            "index": 0,
+            "finish_reason": "tool_calls",
+            "message": {
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "c-read",
+                        "type": "function",
+                        "function": { "name": LookupOrderTool::NAME, "arguments": "{\"order_no\":null}" }
+                    },
+                    {
+                        "id": "c-dec",
+                        "type": "function",
+                        "function": {
+                            "name": SubmitRefundDecisionTool::NAME,
+                            "arguments": "{\"decision\":{\"kind\":\"NeedClarification\",\"missing_fields\":[\"order_no\"],\"reply_text\":\"premature\"}}"
+                        }
+                    }
+                ]
+            }
+        }],
+        "usage": { "prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120 }
+    })
+    .to_string();
+    let informed_body = openai_tool_call_response(
+        "c-final",
+        SubmitRefundDecisionTool::NAME,
+        r#"{"decision":{"kind":"NeedClarification","missing_fields":["reason"],"reply_text":"informed reply"}}"#,
+        r#"{"prompt_tokens":150,"completion_tokens":20,"total_tokens":170}"#,
+    );
+    let (addr, server_task) =
+        spawn_capturing_mock_server(vec![(200, parallel_body), (200, informed_body)]).await;
+
+    let agent = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-par"),
+        &format!("http://{addr}/v1"),
+        "par-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let out = agent.analyze(sample_input()).await.unwrap();
+    let captured = server_task.await.unwrap();
+    assert_eq!(captured.len(), 2);
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "informed reply"
+    ));
+    assert!(captured[1].contains("same turn as read-only tools"));
+}
+
+#[tokio::test]
+async fn rig_agent_deadline_truncation_reports_effective_timeout_and_fallback_shares_budget() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let primary_hang = tokio::spawn(async move {
+        let (_stream, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let primary = RigRefundAgent::from_sidrune(
+        &SecretString::from("sk-hang"),
+        &format!("http://{addr}/v1"),
+        "hang-model",
+        Arc::new(InMemoryOrderRepository::new()),
+        Arc::new(InMemoryRefundCaseRepository::new()),
+        Arc::new(InMemoryAuditLogRepository::new()),
+        RefundPolicyConfig::default(),
+    )
+    .with_call_timeout(Duration::from_secs(5));
+
+    let tight_err = primary
+        .analyze_with_deadline(
+            sample_input(),
+            None,
+            Some(Instant::now() + Duration::from_millis(120)),
+        )
+        .await
+        .unwrap_err();
+    match tight_err {
+        AgentError::Provider(msg) => {
+            assert!(
+                msg.contains("ms") && !msg.contains("after 5s"),
+                "expected truncated effective timeout in ms, got: {msg}"
+            );
+        }
+        other => panic!("expected Provider timeout error, got {other:?}"),
+    }
+    primary_hang.abort();
+
+    // Verify FallbackRefundAgent caps primary and succeeds via fallback within shared budget.
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let primary_hang2 = tokio::spawn(async move {
+        let (_stream, _) = listener2.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+    let primary2 = Arc::new(
+        RigRefundAgent::from_sidrune(
+            &SecretString::from("sk-hang-2"),
+            &format!("http://{addr2}/v1"),
+            "hang-model-2",
+            Arc::new(InMemoryOrderRepository::new()),
+            Arc::new(InMemoryRefundCaseRepository::new()),
+            Arc::new(InMemoryAuditLogRepository::new()),
+            RefundPolicyConfig::default(),
+        )
+        .with_call_timeout(Duration::from_secs(5)),
+    );
+    let fallback = Arc::new(StubAgent {
+        kind: StubOutcome::OkReply("fallback within shared budget"),
+    });
+    let composite = FallbackRefundAgent::new(primary2, fallback, "primary", "fallback")
+        .with_budgets(Duration::from_millis(600), Duration::from_millis(120));
+
+    let started = Instant::now();
+    let out = composite.analyze(sample_input()).await.unwrap();
+    let elapsed = started.elapsed();
+    primary_hang2.abort();
+
+    assert!(elapsed < Duration::from_millis(600), "elapsed={elapsed:?}");
+    assert!(matches!(
+        out.decision,
+        RefundIntentDecision::NeedClarification { ref reply_text, .. }
+        if reply_text == "fallback within shared budget"
+    ));
+}
