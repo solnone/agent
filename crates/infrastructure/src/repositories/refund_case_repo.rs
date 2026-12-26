@@ -248,11 +248,10 @@ impl RefundCaseRepository for PgRefundCaseRepository {
                 DomainError::Infrastructure(format!("refund case lock query failed: {err}"))
             })?
             .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
-        if existing.order_id != order_id
-            && !RefundCaseStatus::from_str(&existing.status)?.can_change_order()
-        {
+        if !RefundCaseStatus::from_str(&existing.status)?.can_edit_request_details() {
             return Err(DomainError::Conflict(
-                "cannot change the order after refund execution or case closure".to_owned(),
+                "cannot modify refund request details after refund execution or case closure"
+                    .to_owned(),
             ));
         }
 

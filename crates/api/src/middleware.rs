@@ -40,25 +40,34 @@ fn is_trusted_ip(ip: IpAddr, trusted_proxies: &[TrustedProxyCidr]) -> bool {
     trusted_proxies.iter().any(|cidr| cidr.contains(ip))
 }
 
-fn parse_xff_right_to_left(raw: &str, trusted_proxies: &[TrustedProxyCidr]) -> Option<IpAddr> {
-    let mut parsed_hops = Vec::new();
-    for segment in raw.rsplit(',') {
-        let ip = segment.trim().parse::<IpAddr>().ok()?.to_canonical();
-        parsed_hops.push(ip);
+fn parse_xff_headers(headers: &HeaderMap, trusted_proxies: &[TrustedProxyCidr]) -> Option<IpAddr> {
+    let values: Vec<_> = headers.get_all(&X_FORWARDED_FOR).iter().collect();
+    let mut last_valid_trusted: Option<IpAddr> = None;
+
+    'outer: for value in values.into_iter().rev() {
+        let Ok(raw) = value.to_str() else {
+            break;
+        };
+        for segment in raw.rsplit(',') {
+            let Ok(ip) = segment.trim().parse::<IpAddr>() else {
+                // Stop scanning further left so attacker-injected garbage in the
+                // untrusted prefix cannot invalidate valid proxy-appended rightmost hops.
+                break 'outer;
+            };
+            let canonical = ip.to_canonical();
+            if !is_trusted_ip(canonical, trusted_proxies) {
+                return Some(canonical);
+            }
+            last_valid_trusted = Some(canonical);
+        }
     }
-    if parsed_hops.is_empty() {
-        return None;
-    }
-    parsed_hops
-        .iter()
-        .copied()
-        .find(|ip| !is_trusted_ip(*ip, trusted_proxies))
-        .or_else(|| parsed_hops.last().copied())
+
+    last_valid_trusted
 }
 
 /// Extracts the client IP address, trusting forwarding headers only when `peer_ip`
-/// belongs to `trusted_proxies`. Parses `X-Forwarded-For` right-to-left and returns
-/// the first untrusted hop to prevent spoofed leftmost entries.
+/// belongs to `trusted_proxies`. Parses all `X-Forwarded-For` headers right-to-left
+/// and returns the first untrusted hop to prevent spoofed leftmost entries.
 pub fn extract_client_ip(
     headers: &HeaderMap,
     peer_ip: Option<IpAddr>,
@@ -68,12 +77,11 @@ pub fn extract_client_ip(
     let is_trusted_proxy = canonical_peer.is_some_and(|peer| is_trusted_ip(peer, trusted_proxies));
 
     if is_trusted_proxy {
-        if let Some(ip) = headers
-            .get(&X_FORWARDED_FOR)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| parse_xff_right_to_left(raw, trusted_proxies))
-        {
-            return ip.to_string();
+        if headers.contains_key(&X_FORWARDED_FOR) {
+            if let Some(ip) = parse_xff_headers(headers, trusted_proxies) {
+                return ip.to_string();
+            }
+            return canonical_peer.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
         }
 
         if let Some(ip) = headers
@@ -152,7 +160,7 @@ async fn extract_authenticated_user(
         .filter(|t| !t.is_empty())
         .ok_or_else(|| ApiError::unauthorized("expected Bearer token").with_trace_id(&trace_id))?;
 
-    let claims = state
+    let mut claims = state
         .jwt_service
         .verify_token(token)
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
@@ -193,6 +201,17 @@ async fn extract_authenticated_user(
                 .with_trace_id(&trace_id),
         );
     }
+
+    if user.mfa_enabled && !claims.mfa_verified {
+        return Err(ApiError::unauthorized(
+            "multi-factor authentication is required for this session",
+        )
+        .with_trace_id(&trace_id));
+    }
+
+    claims.mfa_setup_required = state.require_mfa_for_privileged_roles
+        && user.role.is_privileged_human()
+        && !user.mfa_enabled;
 
     Ok(AuthenticatedUser(claims))
 }
@@ -522,17 +541,53 @@ mod tests {
             "203.0.113.10"
         );
 
-        // Invalid x-forwarded-for (even partial) falls back to valid x-real-ip.
+        // Leftmost garbage must not invalidate a valid rightmost untrusted hop or fall back to X-Real-IP.
         headers.insert(
             X_FORWARDED_FOR,
             HeaderValue::from_static("not-an-ip, 203.0.113.10"),
         );
         assert_eq!(
             extract_client_ip(&headers, Some(peer), &trusted),
+            "203.0.113.10"
+        );
+
+        // Leftmost garbage with only a trusted hop to the right keeps that trusted hop
+        // instead of falling back to a potentially spoofed X-Real-IP.
+        headers.insert(
+            X_FORWARDED_FOR,
+            HeaderValue::from_static("not-an-ip, 10.0.0.5"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), &trusted),
+            "10.0.0.5"
+        );
+
+        // Invalid rightmost X-Forwarded-For ignores X-Real-IP and falls back to canonical peer_ip.
+        headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("not-an-ip"));
+        assert_eq!(
+            extract_client_ip(&headers, Some(mapped_peer), &trusted),
+            "192.0.2.50"
+        );
+
+        // Multiple X-Forwarded-For headers are parsed from the last header right-to-left.
+        headers.insert(X_FORWARDED_FOR, HeaderValue::from_static("198.51.100.99"));
+        headers.append(
+            X_FORWARDED_FOR,
+            HeaderValue::from_static("203.0.113.10, 10.0.0.5"),
+        );
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), &trusted),
+            "203.0.113.10"
+        );
+
+        // Only when X-Forwarded-For is absent does a trusted proxy fall back to X-Real-IP.
+        headers.remove(&X_FORWARDED_FOR);
+        assert_eq!(
+            extract_client_ip(&headers, Some(peer), &trusted),
             "198.51.100.7"
         );
 
-        // Invalid forwarding headers fall back to canonical peer_ip.
+        // Invalid X-Real-IP falls back to canonical peer_ip.
         headers.insert(X_REAL_IP, HeaderValue::from_static("also-invalid"));
         assert_eq!(
             extract_client_ip(&headers, Some(mapped_peer), &trusted),

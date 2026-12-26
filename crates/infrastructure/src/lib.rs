@@ -130,8 +130,8 @@ pub use telemetry::{
 };
 pub use token_revocation::{InMemoryTokenRevocationStore, PgTokenRevocationStore};
 pub use totp::{
-    MIN_MFA_ENCRYPTION_KEY_LEN, MfaSecretCipher, TOTP_ALLOWED_SKEW_STEPS, TOTP_DIGITS, TOTP_ISSUER,
-    TOTP_PERIOD_SECS, TOTP_SECRET_BYTES, build_otpauth_uri, compute_totp_at_step,
-    decode_base32_nopad, encode_base32_nopad, generate_totp_secret, totp_step_for_unix_secs,
-    verify_totp_code,
+    DEFAULT_MFA_KEY_ID, MIN_MFA_ENCRYPTION_KEY_LEN, MfaSecretCipher, TOTP_ALLOWED_SKEW_STEPS,
+    TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS, TOTP_SECRET_BYTES, build_otpauth_uri,
+    compute_totp_at_step, decode_base32_nopad, encode_base32_nopad, generate_totp_secret,
+    totp_step_for_unix_secs, validate_mfa_key_id, verify_totp_code,
 };

@@ -359,12 +359,28 @@ impl Default for OtelConfig {
 }
 
 /// Optional TOTP multi-factor authentication configuration for Ops operators.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MfaConfig {
-    /// Optional dedicated >=32-byte key encrypting stored TOTP secrets (defaults to `JWT_SECRET`).
+    /// Active key identifier stamped into newly encrypted `v1:<kid>:<base64>` TOTP secrets.
+    pub key_id: String,
+    /// Dedicated >=32-byte key encrypting stored TOTP secrets (required in production;
+    /// falls back to `JWT_SECRET` in development when unset).
     pub encryption_key: Option<secrecy::SecretString>,
+    /// Previous `(kid, key)` pairs kept valid for decryption during zero-downtime key rotation.
+    pub previous_encryption_keys: Vec<(String, secrecy::SecretString)>,
     /// Enforces mandatory MFA enrollment for privileged human roles (`ADMIN`, `FINANCE_APPROVER`, `REFUND_REVIEWER`).
     pub require_for_privileged_roles: bool,
+}
+
+impl Default for MfaConfig {
+    fn default() -> Self {
+        Self {
+            key_id: crate::totp::DEFAULT_MFA_KEY_ID.to_owned(),
+            encryption_key: None,
+            previous_encryption_keys: Vec::new(),
+            require_for_privileged_roles: false,
+        }
+    }
 }
 
 /// Configuration for the transactional notification outbox and asynchronous relay workers.

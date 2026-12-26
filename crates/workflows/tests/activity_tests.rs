@@ -519,6 +519,72 @@ async fn apply_human_decision_handles_approve_and_idempotent_replay() {
 }
 
 #[tokio::test]
+async fn apply_human_decision_rejects_conflicting_decision_without_transitioning_case() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_req = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("conf", "ORD-2026-001", 3_500),
+        )
+        .await
+        .unwrap();
+    let task_id = eval_req.approval_task_id.unwrap();
+
+    // Reviewer 1 requests more info first -> task closed as REQUEST_INFO and case waits.
+    env.run(
+        RefundActivities::apply_human_decision,
+        decision_input(
+            "conf",
+            eval_req.case_id,
+            task_id,
+            ApprovalDecisionKind::RequestInfo,
+            Some("need receipt"),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // A stale/conflicting Approve on the same task_id must fail non-retryably and
+    // leave the case in WaitingCustomerInfo instead of transitioning to RefundExecuting.
+    let err = env
+        .run(
+            RefundActivities::apply_human_decision,
+            decision_input(
+                "conf",
+                eval_req.case_id,
+                task_id,
+                ApprovalDecisionKind::Approve,
+                Some("stale approve"),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            temporalio_sdk::testing::ActivityEnvironmentError::Activity(
+                temporalio_sdk::activities::ActivityError::Application(ref app)
+            ) if app.is_non_retryable()
+        ),
+        "expected non-retryable conflict error, got {err:?}"
+    );
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_req.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::WaitingCustomerInfo
+    );
+}
+
+#[tokio::test]
 async fn apply_human_decision_handles_reject() {
     let harness = common::setup_harness().await.unwrap();
     let env = ActivityEnvironment::builder()

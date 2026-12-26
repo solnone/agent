@@ -106,14 +106,18 @@ async function verifyEnrollment() {
     verifyCodeInput?.focus();
     return;
   }
-  const { ok, data } = await fetchJson("/api/v1/auth/mfa/verify", {
+  const { ok, status, data } = await fetchJson("/api/v1/auth/mfa/verify", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ totp_code: code }),
   });
   out(data);
   if (!ok) {
-    setError("驗證碼錯誤，請確認驗證器時間後再試");
+    setError(
+      status === 429
+        ? "嘗試次數過多，請稍後再試"
+        : "驗證碼錯誤，請確認驗證器時間後再試",
+    );
     return;
   }
   resetMfaForms();
@@ -132,14 +136,16 @@ async function disableMfa() {
     setError("請輸入目前密碼與 6 位數驗證碼");
     return;
   }
-  const { ok, data } = await fetchJson("/api/v1/auth/mfa/disable", {
+  const { ok, status, data } = await fetchJson("/api/v1/auth/mfa/disable", {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ password, totp_code: code }),
   });
   out(data);
   if (!ok) {
-    setError("密碼或驗證碼錯誤，停用失敗");
+    setError(
+      status === 429 ? "嘗試次數過多，請稍後再試" : "密碼或驗證碼錯誤，停用失敗",
+    );
     return;
   }
   resetMfaForms();

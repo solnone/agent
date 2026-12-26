@@ -6,9 +6,10 @@ use crate::{
 };
 
 impl RefundCaseStatus {
-    /// Once payment may have started, moving the case would move its reserved balance
-    /// to a different order.
-    pub const fn can_change_order(self) -> bool {
+    /// Returns whether request details (`order_id`, `requested_amount`, `reason`) may still be
+    /// edited. Once payment may have started or the case has entered manual review / terminal
+    /// state, mutating these fields would desynchronize the case from ledger transactions.
+    pub const fn can_edit_request_details(self) -> bool {
         matches!(
             self,
             Self::Analyzing
@@ -17,6 +18,12 @@ impl RefundCaseStatus {
                 | Self::PendingHumanApproval
                 | Self::EscalatedApproval
         )
+    }
+
+    /// Once payment may have started, moving the case would move its reserved balance
+    /// to a different order.
+    pub const fn can_change_order(self) -> bool {
+        self.can_edit_request_details()
     }
 
     /// Returns `true` if transitioning from `self` to `target` is permitted by the state machine.

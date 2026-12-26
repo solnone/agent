@@ -327,7 +327,40 @@ impl AppConfig {
         if self.audit_hmac_key.is_none() {
             return Err(ConfigError::MissingEnv("AUDIT_HMAC_KEY"));
         }
+        self.validate_production_mfa_keys()?;
         self.validate_production_llm_credentials()
+    }
+
+    fn validate_production_mfa_keys(&self) -> Result<(), ConfigError> {
+        let mfa_key = self
+            .mfa
+            .encryption_key
+            .as_ref()
+            .ok_or(ConfigError::MissingEnv("MFA_ENCRYPTION_KEY"))?;
+        if mfa_key.expose_secret() == DEV_JWT_DEFAULT {
+            return Err(ConfigError::InsecureConfig {
+                key: "MFA_ENCRYPTION_KEY",
+                reason: "default development secret is forbidden in production".to_owned(),
+            });
+        }
+        if mfa_key.expose_secret() == self.jwt_secret.expose_secret() {
+            return Err(ConfigError::InsecureConfig {
+                key: "MFA_ENCRYPTION_KEY",
+                reason: "must differ from JWT_SECRET in production".to_owned(),
+            });
+        }
+        if self
+            .mfa
+            .previous_encryption_keys
+            .iter()
+            .any(|(_, secret)| secret.expose_secret() == DEV_JWT_DEFAULT)
+        {
+            return Err(ConfigError::InsecureConfig {
+                key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
+                reason: "default development secret is forbidden in production".to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn validate_production_llm_credentials(&self) -> Result<(), ConfigError> {
@@ -568,6 +601,13 @@ fn validate_audit_monitor(cfg: &AuditMonitorConfig) -> Result<(), ConfigError> {
 }
 
 fn validate_mfa_config(cfg: &MfaConfig) -> Result<(), ConfigError> {
+    let trimmed_kid = cfg.key_id.trim();
+    if let Err(err) = crate::totp::validate_mfa_key_id(trimmed_kid) {
+        return Err(ConfigError::InvalidValue {
+            key: "MFA_KEY_ID",
+            reason: err.to_string(),
+        });
+    }
     if let Some(key) = &cfg.encryption_key
         && key.expose_secret().len() < crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
     {
@@ -578,6 +618,32 @@ fn validate_mfa_config(cfg: &MfaConfig) -> Result<(), ConfigError> {
                 crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
             ),
         });
+    }
+    let mut seen_kids = HashSet::with_capacity(cfg.previous_encryption_keys.len() + 1);
+    seen_kids.insert(trimmed_kid);
+    for (kid, secret) in &cfg.previous_encryption_keys {
+        let prev_kid = kid.trim();
+        if let Err(err) = crate::totp::validate_mfa_key_id(prev_kid) {
+            return Err(ConfigError::InvalidValue {
+                key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
+                reason: err.to_string(),
+            });
+        }
+        if !seen_kids.insert(prev_kid) {
+            return Err(ConfigError::InvalidValue {
+                key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
+                reason: format!("duplicate mfa key id '{prev_kid}'"),
+            });
+        }
+        if secret.expose_secret().len() < crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN {
+            return Err(ConfigError::InsecureConfig {
+                key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
+                reason: format!(
+                    "secret for key '{prev_kid}' must be at least {} bytes",
+                    crate::totp::MIN_MFA_ENCRYPTION_KEY_LEN
+                ),
+            });
+        }
     }
     Ok(())
 }

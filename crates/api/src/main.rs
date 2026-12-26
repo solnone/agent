@@ -5,7 +5,7 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::Context;
 use api::{
     RecordingWorkflowDispatcher, TemporalWorkflowDispatcher, WorkflowDispatcher, build_router,
-    rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter},
+    rate_limiters::{CustomerWebhookRateLimiter, LoginRateLimiter, MfaRateLimiter},
     state::AppState,
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -231,8 +231,12 @@ async fn build_app_state(
         config.jwt_previous_secrets.clone(),
     )
     .context("invalid JWT secret configuration")?;
-    let mfa_cipher = MfaSecretCipher::from_master_key(config.effective_mfa_encryption_key())
-        .context("invalid MFA encryption key configuration")?;
+    let mfa_cipher = MfaSecretCipher::with_key_rotation(
+        &config.mfa.key_id,
+        config.effective_mfa_encryption_key(),
+        &config.mfa.previous_encryption_keys,
+    )
+    .context("invalid MFA encryption key configuration")?;
     let token_revocations: Arc<dyn TokenRevocationStore> =
         Arc::new(PgTokenRevocationStore::new(db.clone()));
     let workflow_dispatcher = build_workflow_dispatcher(&config).await?;
@@ -245,6 +249,7 @@ async fn build_app_state(
     let db_readiness: Arc<dyn infrastructure::ReadinessProbe> =
         Arc::new(PgReadinessProbe::single(db));
     let login_rate_limiter = LoginRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
+    let mfa_rate_limiter = MfaRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
     let webhook_rate_limiter =
         CustomerWebhookRateLimiter::with_default_limits(Arc::clone(&rate_limit_store));
 
@@ -279,6 +284,7 @@ async fn build_app_state(
         cors_allowed_origins: config.cors_allowed_origins,
         trusted_proxy_cidrs: config.trusted_proxy_cidrs,
         login_rate_limiter,
+        mfa_rate_limiter,
         webhook_rate_limiter,
         metrics_handle: Some(metrics_handle),
         metrics_bearer_token: config.metrics_bearer_token,

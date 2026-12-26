@@ -1020,6 +1020,41 @@ async fn in_memory_case_repo_updates_request_details() {
     assert_eq!(updated.order_id, Some(new_order));
     assert_eq!(updated.requested_amount.unwrap().minor(), 1_800);
     assert_eq!(updated.reason.as_deref(), Some("updated reason"));
+
+    // Updating amount or reason with the same order_id must still fail once execution
+    // has started or the case has entered manual review / terminal state.
+    for (idx, blocked_status) in [
+        RefundCaseStatus::RefundExecuting,
+        RefundCaseStatus::Reconciling,
+        RefundCaseStatus::FailedManualReview,
+        RefundCaseStatus::Refunded,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let locked_case = cases
+            .create(sample_case_input(
+                &format!("RC-LOCK-{idx}"),
+                &format!("wf-lock-{idx}"),
+                orig_order,
+                blocked_status,
+            ))
+            .await
+            .unwrap();
+        let err = cases
+            .update_request_details(
+                locked_case.id,
+                Some(orig_order),
+                Some(Money::new(9_999, Currency::Twd).unwrap()),
+                Some("tampered reason".to_owned()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DomainError::Conflict(_)),
+            "expected Conflict for {blocked_status}, got {err:?}"
+        );
+    }
 }
 
 #[tokio::test]

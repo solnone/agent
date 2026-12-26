@@ -119,6 +119,45 @@ fn state_machine_enforces_valid_and_rejects_illegal_transitions() {
 }
 
 #[test]
+fn can_edit_request_details_allows_only_pre_execution_states() {
+    for status in [
+        RefundCaseStatus::Analyzing,
+        RefundCaseStatus::WaitingCustomerInfo,
+        RefundCaseStatus::EvaluatingEligibility,
+        RefundCaseStatus::PendingHumanApproval,
+        RefundCaseStatus::EscalatedApproval,
+    ] {
+        assert!(
+            status.can_edit_request_details(),
+            "{status} should be editable"
+        );
+        assert!(
+            status.can_change_order(),
+            "{status} should allow order change"
+        );
+    }
+
+    for status in [
+        RefundCaseStatus::RefundExecuting,
+        RefundCaseStatus::Reconciling,
+        RefundCaseStatus::FailedManualReview,
+        RefundCaseStatus::Refunded,
+        RefundCaseStatus::AutoRejected,
+        RefundCaseStatus::HumanRejected,
+        RefundCaseStatus::Expired,
+    ] {
+        assert!(
+            !status.can_edit_request_details(),
+            "{status} must not be editable"
+        );
+        assert!(
+            !status.can_change_order(),
+            "{status} must not allow order change"
+        );
+    }
+}
+
+#[test]
 fn policy_auto_approves_low_risk_paid_order() {
     let cfg = RefundPolicyConfig::default();
     let order = sample_order(OrderStatus::Paid, 1_500, 2);

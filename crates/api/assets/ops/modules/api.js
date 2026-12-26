@@ -37,9 +37,16 @@ function hasAuthorizationHeader(options) {
   return Object.keys(hdrs).some((k) => k.toLowerCase() === "authorization");
 }
 
+const NON_SESSION_401_CODES = new Set([
+  "INVALID_MFA_CODE",
+  "INVALID_MFA_CREDENTIALS",
+  "MFA_REQUIRED",
+]);
+
 export async function fetchJson(url, options = {}) {
+  const { skipUnauthorizedHandler = false, ...fetchOptions } = options;
   try {
-    const res = await fetch(url, options);
+    const res = await fetch(url, fetchOptions);
     const rawText = await res.text();
     let data = null;
     if (rawText) {
@@ -49,7 +56,14 @@ export async function fetchJson(url, options = {}) {
         data = { status: res.status, message: rawText };
       }
     }
-    if (res.status === 401 && hasAuthorizationHeader(options) && unauthorizedHandler) {
+    const errCode = data?.error?.code;
+    if (
+      res.status === 401 &&
+      hasAuthorizationHeader(fetchOptions) &&
+      !skipUnauthorizedHandler &&
+      !NON_SESSION_401_CODES.has(errCode) &&
+      unauthorizedHandler
+    ) {
       unauthorizedHandler();
     }
     return { ok: res.ok, status: res.status, data };

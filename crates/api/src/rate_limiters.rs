@@ -17,6 +17,10 @@ const IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
 const DEFAULT_WEBHOOK_MAX_EVENTS: u32 = 20;
 const DEFAULT_WEBHOOK_WINDOW_SECS: u64 = 60;
 
+const DEFAULT_MFA_MAX_ATTEMPTS: u32 = 10;
+const DEFAULT_MFA_WINDOW_SECS: u64 = 60;
+const MFA_IP_RATE_LIMIT_MULTIPLIER: u32 = 3;
+
 const STORE_UNAVAILABLE_RETRY_AFTER_SECS: u64 = 5;
 
 /// Failure reason returned by rate limiters when a request cannot proceed.
@@ -44,6 +48,15 @@ impl RateLimitError {
             trace_id,
             "too many LINE messages; please retry later",
             "webhook rate-limit service temporarily unavailable; please retry later",
+        )
+    }
+
+    /// Maps this failure to a client-safe HTTP error for MFA verification/disable endpoints.
+    pub fn into_mfa_api_error(self, trace_id: &str) -> ApiError {
+        self.into_http_error(
+            trace_id,
+            "too many MFA attempts; please retry later",
+            "authentication service temporarily unavailable; please retry later",
         )
     }
 
@@ -228,6 +241,70 @@ impl CustomerWebhookRateLimiter {
     }
 }
 
+/// Pluggable fixed-window rate limiter protecting TOTP MFA verification and disable endpoints.
+#[derive(Clone)]
+pub struct MfaRateLimiter {
+    store: Arc<dyn RateLimitStore>,
+    max_attempts: u32,
+    window_secs: u64,
+}
+
+impl Default for MfaRateLimiter {
+    fn default() -> Self {
+        Self::with_default_limits(Arc::new(InMemoryRateLimitStore::new()))
+    }
+}
+
+impl MfaRateLimiter {
+    /// Creates an in-memory [`MfaRateLimiter`] allowing `max_attempts` per `window`.
+    pub fn new(max_attempts: u32, window: Duration) -> Self {
+        Self::with_store(
+            Arc::new(InMemoryRateLimitStore::new()),
+            max_attempts,
+            window,
+        )
+    }
+
+    /// Creates an [`MfaRateLimiter`] backed by a shared [`RateLimitStore`] using default limits.
+    pub fn with_default_limits(store: Arc<dyn RateLimitStore>) -> Self {
+        Self::with_store(
+            store,
+            DEFAULT_MFA_MAX_ATTEMPTS,
+            Duration::from_secs(DEFAULT_MFA_WINDOW_SECS),
+        )
+    }
+
+    /// Creates an [`MfaRateLimiter`] backed by a shared [`RateLimitStore`].
+    pub fn with_store(store: Arc<dyn RateLimitStore>, max_attempts: u32, window: Duration) -> Self {
+        Self {
+            store,
+            max_attempts: max_attempts.max(1),
+            window_secs: window.as_secs().max(1),
+        }
+    }
+
+    /// Applies composite rate limiting on `user_id` (`max_attempts`) and `client_ip`
+    /// (`3 * max_attempts`) without incrementing any bucket when a request is rejected.
+    pub async fn check_and_record_mfa(
+        &self,
+        client_ip: &str,
+        user_id: uuid::Uuid,
+    ) -> Result<(), RateLimitError> {
+        let user_key = format!("mfa:user:{user_id}");
+        let ip_key = format!("mfa:ip:{}", client_ip.trim());
+        let ip_limit = self
+            .max_attempts
+            .saturating_mul(MFA_IP_RATE_LIMIT_MULTIPLIER);
+
+        evaluate_buckets(
+            self.store.as_ref(),
+            &[(&user_key, self.max_attempts), (&ip_key, ip_limit)],
+            self.window_secs,
+        )
+        .await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,5 +461,44 @@ mod tests {
             webhook_err.retry_after_secs,
             Some(STORE_UNAVAILABLE_RETRY_AFTER_SECS)
         );
+    }
+
+    #[tokio::test]
+    async fn mfa_rate_limiter_limits_per_user_and_fails_closed() {
+        let limiter = MfaRateLimiter::new(2, Duration::from_secs(60));
+        let user_a = uuid::Uuid::new_v4();
+        let user_b = uuid::Uuid::new_v4();
+
+        assert!(
+            limiter
+                .check_and_record_mfa("203.0.113.1", user_a)
+                .await
+                .is_ok()
+        );
+        assert!(
+            limiter
+                .check_and_record_mfa("203.0.113.2", user_a)
+                .await
+                .is_ok()
+        );
+        assert!(matches!(
+            limiter.check_and_record_mfa("203.0.113.3", user_a).await,
+            Err(RateLimitError::Limited { .. })
+        ));
+        assert!(
+            limiter
+                .check_and_record_mfa("203.0.113.1", user_b)
+                .await
+                .is_ok()
+        );
+
+        let failing = MfaRateLimiter::with_default_limits(Arc::new(FailingRateLimitStore));
+        assert_eq!(
+            failing.check_and_record_mfa("203.0.113.1", user_a).await,
+            Err(RateLimitError::StoreUnavailable)
+        );
+        let api_err = RateLimitError::StoreUnavailable.into_mfa_api_error("trace-mfa");
+        assert_eq!(api_err.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(api_err.code, "RATE_LIMIT_UNAVAILABLE");
     }
 }

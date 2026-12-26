@@ -19,6 +19,7 @@ fn production_lookup(key: &str) -> Option<String> {
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
         "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
+        "MFA_ENCRYPTION_KEY" => Some("prod-mfa-encryption-secret-key-at-least-32-bytes".to_owned()),
         _ => None,
     }
 }
@@ -54,6 +55,7 @@ fn production_config_defaults_simulator_off_and_rejects_default_secrets() {
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
         "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
+        "MFA_ENCRYPTION_KEY" => Some("prod-mfa-encryption-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" => Some(" true ".to_owned()),
         _ => None,
     })
@@ -160,6 +162,23 @@ fn production_config_rejects_default_secrets_and_simulator() {
     cfg.audit_hmac_key = Some(SecretString::from(
         "prod-audit-hmac-secret-key-at-least-32-bytes",
     ));
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::MissingEnv("MFA_ENCRYPTION_KEY"))
+    ));
+
+    cfg.mfa.encryption_key = Some(cfg.jwt_secret.clone());
+    assert!(matches!(
+        cfg.validate(),
+        Err(ConfigError::InsecureConfig {
+            key: "MFA_ENCRYPTION_KEY",
+            ..
+        })
+    ));
+
+    cfg.mfa.encryption_key = Some(SecretString::from(
+        "prod-mfa-encryption-secret-key-at-least-32-bytes",
+    ));
     assert!(cfg.validate().is_ok());
 }
 
@@ -212,6 +231,8 @@ fn legacy_prod_mocks_flag_cannot_bypass_production_invariants() {
         ("ENABLE_METRICS_ENDPOINT", "true"),
         ("AUDIT_HMAC_KEY", ""),
         ("AUDIT_HMAC_KEY", "   "),
+        ("MFA_ENCRYPTION_KEY", ""),
+        ("MFA_ENCRYPTION_KEY", "   "),
     ];
     for legacy_value in [None, Some("false"), Some("true")] {
         for (target_key, value) in cases {
@@ -328,6 +349,9 @@ fn config_validate_rejects_short_jwt_in_dev_and_missing_provider_keys_in_prod() 
     cfg.operational_endpoints = OperationalEndpointsConfig::all_disabled();
     cfg.audit_hmac_key = Some(SecretString::from(
         "prod-audit-hmac-secret-key-at-least-32-bytes",
+    ));
+    cfg.mfa.encryption_key = Some(SecretString::from(
+        "prod-mfa-encryption-secret-key-at-least-32-bytes",
     ));
     cfg.jwt_secret = SecretString::from("prod-strong-jwt-secret-key-with-more-than-32-bytes");
     cfg.enable_line_simulator = false;
@@ -518,6 +542,9 @@ fn production_requires_https_gateway_and_empty_default_cors() {
             "PAYMENT_GATEWAY_BASE_URL" => Some(url.clone()),
             "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
             "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
+            "MFA_ENCRYPTION_KEY" => {
+                Some("prod-mfa-encryption-secret-key-at-least-32-bytes".to_owned())
+            }
             "ALLOW_PROD_MOCKS" => allow.clone(),
             _ => None,
         })
@@ -719,6 +746,7 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
         "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
+        "MFA_ENCRYPTION_KEY" => Some("prod-mfa-encryption-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
         _ => None,
     });
@@ -744,6 +772,7 @@ fn metrics_bearer_token_validates_length_and_production_requirement() {
         "PAYMENT_GATEWAY_BASE_URL" => Some("https://psp.example.com".to_owned()),
         "PAYMENT_GATEWAY_API_KEY" => Some("sk-psp-test".to_owned()),
         "AUDIT_HMAC_KEY" => Some("prod-audit-hmac-secret-key-at-least-32-bytes".to_owned()),
+        "MFA_ENCRYPTION_KEY" => Some("prod-mfa-encryption-secret-key-at-least-32-bytes".to_owned()),
         "TEMPORAL_ENABLED" | "ENABLE_METRICS_ENDPOINT" => Some("true".to_owned()),
         "METRICS_BEARER_TOKEN" => {
             Some("metrics-scrape-token-that-is-over-32-bytes-long".to_owned())
@@ -1015,6 +1044,9 @@ fn llm_fallback_provider_validates_distinct_and_production_invariants() {
     ));
     prod_cfg.audit_hmac_key = Some(SecretString::from(
         "prod-audit-hmac-secret-key-at-least-32-bytes",
+    ));
+    prod_cfg.mfa.encryption_key = Some(SecretString::from(
+        "prod-mfa-encryption-secret-key-at-least-32-bytes",
     ));
     prod_cfg.llm_provider = LlmProviderKind::OpenAi;
     prod_cfg.openai_api_key = Some(SecretString::from("sk-openai-prod"));
@@ -1388,12 +1420,47 @@ fn mfa_config_validates_key_length_and_falls_back_to_jwt_secret() {
     ));
 
     let dedicated = AppConfig::from_lookup(|key| match key {
+        "MFA_KEY_ID" => Some("mfa-v2".to_owned()),
         "MFA_ENCRYPTION_KEY" => Some("dedicated-mfa-encryption-key-32-bytes-minimum".to_owned()),
+        "MFA_PREVIOUS_ENCRYPTION_KEYS" => {
+            Some("mfa-v1=previous-mfa-encryption-key-32-bytes-min".to_owned())
+        }
         _ => None,
     })
     .unwrap();
+    assert_eq!(dedicated.mfa.key_id, "mfa-v2");
     assert_eq!(
         dedicated.effective_mfa_encryption_key().expose_secret(),
         "dedicated-mfa-encryption-key-32-bytes-minimum"
     );
+    assert_eq!(dedicated.mfa.previous_encryption_keys.len(), 1);
+    assert_eq!(dedicated.mfa.previous_encryption_keys[0].0, "mfa-v1");
+
+    let dup_kid = AppConfig::from_lookup(|key| match key {
+        "MFA_KEY_ID" => Some("mfa-v2".to_owned()),
+        "MFA_ENCRYPTION_KEY" => Some("dedicated-mfa-encryption-key-32-bytes-minimum".to_owned()),
+        "MFA_PREVIOUS_ENCRYPTION_KEYS" => {
+            Some("mfa-v2=previous-mfa-encryption-key-32-bytes-min".to_owned())
+        }
+        _ => None,
+    });
+    assert!(matches!(
+        dup_kid,
+        Err(ConfigError::InvalidValue {
+            key: "MFA_PREVIOUS_ENCRYPTION_KEYS",
+            ..
+        })
+    ));
+
+    let bad_kid = AppConfig::from_lookup(|key| match key {
+        "MFA_KEY_ID" => Some("bad:kid".to_owned()),
+        _ => None,
+    });
+    assert!(matches!(
+        bad_kid,
+        Err(ConfigError::InvalidValue {
+            key: "MFA_KEY_ID",
+            ..
+        })
+    ));
 }

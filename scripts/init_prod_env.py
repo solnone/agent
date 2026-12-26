@@ -6,6 +6,7 @@ Auto-generates URL-safe hexadecimal secrets for internal credentials:
   - POSTGRES_PASSWORD (48 hex chars / 24 bytes)
   - TEMPORAL_POSTGRES_PASSWORD (48 hex chars / 24 bytes)
   - JWT_SECRET (64 hex chars / 32 bytes)
+  - MFA_ENCRYPTION_KEY (64 hex chars / 32 bytes)
   - AUDIT_HMAC_KEY (64 hex chars / 32 bytes)
   - METRICS_BEARER_TOKEN (64 hex chars / 32 bytes)
 
@@ -34,6 +35,7 @@ AUTO_GENERATED_BYTES: dict[str, int] = {
     "POSTGRES_PASSWORD": 24,
     "TEMPORAL_POSTGRES_PASSWORD": 24,
     "JWT_SECRET": 32,
+    "MFA_ENCRYPTION_KEY": 32,
     "AUDIT_HMAC_KEY": 32,
     "METRICS_BEARER_TOKEN": 32,
 }

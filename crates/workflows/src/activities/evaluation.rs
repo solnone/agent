@@ -122,7 +122,7 @@ pub(super) async fn run_escalate_approval(
     Ok(())
 }
 
-pub(super) async fn run_apply_human_decision(
+async fn ensure_decision_recorded_idempotently(
     act: &RefundActivities,
     input: &ApplyHumanDecisionInput,
 ) -> Result<(), ActivityError> {
@@ -136,9 +136,33 @@ pub(super) async fn run_apply_human_decision(
         )
         .await
     {
-        Ok(_) | Err(DomainError::Conflict(_)) => {}
-        Err(err) => return Err(map_domain_error(err)),
+        Ok(_) => Ok(()),
+        Err(DomainError::Conflict(msg)) => {
+            let existing = act
+                .approvals
+                .find_by_id(input.approval_task_id)
+                .await
+                .map_err(map_domain_error)?;
+            if matches!(
+                existing,
+                Some(task)
+                    if task.decided_by == Some(input.actor_id)
+                        && task.decision == Some(input.decision)
+            ) {
+                Ok(())
+            } else {
+                Err(map_domain_error(DomainError::Conflict(msg)))
+            }
+        }
+        Err(err) => Err(map_domain_error(err)),
     }
+}
+
+pub(super) async fn run_apply_human_decision(
+    act: &RefundActivities,
+    input: &ApplyHumanDecisionInput,
+) -> Result<(), ActivityError> {
+    ensure_decision_recorded_idempotently(act, input).await?;
 
     let target_status = match input.decision {
         domain::ApprovalDecisionKind::Approve => RefundCaseStatus::RefundExecuting,

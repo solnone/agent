@@ -1,13 +1,17 @@
 //! Self-service RFC 6238 TOTP MFA enrollment, verification, status, and disable endpoints.
 
-use std::fmt;
+use std::{fmt, net::SocketAddr};
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Extension, Json,
+    extract::{ConnectInfo, State},
+    http::{HeaderMap, StatusCode},
+};
 use chrono::Utc;
 use domain::NewAuditLog;
 use infrastructure::{
-    TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS, build_otpauth_uri, encode_base32_nopad,
-    generate_totp_secret, verify_totp_code,
+    MAX_USER_PASSWORD_LEN, TOTP_DIGITS, TOTP_ISSUER, TOTP_PERIOD_SECS, build_otpauth_uri,
+    encode_base32_nopad, generate_totp_secret, verify_totp_code,
 };
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
@@ -20,7 +24,7 @@ use crate::{
         auth::verify_password_guarded,
         common::{actor_type_for_role, append_audit_logged},
     },
-    middleware::{AuthenticatedUser, TraceId},
+    middleware::{AuthenticatedUser, TraceId, extract_client_ip},
     state::AppState,
 };
 
@@ -110,6 +114,7 @@ async fn audit_mfa_event(
     trace_id: &str,
     user: &domain::User,
     action: &'static str,
+    payload_json: serde_json::Value,
 ) {
     append_audit_logged(
         state,
@@ -121,10 +126,81 @@ async fn audit_mfa_event(
             actor_type: actor_type_for_role(user.role),
             actor_id: user.id.to_string(),
             action: action.to_owned(),
-            payload_json: json!({ "mfa_enabled": user.mfa_enabled }),
+            payload_json,
         },
     )
     .await;
+}
+
+async fn enforce_mfa_rate_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
+    user_id: uuid::Uuid,
+    operation: &'static str,
+    trace_id: &str,
+) -> Result<String, ApiError> {
+    let client_ip = extract_client_ip(
+        headers,
+        connect_info.map(|Extension(ConnectInfo(addr))| addr.ip()),
+        &state.trusted_proxy_cidrs,
+    );
+    if let Err(rate_err) = state
+        .mfa_rate_limiter
+        .check_and_record_mfa(&client_ip, user_id)
+        .await
+    {
+        metrics::counter!(
+            "auth_mfa_failures_total",
+            "operation" => operation,
+            "reason" => "rate_limited"
+        )
+        .increment(1);
+        tracing::warn!(operation, client_ip, trace_id, "MFA request rate limited");
+        return Err(rate_err.into_mfa_api_error(trace_id));
+    }
+    Ok(client_ip)
+}
+
+async fn record_mfa_failure(
+    state: &AppState,
+    trace_id: &str,
+    user: &domain::User,
+    operation: &'static str,
+    reason: &'static str,
+    client_ip: &str,
+    action: &'static str,
+) {
+    metrics::counter!(
+        "auth_mfa_failures_total",
+        "operation" => operation,
+        "reason" => reason
+    )
+    .increment(1);
+    tracing::warn!(
+        operation,
+        reason,
+        client_ip,
+        trace_id,
+        "MFA operation rejected"
+    );
+    audit_mfa_event(
+        state,
+        trace_id,
+        user,
+        action,
+        json!({ "client_ip": client_ip, "reason": reason }),
+    )
+    .await;
+}
+
+fn invalid_mfa_credentials_error(trace_id: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::UNAUTHORIZED,
+        "INVALID_MFA_CREDENTIALS",
+        "invalid password or multi-factor authentication code",
+    )
+    .with_trace_id(trace_id)
 }
 
 /// Returns the caller's current MFA enrollment state.
@@ -182,7 +258,14 @@ pub async fn mfa_enroll(
 
     let secret_base32 = encode_base32_nopad(&secret);
     let otpauth_uri = build_otpauth_uri(TOTP_ISSUER, &user.email, &secret_base32);
-    audit_mfa_event(&state, &trace_id, &user, "USER_MFA_ENROLL_STARTED").await;
+    audit_mfa_event(
+        &state,
+        &trace_id,
+        &user,
+        "USER_MFA_ENROLL_STARTED",
+        json!({ "mfa_enabled": user.mfa_enabled }),
+    )
+    .await;
 
     Ok(Json(MfaEnrollResponse {
         secret_base32,
@@ -202,15 +285,28 @@ pub async fn mfa_enroll(
     responses(
         (status = 200, description = "MFA activated; re-login with TOTP required", body = MfaToggleResponse),
         (status = 401, description = "Invalid TOTP code or unauthorized"),
-        (status = 409, description = "No pending enrollment or already enabled")
+        (status = 409, description = "No pending enrollment or already enabled"),
+        (status = 429, description = "Too many MFA attempts"),
+        (status = 503, description = "MFA rate-limiter unavailable")
     )
 )]
 pub async fn mfa_verify(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     TraceId(trace_id): TraceId,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<MfaVerifyRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
+    let client_ip = enforce_mfa_rate_limit(
+        &state,
+        &headers,
+        connect_info,
+        claims.sub,
+        "verify",
+        &trace_id,
+    )
+    .await?;
     let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if user.mfa_enabled {
         return Err(ApiError::new(
@@ -235,6 +331,16 @@ pub async fn mfa_verify(
     let Some(matched_step) = verify_totp_code(&secret, &req.totp_code, Utc::now().timestamp())
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?
     else {
+        record_mfa_failure(
+            &state,
+            &trace_id,
+            &user,
+            "verify",
+            "invalid_totp",
+            &client_ip,
+            "USER_MFA_VERIFY_FAILED",
+        )
+        .await;
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "INVALID_MFA_CODE",
@@ -248,7 +354,14 @@ pub async fn mfa_verify(
         .enable_mfa(user.id, matched_step)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    audit_mfa_event(&state, &trace_id, &updated, "USER_MFA_ENABLED").await;
+    audit_mfa_event(
+        &state,
+        &trace_id,
+        &updated,
+        "USER_MFA_ENABLED",
+        json!({ "mfa_enabled": updated.mfa_enabled }),
+    )
+    .await;
 
     Ok(Json(MfaToggleResponse { mfa_enabled: true }))
 }
@@ -261,16 +374,36 @@ pub async fn mfa_verify(
     security(("bearer_auth" = [])),
     responses(
         (status = 200, description = "MFA disabled; re-login required", body = MfaToggleResponse),
+        (status = 400, description = "Password exceeds maximum length"),
         (status = 401, description = "Invalid password or TOTP code"),
-        (status = 409, description = "MFA is not enabled")
+        (status = 409, description = "MFA is not enabled"),
+        (status = 429, description = "Too many MFA attempts"),
+        (status = 503, description = "MFA rate-limiter unavailable")
     )
 )]
 pub async fn mfa_disable(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     TraceId(trace_id): TraceId,
+    headers: HeaderMap,
+    connect_info: Option<Extension<ConnectInfo<SocketAddr>>>,
     Json(req): Json<MfaDisableRequest>,
 ) -> Result<Json<MfaToggleResponse>, ApiError> {
+    let client_ip = enforce_mfa_rate_limit(
+        &state,
+        &headers,
+        connect_info,
+        claims.sub,
+        "disable",
+        &trace_id,
+    )
+    .await?;
+    if req.password.chars().count() > MAX_USER_PASSWORD_LEN {
+        return Err(ApiError::bad_request(format!(
+            "password must not exceed {MAX_USER_PASSWORD_LEN} characters"
+        ))
+        .with_trace_id(&trace_id));
+    }
     let user = load_current_user(&state, claims.sub, &trace_id).await?;
     if !user.mfa_enabled {
         return Err(ApiError::new(
@@ -287,7 +420,17 @@ pub async fn mfa_disable(
     )
     .await?;
     if !valid_pw {
-        return Err(ApiError::unauthorized("invalid password").with_trace_id(&trace_id));
+        record_mfa_failure(
+            &state,
+            &trace_id,
+            &user,
+            "disable",
+            "invalid_credentials",
+            &client_ip,
+            "USER_MFA_DISABLE_FAILED",
+        )
+        .await;
+        return Err(invalid_mfa_credentials_error(&trace_id));
     }
     let Some(encrypted) = user.mfa_totp_secret_enc.as_deref() else {
         return Err(ApiError::from(domain::DomainError::Infrastructure(
@@ -310,12 +453,17 @@ pub async fn mfa_disable(
         None => false,
     };
     if !accepted {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "INVALID_MFA_CODE",
-            "invalid or already used multi-factor authentication code",
+        record_mfa_failure(
+            &state,
+            &trace_id,
+            &user,
+            "disable",
+            "invalid_credentials",
+            &client_ip,
+            "USER_MFA_DISABLE_FAILED",
         )
-        .with_trace_id(&trace_id));
+        .await;
+        return Err(invalid_mfa_credentials_error(&trace_id));
     }
 
     let updated = state
@@ -323,7 +471,14 @@ pub async fn mfa_disable(
         .disable_mfa(user.id)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
-    audit_mfa_event(&state, &trace_id, &updated, "USER_MFA_DISABLED").await;
+    audit_mfa_event(
+        &state,
+        &trace_id,
+        &updated,
+        "USER_MFA_DISABLED",
+        json!({ "mfa_enabled": updated.mfa_enabled }),
+    )
+    .await;
 
     Ok(Json(MfaToggleResponse { mfa_enabled: false }))
 }

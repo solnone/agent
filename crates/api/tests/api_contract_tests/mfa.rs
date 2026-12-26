@@ -136,7 +136,7 @@ async fn assert_mfa_login_anti_replay_and_disable(
     assert_eq!(replay_body["error"]["code"], "INVALID_MFA_CODE");
 
     let disable_code = current_totp(secret_b32, 1)?;
-    let (bad_pw_st, _, _) = send_json(
+    let (bad_pw_st, bad_pw_body, _) = send_json(
         router,
         Method::POST,
         "/api/v1/auth/mfa/disable",
@@ -146,6 +146,23 @@ async fn assert_mfa_login_anti_replay_and_disable(
     )
     .await?;
     assert_eq!(bad_pw_st, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_pw_body["error"]["code"], "INVALID_MFA_CREDENTIALS");
+
+    let (bad_totp_st, bad_totp_body, _) = send_json(
+        router,
+        Method::POST,
+        "/api/v1/auth/mfa/disable",
+        Some(&mfa_tok),
+        &[],
+        Some(json!({ "password": password, "totp_code": "000000" })),
+    )
+    .await?;
+    assert_eq!(bad_totp_st, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_totp_body["error"]["code"], "INVALID_MFA_CREDENTIALS");
+    assert_eq!(
+        bad_pw_body["error"]["message"],
+        bad_totp_body["error"]["message"]
+    );
 
     let (disable_st, disable_body, _) = send_json(
         router,
@@ -372,4 +389,157 @@ async fn require_mfa_policy_blocks_privileged_endpoints_until_enrolled_and_serve
     .unwrap();
     assert_eq!(asset_st, StatusCode::OK);
     assert!(asset_body.as_str().unwrap().contains("openMfaDialog"));
+}
+
+#[tokio::test]
+async fn mfa_live_middleware_blocks_pre_policy_jwt_and_unverified_mfa_session() {
+    let (mut ctx, router_before) = setup_app(false).unwrap();
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+
+    // Admin logs in while require_mfa_for_privileged_roles = false.
+    let pre_policy_tok = login_as(&router_before, "admin@example.com", "Admin123!")
+        .await
+        .unwrap();
+
+    // Enable mandatory MFA policy without re-issuing the JWT; live DB check must block it.
+    ctx.state.require_mfa_for_privileged_roles = true;
+    let router_after = build_router(ctx.state.clone());
+
+    let (blocked_st, blocked_body, _) = send_json(
+        &router_after,
+        Method::GET,
+        "/api/v1/users",
+        Some(&pre_policy_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked_st, StatusCode::FORBIDDEN);
+    assert_eq!(blocked_body["error"]["code"], "MFA_ENROLLMENT_REQUIRED");
+
+    // Self-service MFA status stays reachable so the operator can enroll.
+    let (status_st, status_body, _) = send_json(
+        &router_after,
+        Method::GET,
+        "/api/v1/auth/mfa/status",
+        Some(&pre_policy_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status_st, StatusCode::OK);
+    assert_eq!(status_body["mfa_setup_required"], true);
+
+    // Enroll MFA, then mint a token with mfa_verified=false matching current token_version:
+    // middleware must reject it with 401.
+    let _ = enroll_and_enable_mfa(&router_after, &pre_policy_tok)
+        .await
+        .unwrap();
+    let admin = ctx
+        .users
+        .find_by_email("admin@example.com")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(admin.mfa_enabled);
+    let unverified_tok = ctx
+        .state
+        .jwt_service
+        .issue_token_for_user_with_mfa(&admin, 3600, false, false)
+        .unwrap();
+    let (unverified_st, _, _) = send_json(
+        &router_after,
+        Method::GET,
+        "/api/v1/users",
+        Some(&unverified_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unverified_st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn mfa_endpoints_enforce_rate_limits_password_length_and_failure_audits() {
+    use api::rate_limiters::MfaRateLimiter;
+    use std::time::Duration;
+
+    let (mut ctx, _) = setup_app(false).unwrap();
+    ctx.state.mfa_rate_limiter = MfaRateLimiter::new(3, Duration::from_secs(60));
+    seed_demo_data(&ctx.users, &ctx.orders).await.unwrap();
+    let router = build_router(ctx.state.clone());
+
+    let reviewer_tok = login_as(&router, "reviewer@example.com", "Reviewer123!")
+        .await
+        .unwrap();
+
+    // Start enrollment and send one bad TOTP -> 401 + USER_MFA_VERIFY_FAILED audit log.
+    let (enroll_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/mfa/enroll",
+        Some(&reviewer_tok),
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(enroll_st, StatusCode::OK);
+
+    let (bad_verify_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/mfa/verify",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "totp_code": "000000" })),
+    )
+    .await
+    .unwrap();
+    if bad_verify_st != StatusCode::OK {
+        let entries = ctx.audit_logs.list_all_ordered(100).await.unwrap();
+        assert!(entries.iter().any(|e| e.action == "USER_MFA_VERIFY_FAILED"));
+    }
+
+    // Oversized password on disable -> 400 before Argon2 verification.
+    let oversized_pw = "a".repeat(infrastructure::MAX_USER_PASSWORD_LEN + 1);
+    let (bad_pw_len_st, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/mfa/disable",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "password": oversized_pw, "totp_code": "123456" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bad_pw_len_st, StatusCode::BAD_REQUEST);
+
+    // Third attempt consumes budget; fourth returns 429 RATE_LIMITED with Retry-After.
+    let _ = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/mfa/verify",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "totp_code": "111111" })),
+    )
+    .await
+    .unwrap();
+    let (limited_st, limited_body, limited_headers) = send_json(
+        &router,
+        Method::POST,
+        "/api/v1/auth/mfa/verify",
+        Some(&reviewer_tok),
+        &[],
+        Some(json!({ "totp_code": "222222" })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(limited_st, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited_body["error"]["code"], "RATE_LIMITED");
+    assert!(limited_headers.contains_key(axum::http::header::RETRY_AFTER));
 }

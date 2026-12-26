@@ -387,13 +387,14 @@ where
     }
 }
 
-pub(super) fn parse_jwt_previous_secrets<F>(
+fn parse_keyed_secrets<F>(
     get: &F,
+    key: &'static str,
 ) -> Result<Vec<(String, SecretString)>, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let Some(raw) = env_non_empty(get, "JWT_PREVIOUS_SECRETS") else {
+    let Some(raw) = env_non_empty(get, key) else {
         return Ok(Vec::new());
     };
     let mut entries = Vec::new();
@@ -404,7 +405,7 @@ where
         }
         let Some((kid, secret)) = trimmed.split_once('=') else {
             return Err(ConfigError::InvalidValue {
-                key: "JWT_PREVIOUS_SECRETS",
+                key,
                 reason: "entries must be formatted as 'kid=secret'".to_owned(),
             });
         };
@@ -412,13 +413,22 @@ where
         let secret = secret.trim();
         if kid.is_empty() || secret.is_empty() {
             return Err(ConfigError::InvalidValue {
-                key: "JWT_PREVIOUS_SECRETS",
+                key,
                 reason: "both kid and secret must be non-empty".to_owned(),
             });
         }
         entries.push((kid.to_owned(), SecretString::from(secret.to_owned())));
     }
     Ok(entries)
+}
+
+pub(super) fn parse_jwt_previous_secrets<F>(
+    get: &F,
+) -> Result<Vec<(String, SecretString)>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    parse_keyed_secrets(get, "JWT_PREVIOUS_SECRETS")
 }
 
 pub(super) fn parse_operational_endpoints<F>(
@@ -605,7 +615,9 @@ where
     F: Fn(&str) -> Option<String>,
 {
     Ok(MfaConfig {
+        key_id: env_or_default(get, "MFA_KEY_ID", crate::totp::DEFAULT_MFA_KEY_ID),
         encryption_key: env_non_empty(get, "MFA_ENCRYPTION_KEY").map(SecretString::from),
+        previous_encryption_keys: parse_keyed_secrets(get, "MFA_PREVIOUS_ENCRYPTION_KEYS")?,
         require_for_privileged_roles: parse_bool_env(
             get,
             "REQUIRE_MFA_FOR_PRIVILEGED_ROLES",

@@ -141,6 +141,11 @@ impl RefundWorkflow {
         _ctx: &WorkflowContextView,
         input: &HumanDecisionUpdate,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.validate_human_decision_state(input)
+            .map_err(Into::into)
+    }
+
+    fn validate_human_decision_state(&self, input: &HumanDecisionUpdate) -> Result<(), String> {
         if !matches!(
             self.phase,
             RefundCaseStatus::PendingHumanApproval | RefundCaseStatus::EscalatedApproval
@@ -148,23 +153,23 @@ impl RefundWorkflow {
             return Err(format!(
                 "workflow is in phase {}, not awaiting human approval",
                 self.phase
-            )
-            .into());
+            ));
         }
         if self.pending_decision.is_some() {
-            return Err("human decision has already been submitted".into());
+            return Err("human decision has already been submitted".to_owned());
         }
         if self.approval_task_id != Some(input.task_id) {
             return Err(format!(
                 "approval task mismatch: expected {:?}, got {}",
                 self.approval_task_id, input.task_id
-            )
-            .into());
+            ));
         }
         if input.decision == ApprovalDecisionKind::RequestInfo
             && self.request_info_rounds >= self.timings.max_request_info_rounds
         {
-            return Err("maximum request-info rounds exceeded; approve or reject this case".into());
+            return Err(
+                "maximum request-info rounds exceeded; approve or reject this case".to_owned(),
+            );
         }
         Ok(())
     }
@@ -290,6 +295,7 @@ async fn handle_human_review_step(
             let prompt = domain::redact_pii_string(&raw_prompt);
             let next_round = ctx.state_mut(|s| {
                 s.approval_task_id = None;
+                s.pending_decision = None;
                 s.sla_escalated = false;
                 s.clarification_turns = 0;
                 s.consecutive_llm_failures = 0;
@@ -771,12 +777,8 @@ async fn wait_and_apply_human_decision(
     }
 
     let (decision, apply_input) = ctx
-        .state_mut(|s| take_pending_human_decision_input(s, eval.case_id))
-        .ok_or_else(|| {
-            ApplicationFailure::non_retryable(anyhow::anyhow!(
-                "human decision missing after wait_condition completed"
-            ))
-        })?;
+        .state_mut(|s| take_pending_human_decision_input(s, eval.case_id, task_id))
+        .map_err(|msg| ApplicationFailure::non_retryable(anyhow::anyhow!(msg)))?;
 
     ctx.execute_activity(
         RefundActivities::apply_human_decision,
@@ -804,8 +806,20 @@ async fn wait_and_apply_human_decision(
 fn take_pending_human_decision_input(
     s: &mut RefundWorkflow,
     case_id: Uuid,
-) -> Option<(HumanDecisionUpdate, ApplyHumanDecisionInput)> {
-    let d = s.pending_decision.take()?;
+    expected_task_id: Uuid,
+) -> Result<(HumanDecisionUpdate, ApplyHumanDecisionInput), String> {
+    let Some(d) = s.pending_decision.take() else {
+        return Err("human decision missing after wait_condition completed".to_owned());
+    };
+    if d.task_id != expected_task_id {
+        return Err(format!(
+            "pending human decision task mismatch: expected {expected_task_id}, got {}",
+            d.task_id
+        ));
+    }
+    // Clear approval_task_id before awaiting apply_human_decision so concurrent
+    // submit_human_decision updates cannot slip into pending_decision while in flight.
+    s.approval_task_id = None;
     let trace_id = d
         .trace_id
         .as_deref()
@@ -829,7 +843,7 @@ fn take_pending_human_decision_input(
         note: d.note.clone(),
         traceparent,
     };
-    Some((d, inp))
+    Ok((d, inp))
 }
 
 async fn execute_and_reconcile_refund(
@@ -1395,6 +1409,82 @@ mod tests {
         assert_eq!(
             scrubbed,
             "聯絡 [REDACTED_EMAIL]，電話 [REDACTED_PHONE]，卡號 [REDACTED_CARD]"
+        );
+    }
+
+    fn sample_human_decision(task_id: Uuid, decision: ApprovalDecisionKind) -> HumanDecisionUpdate {
+        HumanDecisionUpdate {
+            task_id,
+            actor_id: Uuid::new_v4(),
+            decision,
+            note: Some("note".to_owned()),
+            trace_id: None,
+            traceparent: None,
+        }
+    }
+
+    #[test]
+    fn validate_human_decision_state_enforces_phase_task_duplicate_and_round_limits() {
+        let task_id = Uuid::new_v4();
+        let mut state = test_workflow_state();
+        let approve = sample_human_decision(task_id, ApprovalDecisionKind::Approve);
+
+        // Wrong phase rejected.
+        assert!(state.validate_human_decision_state(&approve).is_err());
+
+        state.phase = RefundCaseStatus::PendingHumanApproval;
+        state.approval_task_id = Some(task_id);
+        assert!(state.validate_human_decision_state(&approve).is_ok());
+
+        // Mismatched task_id rejected.
+        let wrong_task = sample_human_decision(Uuid::new_v4(), ApprovalDecisionKind::Approve);
+        assert!(state.validate_human_decision_state(&wrong_task).is_err());
+
+        // Duplicate submission rejected while pending_decision is occupied.
+        state.pending_decision = Some(approve.clone());
+        assert!(state.validate_human_decision_state(&approve).is_err());
+        state.pending_decision = None;
+
+        // RequestInfo blocked once max_request_info_rounds is reached.
+        state.request_info_rounds = state.timings.max_request_info_rounds;
+        let req_info = sample_human_decision(task_id, ApprovalDecisionKind::RequestInfo);
+        assert!(state.validate_human_decision_state(&req_info).is_err());
+    }
+
+    #[test]
+    fn take_pending_human_decision_clears_approval_task_and_checks_task_id() {
+        let task_id = Uuid::new_v4();
+        let case_id = Uuid::new_v4();
+        let mut state = test_workflow_state();
+        state.phase = RefundCaseStatus::PendingHumanApproval;
+        state.approval_task_id = Some(task_id);
+        state.pending_decision = Some(sample_human_decision(
+            task_id,
+            ApprovalDecisionKind::RequestInfo,
+        ));
+
+        // Mismatched expected_task_id fails non-retryably.
+        let mismatch = take_pending_human_decision_input(&mut state, case_id, Uuid::new_v4());
+        assert!(mismatch.is_err());
+
+        // Restore pending decision and verify consumption clears approval_task_id so a
+        // concurrent update arriving while apply_human_decision is in flight is rejected.
+        state.pending_decision = Some(sample_human_decision(
+            task_id,
+            ApprovalDecisionKind::RequestInfo,
+        ));
+        let (taken, inp) = take_pending_human_decision_input(&mut state, case_id, task_id)
+            .expect("expected valid decision");
+        assert_eq!(taken.task_id, task_id);
+        assert_eq!(inp.approval_task_id, task_id);
+        assert_eq!(state.approval_task_id, None);
+        assert!(state.pending_decision.is_none());
+
+        let concurrent_approve = sample_human_decision(task_id, ApprovalDecisionKind::Approve);
+        assert!(
+            state
+                .validate_human_decision_state(&concurrent_approve)
+                .is_err()
         );
     }
 }

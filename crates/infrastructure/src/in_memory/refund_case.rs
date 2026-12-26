@@ -170,9 +170,10 @@ impl RefundCaseRepository for InMemoryRefundCaseRepository {
         let case = guard
             .get_mut(&id)
             .ok_or_else(|| DomainError::NotFound(format!("refund case {id} not found")))?;
-        if case.order_id != order_id && !case.status.can_change_order() {
+        if !case.status.can_edit_request_details() {
             return Err(DomainError::Conflict(
-                "cannot change the order after refund execution or case closure".to_owned(),
+                "cannot modify refund request details after refund execution or case closure"
+                    .to_owned(),
             ));
         }
         case.order_id = order_id;
