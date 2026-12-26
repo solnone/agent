@@ -32,6 +32,11 @@ pub struct Model {
         comment = "Cached JSON response payload"
     )]
     pub response_body: Option<Json>,
+    #[sea_orm(
+        nullable,
+        comment = "Per-acquisition fencing token preventing stale workers from overwriting a newer lease"
+    )]
+    pub lease_token: Option<Uuid>,
     #[sea_orm(comment = "Expiration timestamp after which the key may be purged (UTC)")]
     pub expires_at: DateTimeWithTimeZone,
 }

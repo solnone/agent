@@ -6403,6 +6403,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "temporalio-client",
  "temporalio-sdk",
  "tokio",
  "tower",

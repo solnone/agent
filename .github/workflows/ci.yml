@@ -136,10 +136,19 @@ jobs:
           for f in crates/api/assets/ops/*.js crates/api/assets/ops/modules/*.js; do
             node --check "$f"
           done
-      - name: Validate Grafana JSON and Prometheus YAML manifests
+      - name: Validate Grafana JSON, Prometheus rules, and Temporal dynamic config
         run: |
           python -m pip install --quiet pyyaml
-          python -c "import json, yaml; json.load(open('deploy/grafana/refund-agent-overview.json', encoding='utf-8')); [yaml.safe_load(open(f, encoding='utf-8')) for f in ['deploy/prometheus/llm-alerts.yml.example', 'deploy/prometheus/ops-alerts.yml.example', 'deploy/prometheus/llm-cost-rules.yml.example']]; print('manifests OK')"
+          python -c "import json, yaml; json.load(open('deploy/grafana/refund-agent-overview.json', encoding='utf-8')); [yaml.safe_load(open(f, encoding='utf-8')) for f in ['deploy/prometheus/llm-alerts.yml.example', 'deploy/prometheus/ops-alerts.yml.example', 'deploy/prometheus/llm-cost-rules.yml.example', 'deploy/temporal/dynamicconfig/production-sql.yaml']]; print('manifests OK')"
+      - name: Validate Prometheus rules with promtool
+        run: |
+          docker run --rm --entrypoint promtool \
+            -v "${GITHUB_WORKSPACE}/deploy/prometheus:/rules:ro" \
+            prom/prometheus:v3.2.1 \
+            check rules \
+            /rules/llm-alerts.yml.example \
+            /rules/ops-alerts.yml.example \
+            /rules/llm-cost-rules.yml.example
 
   docker-build:
     name: Docker Build Smoke Check

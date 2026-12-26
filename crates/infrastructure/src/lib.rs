@@ -42,7 +42,7 @@ pub use audit::{
     compute_entry_hash_for_shard_with_key, redact_pii, verify_audit_chain, verify_audit_chain_from,
     verify_audit_chain_from_with_key, verify_audit_chain_with_key, verify_audit_log_stream,
     verify_audit_log_stream_with_key, verify_audit_log_window_with_key,
-    verify_audit_shards_incremental,
+    verify_audit_shard_window_with_key, verify_audit_shards_incremental,
 };
 pub use audit_checkpoint::{
     AuditVerifyCheckpointStore, InMemoryAuditVerifyCheckpointStore, PgAuditVerifyCheckpointStore,
@@ -97,13 +97,15 @@ pub use metrics_exporter::{
 };
 pub use notification_outbox::{
     DeliveryAttemptResult, NotificationOutboxService, OutboxBatchSummary,
-    compute_retry_backoff_secs, line_retry_key_for_notification,
+    compute_retry_backoff_secs, line_retry_key_for_notification, line_retry_key_from_seed,
 };
 pub use payment_gateway::{
     FaultMode, HttpPaymentGateway, MockPaymentGateway, build_payment_gateway,
 };
 pub use rate_limit::{InMemoryRateLimitStore, PgRateLimitStore};
-pub use readiness::{PgReadinessProbe, ReadinessProbe, StubReadinessProbe};
+pub use readiness::{
+    CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe, StubReadinessProbe,
+};
 pub use refund_execution::{
     ExecuteRefundCommand, ExecuteRefundOutcome, ReconcileCaseLatestCommand, ReconcileRefundCommand,
     ReconcileRefundOutcome, RefundExecutionError, RefundExecutionService,

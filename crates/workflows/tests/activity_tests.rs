@@ -1219,6 +1219,101 @@ async fn ingest_line_image_activity_stores_valid_and_rejects_spoofed_images() {
 }
 
 #[tokio::test]
+async fn mark_case_terminal_preserves_approvals_on_illegal_transition_and_expires_on_terminal() {
+    let harness = common::setup_harness().await.unwrap();
+    let env = ActivityEnvironment::builder()
+        .register_activities(harness.activities.clone())
+        .build();
+
+    let eval_review = env
+        .run(
+            RefundActivities::evaluate_eligibility_and_prepare_case,
+            eval_input("term-ord", "ORD-2026-001", 3_500),
+        )
+        .await
+        .unwrap();
+    let task_id = eval_review.approval_task_id.unwrap();
+
+    // Illegal PendingHumanApproval -> Expired must fail non-retryably and keep the approval open.
+    let err = env
+        .run(
+            RefundActivities::mark_case_terminal,
+            MarkCaseTerminalInput {
+                trace_id: "trace-illegal".to_owned(),
+                case_id: eval_review.case_id,
+                target_status: RefundCaseStatus::Expired,
+                reason: "illegal transition".to_owned(),
+                traceparent: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        temporalio_sdk::testing::ActivityEnvironmentError::Activity(
+            temporalio_sdk::activities::ActivityError::Application(ref app)
+        ) if app.is_non_retryable()
+    ));
+    assert_eq!(
+        harness
+            .approvals
+            .find_by_id(task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Pending
+    );
+
+    // Escalate, then validly transition EscalatedApproval -> FailedManualReview;
+    // the open approval task must now be marked Expired.
+    env.run(
+        RefundActivities::escalate_approval_task,
+        workflows::types::EscalateApprovalInput {
+            workflow_id: "wf-term-ord".to_owned(),
+            trace_id: "trace-esc".to_owned(),
+            case_id: eval_review.case_id,
+            approval_task_id: task_id,
+            traceparent: None,
+        },
+    )
+    .await
+    .unwrap();
+    env.run(
+        RefundActivities::mark_case_terminal,
+        MarkCaseTerminalInput {
+            trace_id: "trace-valid-term".to_owned(),
+            case_id: eval_review.case_id,
+            target_status: RefundCaseStatus::FailedManualReview,
+            reason: "escalated timeout".to_owned(),
+            traceparent: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        harness
+            .cases
+            .find_by_id(eval_review.case_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        RefundCaseStatus::FailedManualReview
+    );
+    assert_eq!(
+        harness
+            .approvals
+            .find_by_id(task_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        ApprovalStatus::Expired
+    );
+}
+
+#[tokio::test]
 async fn mark_case_terminal_escalates_executing_and_reconciling_cases() {
     let harness = common::setup_harness().await.unwrap();
     let env = ActivityEnvironment::builder()

@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use domain::{
     AuditLogEntry, CaseAttachment, CaseListFilter, RefundCase, RefundCaseStatus, RefundTransaction,
 };
-use infrastructure::verify_audit_log_window_with_key;
+use infrastructure::{verify_audit_log_window_with_key, verify_audit_shard_window_with_key};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
@@ -174,6 +174,7 @@ pub struct AuditLogQuery {
 pub struct AuditVerifyQuery {
     pub after_id: Option<i64>,
     pub max_entries: Option<u64>,
+    pub shard_id: Option<i16>,
 }
 
 /// Verification summary returned by `GET /api/v1/audit-logs/verify`.
@@ -464,15 +465,33 @@ pub async fn verify_audit_logs(
         .unwrap_or(DEFAULT_AUDIT_VERIFY_MAX_ENTRIES)
         .clamp(1, MAX_AUDIT_VERIFY_ENTRIES);
 
-    let report = verify_audit_log_window_with_key(
-        state.audit_logs.as_ref(),
-        after_id,
-        max_entries,
-        AUDIT_VERIFY_BATCH_SIZE,
-        state.audit_hmac_key.as_ref(),
-    )
-    .await
-    .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
+    let report = match query.shard_id {
+        Some(shard_id) if shard_id < 0 => {
+            return Err(
+                ApiError::bad_request("shard_id must be greater than or equal to 0")
+                    .with_trace_id(&trace_id),
+            );
+        }
+        Some(shard_id) => verify_audit_shard_window_with_key(
+            state.audit_logs.as_ref(),
+            shard_id,
+            after_id,
+            max_entries,
+            AUDIT_VERIFY_BATCH_SIZE,
+            state.audit_hmac_key.as_ref(),
+        )
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?,
+        None => verify_audit_log_window_with_key(
+            state.audit_logs.as_ref(),
+            after_id,
+            max_entries,
+            AUDIT_VERIFY_BATCH_SIZE,
+            state.audit_hmac_key.as_ref(),
+        )
+        .await
+        .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?,
+    };
 
     Ok(Json(AuditVerifyResponse {
         valid: true,

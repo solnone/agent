@@ -310,7 +310,7 @@ impl RefundActivities {
     #[activity]
     pub async fn notify_line_customer(
         self: Arc<Self>,
-        _ctx: ActivityContext,
+        ctx: ActivityContext,
         input: NotifyCustomerInput,
     ) -> Result<(), ActivityError> {
         let span = info_span!(
@@ -322,11 +322,19 @@ impl RefundActivities {
         infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             let Some(meta) = input.outbox else {
+                let info = ctx.info();
+                let retry_key = infrastructure::line_retry_key_from_seed(&format!(
+                    "ephemeral:{}:{}:{}",
+                    info.workflow_id.as_deref().unwrap_or(""),
+                    info.workflow_run_id.as_deref().unwrap_or(""),
+                    info.activity_id
+                ));
                 return send_line_ephemeral(
                     self.line_notifier.as_ref(),
                     input.reply_token.as_deref(),
                     &input.customer_line_id,
                     &input.message,
+                    &retry_key,
                 )
                 .await;
             };
@@ -391,11 +399,6 @@ impl RefundActivities {
         infrastructure::attach_parent_traceparent(&span, input.traceparent.as_deref());
         async move {
             let case = load_case(&self.cases, input.case_id).await?;
-            if input.target_status.is_terminal()
-                && let Err(err) = self.approvals.expire_open_by_case_id(case.id).await
-            {
-                warn!(case_id = %case.id, error = %err, "failed to expire open approval tasks for terminal case");
-            }
             if case.status == input.target_status || case.status.is_terminal() {
                 if case.status != input.target_status {
                     warn!(
@@ -404,6 +407,12 @@ impl RefundActivities {
                         to = %input.target_status,
                         "case already in terminal state; skipping transition"
                     );
+                }
+                if case.status.is_terminal() {
+                    self.approvals
+                        .expire_open_by_case_id(case.id)
+                        .await
+                        .map_err(map_domain_error)?;
                 }
                 return Ok(());
             }
@@ -430,6 +439,12 @@ impl RefundActivities {
                 }),
             )
             .await;
+            if input.target_status.is_terminal() {
+                self.approvals
+                    .expire_open_by_case_id(case.id)
+                    .await
+                    .map_err(map_domain_error)?;
+            }
             Ok(())
         }
         .instrument(span)
@@ -442,6 +457,7 @@ async fn send_line_ephemeral(
     reply_token: Option<&str>,
     customer_line_id: &str,
     message: &str,
+    retry_key: &str,
 ) -> Result<(), ActivityError> {
     if let Some(token) = reply_token {
         match line_notifier.reply_text(token, message).await {
@@ -452,7 +468,7 @@ async fn send_line_ephemeral(
         }
     }
     line_notifier
-        .push_text(customer_line_id, message)
+        .push_text_with_retry_key(customer_line_id, message, Some(retry_key))
         .await
         .map_err(map_domain_error)
 }

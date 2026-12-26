@@ -33,7 +33,11 @@ use crate::{
 };
 
 const STANDARD_ACTIVITY_TIMEOUT_SECS: u64 = 30;
-const NOTIFY_ACTIVITY_TIMEOUT_SECS: u64 = 15;
+const NOTIFY_ACTIVITY_TIMEOUT_SECS: u64 = 30;
+const DB_ACTIVITY_RETRY_INITIAL_SECS: u64 = 1;
+const DB_ACTIVITY_RETRY_MAX_INTERVAL_SECS: u64 = 30;
+const DB_ACTIVITY_RETRY_MAX_ATTEMPTS: u32 = 10;
+const IMAGE_INGEST_UNAVAILABLE_REPLY: &str = "目前圖片附件服務暫時忙碌，無法下載您的圖片，請稍後再重新傳送圖片，或先以文字提供您的訂單編號與退款原因。";
 const LLM_ACTIVITY_TIMEOUT_SECS: u64 = 180;
 const LLM_ACTIVITY_HEARTBEAT_TIMEOUT_SECS: u64 = 60;
 const LLM_ACTIVITY_RETRY_INITIAL_SECS: u64 = 2;
@@ -605,14 +609,42 @@ async fn resolve_signal_message_text(
         }
     });
 
-    match ctx
+    let outcome = match ctx
         .execute_activity(
             RefundActivities::ingest_line_image_attachment,
             ingest_input,
             standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
         )
-        .await?
+        .await
     {
+        Ok(outcome) => outcome,
+        Err(err @ ActivityExecutionError::Cancelled(_)) => return Err(err.into()),
+        Err(err) => {
+            if !ctx.is_replaying() {
+                let workflow_id = ctx.state(|s| s.workflow_id.clone());
+                tracing::warn!(
+                    workflow_id = %workflow_id,
+                    error = %err,
+                    "LINE image attachment ingestion failed; degrading to friendly text prompt"
+                );
+            }
+            ctx.state_mut(|s| {
+                s.phase = RefundCaseStatus::WaitingCustomerInfo;
+                s.clarification_turns = s.clarification_turns.saturating_add(1);
+                push_history_turn(
+                    &mut s.history,
+                    ConversationTurn {
+                        role: TurnRole::Assistant,
+                        text: IMAGE_INGEST_UNAVAILABLE_REPLY.to_owned(),
+                    },
+                );
+            });
+            let _ = notify_customer_best_effort(ctx, IMAGE_INGEST_UNAVAILABLE_REPLY).await?;
+            return Ok(None);
+        }
+    };
+
+    match outcome {
         IngestLineImageOutput::Stored { summary_text, .. } => Ok(Some(summary_text)),
         IngestLineImageOutput::Rejected { reason } => {
             let reply = format!(
@@ -697,7 +729,7 @@ async fn evaluate_case(
         .execute_activity(
             RefundActivities::evaluate_eligibility_and_prepare_case,
             input,
-            standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+            db_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
         )
         .await?;
 
@@ -749,7 +781,7 @@ async fn wait_and_apply_human_decision(
         ctx.execute_activity(
             RefundActivities::escalate_approval_task,
             escalate_input,
-            standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+            db_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
         )
         .await?;
         ctx.state_mut(|s| {
@@ -783,7 +815,7 @@ async fn wait_and_apply_human_decision(
     ctx.execute_activity(
         RefundActivities::apply_human_decision,
         apply_input,
-        standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+        db_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
     )
     .await?;
 
@@ -1193,7 +1225,7 @@ async fn mark_case_terminal(
             reason: reason.to_owned(),
             traceparent,
         },
-        standard_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
+        db_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS),
     )
     .await?;
     Ok(())
@@ -1298,6 +1330,19 @@ async fn dispatch_customer_notification(
 fn standard_activity_options(start_to_close_secs: u64) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(Duration::from_secs(start_to_close_secs))
         .retry_policy(RetryPolicy::builder().maximum_attempts(3).build())
+        .build()
+}
+
+fn db_activity_options(start_to_close_secs: u64) -> ActivityOptions {
+    ActivityOptions::with_start_to_close_timeout(Duration::from_secs(start_to_close_secs))
+        .retry_policy(
+            RetryPolicy::builder()
+                .initial_interval(Duration::from_secs(DB_ACTIVITY_RETRY_INITIAL_SECS))
+                .backoff_coefficient(2.0)
+                .maximum_interval(Duration::from_secs(DB_ACTIVITY_RETRY_MAX_INTERVAL_SECS))
+                .maximum_attempts(DB_ACTIVITY_RETRY_MAX_ATTEMPTS)
+                .build(),
+        )
         .build()
 }
 
@@ -1486,5 +1531,16 @@ mod tests {
                 .validate_human_decision_state(&concurrent_approve)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn db_and_notify_activity_options_match_reliability_budgets() {
+        const { assert!(NOTIFY_ACTIVITY_TIMEOUT_SECS >= 30) };
+        let opts = db_activity_options(STANDARD_ACTIVITY_TIMEOUT_SECS);
+        let retry = opts.retry_policy.expect("expected db retry policy");
+        assert_eq!(retry.initial_interval(), Duration::from_secs(1));
+        assert!((retry.backoff_coefficient() - 2.0).abs() < f64::EPSILON);
+        assert_eq!(retry.maximum_interval(), Some(Duration::from_secs(30)));
+        assert_eq!(retry.maximum_attempts(), 10);
     }
 }

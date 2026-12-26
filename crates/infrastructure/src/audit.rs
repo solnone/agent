@@ -440,13 +440,82 @@ pub struct AuditVerifyReport {
 }
 
 /// Verifies cryptographic continuity of an entire audit log repository using an optional HMAC key.
+///
+/// Walks every active shard independently via per-shard cursors so cross-shard out-of-order
+/// `BIGSERIAL` commits cannot skip entries or trigger false tampering alarms.
 pub async fn verify_audit_log_stream_with_key(
     repo: &dyn AuditLogRepository,
     batch_size: u64,
     hmac_key: Option<&SecretString>,
 ) -> Result<usize, DomainError> {
-    let report = verify_audit_log_window_with_key(repo, 0, u64::MAX, batch_size, hmac_key).await?;
+    let mut shard_states: HashMap<i16, ShardVerifyState> = HashMap::new();
+    let report =
+        verify_audit_shards_incremental(repo, &mut shard_states, u64::MAX, batch_size, hmac_key)
+            .await?;
     Ok(report.checked_entries)
+}
+
+/// Verifies a bounded window of audit entries on a single `shard_id` strictly after `after_id`.
+///
+/// Uses per-shard cursor pagination (`list_shard_after_id`) so concurrent out-of-order commits
+/// on other shards never cause skipped entries or false tampering alarms.
+pub async fn verify_audit_shard_window_with_key(
+    repo: &dyn AuditLogRepository,
+    shard_id: i16,
+    after_id: i64,
+    max_entries: u64,
+    batch_size: u64,
+    hmac_key: Option<&SecretString>,
+) -> Result<AuditVerifyReport, DomainError> {
+    let cap = max_entries.max(1);
+    let page_size = batch_size.max(1);
+    let mut cursor = after_id.max(0);
+    let mut expected_prev = if cursor > 0 {
+        repo.latest_hashes_up_to(cursor)
+            .await?
+            .remove(&shard_id)
+            .unwrap_or_else(|| GENESIS_HASH.to_owned())
+    } else {
+        GENESIS_HASH.to_owned()
+    };
+    let mut total_checked = 0usize;
+    let mut last_checked_id: Option<i64> = None;
+    let mut has_more = false;
+
+    loop {
+        let checked_u64 = u64::try_from(total_checked).unwrap_or(u64::MAX);
+        let remaining = cap.saturating_sub(checked_u64);
+        if remaining == 0 {
+            has_more = !repo
+                .list_shard_after_id(shard_id, cursor, 1)
+                .await?
+                .is_empty();
+            break;
+        }
+        let fetch_limit = remaining.min(page_size);
+        let batch = repo
+            .list_shard_after_id(shard_id, cursor, fetch_limit)
+            .await?;
+        if batch.is_empty() {
+            break;
+        }
+        verify_audit_chain_from_with_key(&batch, &expected_prev, hmac_key)?;
+        total_checked += batch.len();
+        if let Some(last) = batch.last() {
+            cursor = last.id;
+            last_checked_id = Some(last.id);
+            expected_prev.clone_from(&last.entry_hash);
+        }
+        if (batch.len() as u64) < fetch_limit {
+            break;
+        }
+    }
+
+    Ok(AuditVerifyReport {
+        checked_entries: total_checked,
+        last_checked_id,
+        has_more,
+    })
 }
 
 /// Verifies a bounded window of audit entries starting strictly after `after_id`.

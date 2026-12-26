@@ -770,6 +770,38 @@ async fn audit_logs_and_verify_endpoints_support_windowed_cursor_pagination() {
     assert_eq!(v2_body["valid"], true);
     assert_eq!(v2_body["checked_entries"], 3); // 2 remaining order logs + 1 USER_LOGIN audit log
     assert_eq!(v2_body["has_more"], false);
+
+    assert_per_shard_audit_verify(&router, &auditor_tok)
+        .await
+        .unwrap();
+}
+
+async fn assert_per_shard_audit_verify(router: &Router, auditor_tok: &str) -> TestResult {
+    // Per-shard verification accepts shard_id >= 0 and rejects negative shard_id.
+    let (bad_shard_st, _, _) = send_json(
+        router,
+        Method::GET,
+        "/api/v1/audit-logs/verify?shard_id=-1",
+        Some(auditor_tok),
+        &[],
+        None,
+    )
+    .await?;
+    assert_eq!(bad_shard_st, StatusCode::BAD_REQUEST);
+
+    let (shard_ok_st, shard_ok_body, _) = send_json(
+        router,
+        Method::GET,
+        "/api/v1/audit-logs/verify?shard_id=0&max_entries=10",
+        Some(auditor_tok),
+        &[],
+        None,
+    )
+    .await?;
+    assert_eq!(shard_ok_st, StatusCode::OK);
+    assert_eq!(shard_ok_body["valid"], true);
+    assert_eq!(shard_ok_body["checked_entries"], 6);
+    Ok(())
 }
 
 async fn fetch_audit_ids(router: &Router, token: &str, url: &str) -> TestResult<Vec<i64>> {

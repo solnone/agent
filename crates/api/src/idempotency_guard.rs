@@ -74,23 +74,31 @@ where
     };
 
     let req_hash = canonical_request_hash(req, trace_id)?;
-    if let IdempotencyBeginResult::Replay {
-        response_status,
-        response_body,
-    } = store
+    let lease_token = match store
         .begin(scope, key, &req_hash, DEFAULT_IN_PROGRESS_LEASE_SECS)
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?
     {
-        return Ok(replay_response(response_status, response_body));
-    }
+        IdempotencyBeginResult::Replay {
+            response_status,
+            response_body,
+        } => return Ok(replay_response(response_status, response_body)),
+        IdempotencyBeginResult::Acquired { lease_token } => lease_token,
+    };
 
     match op().await {
         Ok(payload) => {
             match serde_json::to_value(&payload) {
                 Ok(json_val) => {
                     if let Err(err) = store
-                        .complete(scope, key, 200, json_val, DEFAULT_COMPLETED_TTL_SECS)
+                        .complete(
+                            scope,
+                            key,
+                            lease_token,
+                            200,
+                            json_val,
+                            DEFAULT_COMPLETED_TTL_SECS,
+                        )
                         .await
                     {
                         tracing::warn!(
@@ -110,7 +118,7 @@ where
                         error = %err,
                         "failed to serialize idempotent response; releasing key instead of caching null"
                     );
-                    if let Err(rel_err) = store.release(scope, key).await {
+                    if let Err(rel_err) = store.release(scope, key, lease_token).await {
                         tracing::warn!(scope, key, trace_id, error = %rel_err, "failed to release idempotency key");
                     }
                 }
@@ -118,7 +126,7 @@ where
             Ok((StatusCode::OK, Json(payload)).into_response())
         }
         Err(err) => {
-            if let Err(rel_err) = store.release(scope, key).await {
+            if let Err(rel_err) = store.release(scope, key, lease_token).await {
                 tracing::warn!(
                     scope,
                     key,

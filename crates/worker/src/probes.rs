@@ -1,10 +1,14 @@
 //! Lightweight internal HTTP server exposing Worker liveness, readiness, and Prometheus metrics.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::{
     Json, Router,
     extract::State,
@@ -13,10 +17,50 @@ use axum::{
     routing::get,
 };
 use infrastructure::verify_bearer_secret;
-pub use infrastructure::{PgReadinessProbe, ReadinessProbe};
+pub use infrastructure::{CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe};
 use metrics_exporter_prometheus::PrometheusHandle;
 use secrecy::SecretString;
 use serde::Serialize;
+use temporalio_client::{Client, WorkflowCountOptions};
+
+const DEFAULT_TEMPORAL_READINESS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Temporal connectivity probe issuing a bounded `count_workflows` RPC.
+#[derive(Clone)]
+pub struct TemporalReadinessProbe {
+    client: Client,
+    timeout: Duration,
+}
+
+impl TemporalReadinessProbe {
+    /// Wraps a connected Temporal [`Client`] as a readiness probe.
+    pub const fn new(client: Client) -> Self {
+        Self {
+            client,
+            timeout: DEFAULT_TEMPORAL_READINESS_TIMEOUT,
+        }
+    }
+}
+
+#[async_trait]
+impl ReadinessProbe for TemporalReadinessProbe {
+    async fn check(&self) -> Result<(), String> {
+        tokio::time::timeout(
+            self.timeout,
+            self.client
+                .count_workflows("", WorkflowCountOptions::default()),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "Temporal health check timed out after {}ms",
+                self.timeout.as_millis()
+            )
+        })?
+        .map(|_| ())
+        .map_err(|err| format!("Temporal health check failed: {err}"))
+    }
+}
 
 /// Shared state served by the worker probe router.
 #[derive(Clone)]
@@ -347,5 +391,39 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(valid.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn readyz_returns_503_when_any_composite_dependency_fails() {
+        let recorder = PrometheusBuilder::new().build_recorder();
+        let composite = CompositeReadinessProbe::new([
+            (
+                "postgres",
+                Arc::new(StubProbe { result: Ok(()) }) as Arc<dyn ReadinessProbe>,
+            ),
+            (
+                "temporal",
+                Arc::new(StubProbe {
+                    result: Err("grpc unavailable".to_owned()),
+                }) as Arc<dyn ReadinessProbe>,
+            ),
+        ]);
+        let app = build_worker_probe_router(WorkerProbeState {
+            ready: Arc::new(AtomicBool::new(true)),
+            readiness: Arc::new(composite),
+            metrics_handle: recorder.handle(),
+            metrics_bearer_token: None,
+        });
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

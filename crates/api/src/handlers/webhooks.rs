@@ -727,12 +727,13 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<(IngestedEvent, serde_json::Value), ApiError>>,
 {
-    if let Some(dedup) =
-        begin_webhook_idempotency(state, trace_id, event_id, fingerprint, require_completion)
+    let lease_token =
+        match begin_webhook_idempotency(state, trace_id, event_id, fingerprint, require_completion)
             .await?
-    {
-        return Ok(dedup);
-    }
+        {
+            WebhookIdempotencyBegin::Replay(dedup) => return Ok(dedup),
+            WebhookIdempotencyBegin::Acquired { lease_token } => lease_token,
+        };
 
     // Check per-customer rate limit only for newly acquired events so duplicate LINE
     // retry storms are deduplicated without consuming budget or returning false drops.
@@ -744,7 +745,7 @@ where
         {
             Ok(()) => {}
             Err(RateLimitError::Limited { retry_after_secs }) => {
-                release_webhook_idempotency(state, trace_id, event_id).await;
+                release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
                 metrics::counter!("line_webhook_rate_limited_total").increment(1);
                 tracing::warn!(
                     trace_id,
@@ -756,7 +757,7 @@ where
                 return Ok(IngestedEvent::RateLimited);
             }
             Err(err @ RateLimitError::StoreUnavailable) => {
-                release_webhook_idempotency(state, trace_id, event_id).await;
+                release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
                 return Err(err.into_webhook_api_error(trace_id));
             }
         }
@@ -764,14 +765,20 @@ where
 
     match op().await {
         Ok((event, replay_body)) => {
-            complete_webhook_idempotency(state, trace_id, event_id, replay_body).await?;
+            complete_webhook_idempotency(state, trace_id, event_id, lease_token, replay_body)
+                .await?;
             Ok(event)
         }
         Err(err) => {
-            release_webhook_idempotency(state, trace_id, event_id).await;
+            release_webhook_idempotency(state, trace_id, event_id, lease_token).await;
             Err(err)
         }
     }
+}
+
+enum WebhookIdempotencyBegin {
+    Replay(IngestedEvent),
+    Acquired { lease_token: Uuid },
 }
 
 async fn begin_webhook_idempotency(
@@ -780,7 +787,7 @@ async fn begin_webhook_idempotency(
     event_id: &str,
     fingerprint: &str,
     require_completion: bool,
-) -> Result<Option<IngestedEvent>, ApiError> {
+) -> Result<WebhookIdempotencyBegin, ApiError> {
     match state
         .idempotency
         .begin(
@@ -791,20 +798,22 @@ async fn begin_webhook_idempotency(
         )
         .await
     {
-        Ok(IdempotencyBeginResult::Replay { response_body, .. }) => {
-            Ok(Some(parse_replay_event(&response_body)))
-        }
+        Ok(IdempotencyBeginResult::Replay { response_body, .. }) => Ok(
+            WebhookIdempotencyBegin::Replay(parse_replay_event(&response_body)),
+        ),
         // The simulator retains its existing response for concurrent submissions.
-        Err(domain::DomainError::IdempotencyInProgress { .. }) if !require_completion => {
-            Ok(Some(IngestedEvent::Deduplicated {
+        Err(domain::DomainError::IdempotencyInProgress { .. }) if !require_completion => Ok(
+            WebhookIdempotencyBegin::Replay(IngestedEvent::Deduplicated {
                 workflow_id: None,
                 attachment_id: None,
-            }))
-        }
+            }),
+        ),
         Err(domain::DomainError::IdempotencyInProgress { .. }) => {
             Err(webhook_retry_error(trace_id))
         }
-        Ok(IdempotencyBeginResult::Acquired) => Ok(None),
+        Ok(IdempotencyBeginResult::Acquired { lease_token }) => {
+            Ok(WebhookIdempotencyBegin::Acquired { lease_token })
+        }
         Err(err) => Err(ApiError::from(err).with_trace_id(trace_id)),
     }
 }
@@ -813,6 +822,7 @@ async fn complete_webhook_idempotency(
     state: &AppState,
     trace_id: &str,
     event_id: &str,
+    lease_token: Uuid,
     body: serde_json::Value,
 ) -> Result<(), ApiError> {
     if let Err(err) = state
@@ -820,6 +830,7 @@ async fn complete_webhook_idempotency(
         .complete(
             LINE_WEBHOOK_SCOPE,
             event_id,
+            lease_token,
             200,
             body,
             WEBHOOK_COMPLETED_TTL_SECS,
@@ -842,10 +853,15 @@ fn webhook_retry_error(trace_id: &str) -> ApiError {
     .with_trace_id(trace_id)
 }
 
-async fn release_webhook_idempotency(state: &AppState, trace_id: &str, event_id: &str) {
+async fn release_webhook_idempotency(
+    state: &AppState,
+    trace_id: &str,
+    event_id: &str,
+    lease_token: Uuid,
+) {
     if let Err(rel_err) = state
         .idempotency
-        .release(LINE_WEBHOOK_SCOPE, event_id)
+        .release(LINE_WEBHOOK_SCOPE, event_id, lease_token)
         .await
     {
         tracing::warn!(event_id, trace_id, error = %rel_err, "failed to release webhook idempotency key");

@@ -545,10 +545,10 @@ fn validate_notification_outbox(cfg: &NotificationOutboxConfig) -> Result<(), Co
             reason: "must be between 1 and 500".to_owned(),
         });
     }
-    if !(15..=3_600).contains(&cfg.lease_secs) {
+    if !(30..=3_600).contains(&cfg.lease_secs) {
         return Err(ConfigError::InvalidValue {
             key: "NOTIFICATION_OUTBOX_LEASE_SECS",
-            reason: "must be between 15 and 3600".to_owned(),
+            reason: "must be between 30 and 3600".to_owned(),
         });
     }
     if !(1..=3_600).contains(&cfg.base_backoff_secs) {

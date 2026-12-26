@@ -216,10 +216,12 @@ async fn in_memory_idempotency_store_enforces_lock_mismatch_and_replay() {
     let hash_a = sha256_hex(br#"{"amount":1000}"#);
     let hash_b = sha256_hex(br#"{"amount":2000}"#);
 
-    assert_eq!(
-        store.begin("refund", "key-1", &hash_a, 300).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+    let IdempotencyBeginResult::Acquired {
+        lease_token: key1_lease,
+    } = store.begin("refund", "key-1", &hash_a, 300).await.unwrap()
+    else {
+        panic!("expected Acquired");
+    };
 
     // Concurrent in-flight request rejected
     assert!(matches!(
@@ -235,7 +237,14 @@ async fn in_memory_idempotency_store_enforces_lock_mismatch_and_replay() {
 
     // Complete -> replay cached response
     store
-        .complete("refund", "key-1", 200, json!({"refunded": true}), 300)
+        .complete(
+            "refund",
+            "key-1",
+            key1_lease,
+            200,
+            json!({"refunded": true}),
+            300,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -247,16 +256,21 @@ async fn in_memory_idempotency_store_enforces_lock_mismatch_and_replay() {
     );
 
     // Release allows fresh acquisition
-    store.release("refund", "key-2").await.unwrap();
-    assert_eq!(
+    store
+        .release("refund", "key-2", Uuid::now_v7())
+        .await
+        .unwrap();
+    let IdempotencyBeginResult::Acquired {
+        lease_token: key2_lease,
+    } = store.begin("refund", "key-2", &hash_b, 300).await.unwrap()
+    else {
+        panic!("expected Acquired");
+    };
+    store.release("refund", "key-2", key2_lease).await.unwrap();
+    assert!(matches!(
         store.begin("refund", "key-2", &hash_b, 300).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
-    store.release("refund", "key-2").await.unwrap();
-    assert_eq!(
-        store.begin("refund", "key-2", &hash_b, 300).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
 }
 
 #[tokio::test]
@@ -492,31 +506,31 @@ async fn in_memory_idempotency_ttl_expiry_and_scope_isolation() {
     let hash_a = sha256_hex(b"payload-a");
     let hash_b = sha256_hex(b"payload-b");
 
-    assert_eq!(
+    assert!(matches!(
         store.begin("scope-a", "k1", &hash_a, 0).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
     // Expired entry allows fresh acquisition even with a different payload hash
-    assert_eq!(
+    assert!(matches!(
         store.begin("scope-a", "k1", &hash_b, 300).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
 
     // Scope isolation: same key in different scopes are independent
-    assert_eq!(
+    assert!(matches!(
         store
             .begin("scope-a", "k-shared", &hash_a, 300)
             .await
             .unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
-    assert_eq!(
+        IdempotencyBeginResult::Acquired { .. }
+    ));
+    assert!(matches!(
         store
             .begin("scope-b", "k-shared", &hash_b, 300)
             .await
             .unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
 }
 
 #[tokio::test]
@@ -525,21 +539,24 @@ async fn idempotency_expired_in_progress_lease_allows_reacquire_and_complete_ext
     let hash = sha256_hex(br#"{"event":"evt-crash"}"#);
 
     // Simulate a crashed worker whose short InProgress lease expired immediately.
-    assert_eq!(
+    assert!(matches!(
         store.begin("webhook", "evt-crash", &hash, 0).await.unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
-    assert_eq!(
-        store
-            .begin("webhook", "evt-crash", &hash, 60)
-            .await
-            .unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
+    let IdempotencyBeginResult::Acquired {
+        lease_token: crash_lease,
+    } = store
+        .begin("webhook", "evt-crash", &hash, 60)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Acquired");
+    };
     store
         .complete(
             "webhook",
             "evt-crash",
+            crash_lease,
             200,
             json!({"workflow_id": "wf-1"}),
             86_400,
@@ -558,17 +575,20 @@ async fn idempotency_expired_in_progress_lease_allows_reacquire_and_complete_ext
     );
 
     // Completing a key acquired with an expired lease promotes expires_at to the full TTL.
-    assert_eq!(
-        store
-            .begin("webhook", "evt-promote", &hash, 0)
-            .await
-            .unwrap(),
-        IdempotencyBeginResult::Acquired
-    );
+    let IdempotencyBeginResult::Acquired {
+        lease_token: promote_lease,
+    } = store
+        .begin("webhook", "evt-promote", &hash, 0)
+        .await
+        .unwrap()
+    else {
+        panic!("expected Acquired");
+    };
     store
         .complete(
             "webhook",
             "evt-promote",
+            promote_lease,
             200,
             json!({"workflow_id": "wf-2"}),
             86_400,
@@ -2064,6 +2084,110 @@ async fn windowed_audit_verifier_resumes_across_shards_with_hmac_and_detects_tam
         verify_audit_log_window_with_key(&repo, 5, 5, 2, Some(&wrong_key)).await,
         Err(DomainError::TamperDetected { audit_id: 6, .. })
     ));
+
+    // Per-shard window verification validates shard 0 cleanly without cross-shard interference.
+    let shard_0 = verify_audit_shard_window_with_key(&repo, 0, 0, 10, 2, Some(&key))
+        .await
+        .unwrap();
+    assert!(shard_0.checked_entries >= 1);
+    assert!(!shard_0.has_more);
+    assert!(matches!(
+        verify_audit_shard_window_with_key(&repo, 0, 0, 10, 2, Some(&wrong_key)).await,
+        Err(DomainError::TamperDetected { .. })
+    ));
+
+    // Streaming verification walks every shard independently and validates all 10 rows.
+    let streamed = verify_audit_log_stream_with_key(&repo, 2, Some(&key))
+        .await
+        .unwrap();
+    assert_eq!(streamed, 10);
+}
+
+#[tokio::test]
+async fn outbox_service_uses_distinct_lease_owner_per_claim_on_same_worker() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use domain::{
+        NewNotificationOutbox, NotificationChannel, NotificationEventKind,
+        NotificationOutboxRepository,
+    };
+
+    struct BlockingLineNotifier {
+        release: tokio::sync::Notify,
+        first_started: tokio::sync::Notify,
+        first_call: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl LineNotifier for BlockingLineNotifier {
+        async fn reply_text(&self, _reply_token: &str, _text: &str) -> Result<(), DomainError> {
+            Err(DomainError::Infrastructure("no reply".to_owned()))
+        }
+
+        async fn push_text(&self, _customer_line_id: &str, _text: &str) -> Result<(), DomainError> {
+            if self.first_call.swap(false, Ordering::SeqCst) {
+                self.first_started.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
+        }
+    }
+
+    let outbox = InMemoryNotificationOutboxRepository::new();
+    let audit_logs = InMemoryAuditLogRepository::new();
+    let notifier = Arc::new(BlockingLineNotifier {
+        release: tokio::sync::Notify::new(),
+        first_started: tokio::sync::Notify::new(),
+        first_call: AtomicBool::new(true),
+    });
+    let cfg = NotificationOutboxConfig {
+        lease_secs: 1,
+        ..NotificationOutboxConfig::default()
+    };
+    let svc = NotificationOutboxService::new(
+        Arc::new(outbox.clone()),
+        notifier.clone(),
+        Arc::new(audit_logs),
+        "worker-same-id",
+        cfg,
+    );
+    let (entry, _) = outbox
+        .enqueue_idempotent(NewNotificationOutbox {
+            dedupe_key: "outbox-lease-fence-1".to_owned(),
+            case_id: None,
+            workflow_id: None,
+            trace_id: "trace-fence".to_owned(),
+            channel: NotificationChannel::Line,
+            event_kind: NotificationEventKind::WorkflowUpdate,
+            recipient_id: "U-FENCE".to_owned(),
+            message: "hello".to_owned(),
+            max_attempts: 3,
+            next_attempt_at: Utc::now() - Duration::seconds(1),
+        })
+        .await
+        .unwrap();
+
+    // First attempt claims with worker-same-id:<uuid1> and pauses inside LINE delivery.
+    let first_fut = {
+        let svc = svc.clone();
+        let id = entry.id;
+        tokio::spawn(async move { svc.deliver_now(id, None).await })
+    };
+    notifier.first_started.notified().await;
+
+    // Wait past the 1s in-memory lease floor so the same service instance can re-claim
+    // with a distinct per-claim lease token and complete delivery.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    let second = svc.deliver_now(entry.id, None).await.unwrap();
+    assert!(matches!(second, DeliveryAttemptResult::Sent(_)));
+
+    // First attempt resumes with its stale lease token; mark_sent must be rejected as Conflict.
+    notifier.release.notify_one();
+    let first_res = first_fut.await.unwrap();
+    assert!(matches!(first_res, Err(DomainError::Conflict(_))));
 }
 
 #[test]

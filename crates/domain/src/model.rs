@@ -560,6 +560,7 @@ pub struct IdempotencyRecord {
     pub status: IdempotencyStatus,
     pub response_status: Option<i16>,
     pub response_body: Option<serde_json::Value>,
+    pub lease_token: Option<Uuid>,
     pub expires_at: DateTime<Utc>,
 }
 

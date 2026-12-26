@@ -24,7 +24,7 @@ groups:
       - alert: LlmCallErrorRateHigh
         expr: |
           (
-            sum(rate(llm_calls_total{outcome=~"error|timeout|model_not_found"}[5m]))
+            sum(rate(llm_calls_total{outcome=~"error|timeout|model_not_found|auth_error"}[5m]))
             /
             clamp_min(sum(rate(llm_calls_total[5m])), 1e-6)
           ) > 0.10
@@ -35,6 +35,24 @@ groups:
         annotations:
           summary: "LLM call error/timeout rate exceeds 10%"
           description: "Combined LLM error and timeout rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+
+      - alert: LlmProviderAuthError
+        expr: sum by (provider, model) (increase(llm_provider_auth_errors_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "LLM provider authentication failed (HTTP 401/403)"
+          description: "Provider={{ $labels.provider }} model={{ $labels.model }} rejected credentials {{ $value }} time(s) in 5m. Rotate or verify API keys immediately."
+
+      - alert: LlmToolLoopExhausted
+        expr: sum by (provider) (increase(llm_tool_loop_exhausted_total[15m])) >= 3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LLM tool loop repeatedly exhausted without final decision"
+          description: "Provider={{ $labels.provider }} exhausted max tool turns {{ $value }} time(s) in 15m."
 
       - alert: LlmCallLatencyHighP95
         expr: |

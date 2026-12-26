@@ -25,7 +25,10 @@ use tokio::{net::TcpListener, sync::watch};
 use tracing::{error, info, warn};
 use workflows::{RefundActivities, RefundWorkflow, connect_temporal_client};
 
-use probes::{PgReadinessProbe, WorkerProbeState, build_worker_probe_router};
+use probes::{
+    CompositeReadinessProbe, PgReadinessProbe, ReadinessProbe, TemporalReadinessProbe,
+    WorkerProbeState, build_worker_probe_router,
+};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -48,6 +51,7 @@ async fn main() -> anyhow::Result<()> {
     let client = connect_temporal_client(&config.temporal_target_url, &config.temporal_namespace)
         .await
         .context("failed to connect worker to Temporal")?;
+    let probe_client = client.clone();
 
     let worker_options = WorkerOptions::new(&config.temporal_task_queue)
         .graceful_shutdown_period(Duration::from_secs(25))
@@ -60,13 +64,15 @@ async fn main() -> anyhow::Result<()> {
         .context("failed to create Temporal Worker")?;
 
     let ready = Arc::new(AtomicBool::new(false));
+    let (bg_shutdown_tx, bg_shutdown_rx) = watch::channel(false);
     let (probe_shutdown_tx, probe_shutdown_rx) = watch::channel(false);
     let (relay_task, audit_monitor_task) =
-        spawn_background_tasks(&config, &db, &activities, &probe_shutdown_rx);
+        spawn_background_tasks(&config, &db, &activities, &bg_shutdown_rx);
     let probe_task = spawn_probe_server(
         config.worker_metrics_bind_addr.as_deref(),
         Arc::clone(&ready),
         db,
+        probe_client,
         metrics_handle,
         config.metrics_bearer_token.clone(),
         probe_shutdown_rx,
@@ -75,15 +81,17 @@ async fn main() -> anyhow::Result<()> {
 
     let shutdown = worker.shutdown_handle();
     let ready_for_signal = Arc::clone(&ready);
+    let bg_shutdown_for_signal = bg_shutdown_tx.clone();
     tokio::spawn(async move {
         if let Err(err) = wait_for_shutdown_signal().await {
             error!(error = %err, "failed to listen for shutdown signal");
             return;
         }
         info!("shutdown signal received, initiating graceful Temporal worker shutdown");
-        // Mark not_ready immediately so orchestrators stop routing traffic while in-flight
-        // activities drain; keep /metrics alive until worker.run() finishes.
+        // Mark not_ready immediately and stop background loops from claiming new work
+        // in parallel with Temporal draining; keep /metrics alive until worker.run() finishes.
         ready_for_signal.store(false, Ordering::Release);
+        let _ = bg_shutdown_for_signal.send(true);
         shutdown();
     });
 
@@ -108,33 +116,48 @@ async fn main() -> anyhow::Result<()> {
         .context("Temporal worker exited with error");
 
     ready.store(false, Ordering::Release);
+    let _ = bg_shutdown_tx.send(true);
     let _ = probe_shutdown_tx.send(true);
-    let shutdown_timeout = Duration::from_secs(10);
-    if let Some(handle) = relay_task
-        && tokio::time::timeout(shutdown_timeout, handle)
-            .await
-            .is_err()
-    {
-        warn!("notification outbox relay task did not shut down within 10s");
-    }
-    if let Some(handle) = audit_monitor_task
-        && tokio::time::timeout(shutdown_timeout, handle)
-            .await
-            .is_err()
-    {
-        warn!("audit chain monitor task did not shut down within 10s");
-    }
-    if let Some(handle) = probe_task
-        && tokio::time::timeout(shutdown_timeout, handle)
-            .await
-            .is_err()
-    {
-        warn!("worker probe HTTP server task did not shut down within 10s");
-    }
+    await_shutdown_tasks(
+        relay_task,
+        audit_monitor_task,
+        probe_task,
+        Duration::from_secs(10),
+    )
+    .await;
 
     run_res?;
     info!("refund-worker shut down cleanly");
     Ok(())
+}
+
+async fn await_shutdown_task(
+    name: &'static str,
+    handle: Option<tokio::task::JoinHandle<()>>,
+    timeout: Duration,
+) {
+    if let Some(handle) = handle
+        && tokio::time::timeout(timeout, handle).await.is_err()
+    {
+        warn!(
+            task = name,
+            timeout_secs = timeout.as_secs(),
+            "worker task did not shut down within timeout"
+        );
+    }
+}
+
+async fn await_shutdown_tasks(
+    relay_task: Option<tokio::task::JoinHandle<()>>,
+    audit_monitor_task: Option<tokio::task::JoinHandle<()>>,
+    probe_task: Option<tokio::task::JoinHandle<()>>,
+    timeout: Duration,
+) {
+    tokio::join!(
+        await_shutdown_task("notification_outbox_relay", relay_task, timeout),
+        await_shutdown_task("audit_chain_monitor", audit_monitor_task, timeout),
+        await_shutdown_task("worker_probe_server", probe_task, timeout),
+    );
 }
 
 type BackgroundTasks = (
@@ -200,6 +223,7 @@ async fn spawn_probe_server(
     bind_addr: Option<&str>,
     ready: Arc<AtomicBool>,
     db: DatabaseConnection,
+    temporal_client: temporalio_client::Client,
     metrics_handle: PrometheusHandle,
     metrics_bearer_token: Option<secrecy::SecretString>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -212,9 +236,19 @@ async fn spawn_probe_server(
     let listener = TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind worker probe listener on {addr}"))?;
+    let readiness = CompositeReadinessProbe::new([
+        (
+            "postgres",
+            Arc::new(PgReadinessProbe::single(db)) as Arc<dyn ReadinessProbe>,
+        ),
+        (
+            "temporal",
+            Arc::new(TemporalReadinessProbe::new(temporal_client)) as Arc<dyn ReadinessProbe>,
+        ),
+    ]);
     let app = build_worker_probe_router(WorkerProbeState {
         ready,
-        readiness: Arc::new(PgReadinessProbe::single(db)),
+        readiness: Arc::new(readiness),
         metrics_handle,
         metrics_bearer_token,
     });

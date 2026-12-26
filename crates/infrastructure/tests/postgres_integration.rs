@@ -208,16 +208,17 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
     let h1 = sha256_hex(b"payload-1");
     let h2 = sha256_hex(b"payload-2");
 
-    assert_eq!(
-        idem_store.begin(scope, &key, &h1, 300).await?,
-        IdempotencyBeginResult::Acquired
-    );
+    let IdempotencyBeginResult::Acquired { lease_token } =
+        idem_store.begin(scope, &key, &h1, 300).await?
+    else {
+        return Err("expected Acquired".into());
+    };
     assert!(matches!(
         idem_store.begin(scope, &key, &h2, 300).await,
         Err(DomainError::IdempotencyPayloadMismatch { .. })
     ));
     idem_store
-        .complete(scope, &key, 200, json!({"ok": true}), 300)
+        .complete(scope, &key, lease_token, 200, json!({"ok": true}), 300)
         .await?;
     assert_eq!(
         idem_store.begin(scope, &key, &h1, 300).await?,
@@ -243,7 +244,7 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
     let mut in_progress_count = 0usize;
     for handle in handles {
         match handle.await? {
-            Ok(IdempotencyBeginResult::Acquired) => acquired_count += 1,
+            Ok(IdempotencyBeginResult::Acquired { .. }) => acquired_count += 1,
             Err(DomainError::IdempotencyInProgress { .. }) => in_progress_count += 1,
             other => {
                 return Err(format!("unexpected concurrent idempotency outcome: {other:?}").into());
@@ -256,14 +257,14 @@ async fn verify_idempotency_and_race(db: &DatabaseConnection) -> TestResult {
     // Expired idempotency key GC removes expired entries without touching live ones.
     let exp_key = format!("exp-{}", Uuid::new_v4());
     let live_key = format!("live-{}", Uuid::new_v4());
-    assert_eq!(
+    assert!(matches!(
         idem_store.begin("it-gc", &exp_key, &h1, 0).await?,
-        IdempotencyBeginResult::Acquired
-    );
-    assert_eq!(
+        IdempotencyBeginResult::Acquired { .. }
+    ));
+    assert!(matches!(
         idem_store.begin("it-gc", &live_key, &h1, 600).await?,
-        IdempotencyBeginResult::Acquired
-    );
+        IdempotencyBeginResult::Acquired { .. }
+    ));
     let purged = idem_store
         .purge_expired(Utc::now() + Duration::seconds(1), 100)
         .await?;
@@ -282,22 +283,41 @@ async fn verify_idempotency_lease_recovery(
 ) -> TestResult {
     // Expired InProgress lease allows retry recovery, and complete promotes expires_at to full TTL.
     let crash_key = format!("crash-{}", Uuid::new_v4());
-    assert_eq!(
-        idem_store
-            .begin("it-lease", &crash_key, request_hash, 0)
-            .await?,
-        IdempotencyBeginResult::Acquired
-    );
-    assert_eq!(
-        idem_store
-            .begin("it-lease", &crash_key, request_hash, 60)
-            .await?,
-        IdempotencyBeginResult::Acquired
-    );
+    let IdempotencyBeginResult::Acquired {
+        lease_token: stale_lease,
+    } = idem_store
+        .begin("it-lease", &crash_key, request_hash, 0)
+        .await?
+    else {
+        return Err("expected Acquired for stale caller".into());
+    };
+    let IdempotencyBeginResult::Acquired {
+        lease_token: fresh_lease,
+    } = idem_store
+        .begin("it-lease", &crash_key, request_hash, 60)
+        .await?
+    else {
+        return Err("expected Acquired for fresh caller".into());
+    };
+    assert_ne!(stale_lease, fresh_lease);
+    idem_store
+        .release("it-lease", &crash_key, stale_lease)
+        .await?;
     idem_store
         .complete(
             "it-lease",
             &crash_key,
+            stale_lease,
+            500,
+            json!({"stale": true}),
+            86_400,
+        )
+        .await?;
+    idem_store
+        .complete(
+            "it-lease",
+            &crash_key,
+            fresh_lease,
             200,
             json!({"recovered": true}),
             86_400,
@@ -314,16 +334,19 @@ async fn verify_idempotency_lease_recovery(
     );
 
     let promote_key = format!("promote-{}", Uuid::new_v4());
-    assert_eq!(
-        idem_store
-            .begin("it-lease", &promote_key, request_hash, 0)
-            .await?,
-        IdempotencyBeginResult::Acquired
-    );
+    let IdempotencyBeginResult::Acquired {
+        lease_token: promote_lease,
+    } = idem_store
+        .begin("it-lease", &promote_key, request_hash, 0)
+        .await?
+    else {
+        return Err("expected Acquired for promote".into());
+    };
     idem_store
         .complete(
             "it-lease",
             &promote_key,
+            promote_lease,
             200,
             json!({"promoted": true}),
             86_400,

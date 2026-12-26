@@ -66,6 +66,32 @@ impl ReadinessProbe for PgReadinessProbe {
     }
 }
 
+/// Aggregates multiple named [`ReadinessProbe`] checks concurrently.
+#[derive(Clone)]
+pub struct CompositeReadinessProbe {
+    probes: Vec<(&'static str, Arc<dyn ReadinessProbe>)>,
+}
+
+impl CompositeReadinessProbe {
+    /// Constructs a composite probe running all supplied probes concurrently.
+    pub fn new(probes: impl IntoIterator<Item = (&'static str, Arc<dyn ReadinessProbe>)>) -> Self {
+        Self {
+            probes: probes.into_iter().collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl ReadinessProbe for CompositeReadinessProbe {
+    async fn check(&self) -> Result<(), String> {
+        let checks = self.probes.iter().map(|(name, probe)| async move {
+            probe.check().await.map_err(|err| format!("{name}: {err}"))
+        });
+        let _ = futures::future::try_join_all(checks).await?;
+        Ok(())
+    }
+}
+
 /// Controllable in-memory [`ReadinessProbe`] for contract and unit tests.
 #[derive(Debug, Default, Clone)]
 pub struct StubReadinessProbe {
@@ -97,5 +123,28 @@ impl ReadinessProbe for StubReadinessProbe {
             Some(msg) => Err(msg.to_owned()),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn composite_readiness_probe_aggregates_all_checks() {
+        let db = StubReadinessProbe::ok();
+        let temporal = StubReadinessProbe::ok();
+        let composite = CompositeReadinessProbe::new([
+            ("postgres", Arc::new(db.clone()) as Arc<dyn ReadinessProbe>),
+            (
+                "temporal",
+                Arc::new(temporal.clone()) as Arc<dyn ReadinessProbe>,
+            ),
+        ]);
+        assert!(composite.check().await.is_ok());
+
+        temporal.set_error(Some("connection refused".to_owned()));
+        let err = composite.check().await.unwrap_err();
+        assert!(err.contains("temporal") && err.contains("connection refused"));
     }
 }

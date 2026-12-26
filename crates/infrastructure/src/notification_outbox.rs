@@ -70,6 +70,19 @@ pub fn line_retry_key_for_notification(notification_id: Uuid) -> String {
     Uuid::from_bytes(bytes).hyphenated().to_string()
 }
 
+/// Derives a deterministic RFC 4122 `UUIDv4` string suitable for LINE's `X-Line-Retry-Key`
+/// header from an arbitrary stable seed (such as a workflow/activity identifier).
+pub fn line_retry_key_from_seed(seed: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let digest = Sha256::digest(seed.as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).hyphenated().to_string()
+}
+
 /// Computes bounded exponential retry backoff in seconds for the given failed `attempt_count`.
 ///
 /// `attempt_count == 1` returns `base_secs`, doubling each attempt up to `max_secs`.
@@ -147,6 +160,10 @@ impl NotificationOutboxService {
         .await
     }
 
+    fn next_lease_owner(&self) -> String {
+        format!("{}:{}", self.worker_id, Uuid::now_v7())
+    }
+
     async fn deliver_by_id_inner(
         &self,
         id: Uuid,
@@ -155,11 +172,12 @@ impl NotificationOutboxService {
         fallback: Option<NotificationOutboxEntry>,
     ) -> Result<DeliveryAttemptResult, DomainError> {
         let now = Utc::now();
+        let lease_owner = self.next_lease_owner();
         let Some(claimed) = self
             .repo
             .claim_by_id_for_immediate_delivery(
                 id,
-                &self.worker_id,
+                &lease_owner,
                 now,
                 self.config.lease_secs,
                 updated_message,
@@ -179,7 +197,8 @@ impl NotificationOutboxService {
             });
         };
 
-        self.deliver_claimed(claimed, reply_token).await
+        self.deliver_claimed(claimed, &lease_owner, reply_token)
+            .await
     }
 
     /// Claims and processes one batch of due pending or lease-expired notifications
@@ -190,10 +209,11 @@ impl NotificationOutboxService {
         const OUTBOX_DELIVERY_CONCURRENCY: usize = 8;
 
         let now = Utc::now();
+        let lease_owner = self.next_lease_owner();
         let batch = self
             .repo
             .claim_due_batch(
-                &self.worker_id,
+                &lease_owner,
                 now,
                 self.config.lease_secs,
                 self.config.batch_size,
@@ -205,6 +225,7 @@ impl NotificationOutboxService {
             ..OutboxBatchSummary::default()
         };
 
+        let lease_owner_ref = lease_owner.as_str();
         let outcomes = futures::stream::iter(batch)
             .map(|entry| async move {
                 if entry.locked_until.is_some_and(|until| until <= Utc::now()) {
@@ -215,7 +236,7 @@ impl NotificationOutboxService {
                     );
                     return None;
                 }
-                Some(self.deliver_claimed(entry, None).await)
+                Some(self.deliver_claimed(entry, lease_owner_ref, None).await)
             })
             .buffer_unordered(OUTBOX_DELIVERY_CONCURRENCY)
             .collect::<Vec<_>>()
@@ -333,6 +354,7 @@ impl NotificationOutboxService {
     async fn deliver_claimed(
         &self,
         entry: NotificationOutboxEntry,
+        lease_owner: &str,
         reply_token: Option<&str>,
     ) -> Result<DeliveryAttemptResult, DomainError> {
         let send_res = self.send_via_line(&entry, reply_token).await;
@@ -341,7 +363,7 @@ impl NotificationOutboxService {
                 let sent_at = Utc::now();
                 let updated = self
                     .repo
-                    .mark_sent(entry.id, &self.worker_id, delivered_via, sent_at)
+                    .mark_sent(entry.id, lease_owner, delivered_via, sent_at)
                     .await?;
                 metrics::counter!(
                     "notification_outbox_deliveries_total",
@@ -380,7 +402,7 @@ impl NotificationOutboxService {
                     .repo
                     .mark_attempt_failed(
                         entry.id,
-                        &self.worker_id,
+                        lease_owner,
                         &sanitized,
                         next_attempt_at,
                         permanent,

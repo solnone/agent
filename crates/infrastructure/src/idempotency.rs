@@ -17,6 +17,7 @@ use sea_orm::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::entities::idempotency_keys;
 
@@ -56,6 +57,7 @@ impl IdempotencyStore for PgIdempotencyStore {
         for _attempt in 0..2 {
             let now = Utc::now();
             let expires_at = expires_after(now, lease_secs);
+            let lease_token = Uuid::now_v7();
             let tx = self.db.begin().await.map_err(|err| {
                 DomainError::Infrastructure(format!("idempotency tx begin failed: {err}"))
             })?;
@@ -64,8 +66,8 @@ impl IdempotencyStore for PgIdempotencyStore {
                 .query_one_raw(Statement::from_sql_and_values(
                     DbBackend::Postgres,
                     "INSERT INTO idempotency_keys \
-                     (scope, idempotency_key, request_hash, status, response_status, response_body, expires_at) \
-                     VALUES ($1, $2, $3, $4, NULL, NULL, $5) \
+                     (scope, idempotency_key, request_hash, status, response_status, response_body, lease_token, expires_at) \
+                     VALUES ($1, $2, $3, $4, NULL, NULL, $5, $6) \
                      ON CONFLICT (scope, idempotency_key) DO NOTHING \
                      RETURNING scope",
                     [
@@ -73,6 +75,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                         key.into(),
                         request_hash.into(),
                         IdempotencyStatus::InProgress.as_str().into(),
+                        lease_token.into(),
                         expires_at.into(),
                     ],
                 ))
@@ -85,7 +88,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                 tx.commit().await.map_err(|err| {
                     DomainError::Infrastructure(format!("idempotency commit failed: {err}"))
                 })?;
-                return Ok(IdempotencyBeginResult::Acquired);
+                return Ok(IdempotencyBeginResult::Acquired { lease_token });
             }
 
             let existing = idempotency_keys::Entity::find_by_id((scope.to_owned(), key.to_owned()))
@@ -110,6 +113,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                     status: Set(IdempotencyStatus::InProgress.as_str().to_owned()),
                     response_status: Set(None),
                     response_body: Set(None),
+                    lease_token: Set(Some(lease_token)),
                     expires_at: Set(expires_at),
                 };
                 active.update(&tx).await.map_err(|err| {
@@ -118,7 +122,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                 tx.commit().await.map_err(|err| {
                     DomainError::Infrastructure(format!("idempotency commit failed: {err}"))
                 })?;
-                return Ok(IdempotencyBeginResult::Acquired);
+                return Ok(IdempotencyBeginResult::Acquired { lease_token });
             }
 
             if row.request_hash != request_hash {
@@ -159,6 +163,7 @@ impl IdempotencyStore for PgIdempotencyStore {
         &self,
         scope: &str,
         key: &str,
+        lease_token: Uuid,
         response_status: i16,
         response_body: Value,
         ttl_secs: i64,
@@ -168,8 +173,8 @@ impl IdempotencyStore for PgIdempotencyStore {
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "UPDATE idempotency_keys \
-                 SET status = $3, response_status = $4, response_body = $5, expires_at = $6 \
-                 WHERE scope = $1 AND idempotency_key = $2 AND status = $7",
+                 SET status = $3, response_status = $4, response_body = $5, expires_at = $6, lease_token = NULL \
+                 WHERE scope = $1 AND idempotency_key = $2 AND status = $7 AND lease_token = $8",
                 [
                     scope.into(),
                     key.into(),
@@ -178,6 +183,7 @@ impl IdempotencyStore for PgIdempotencyStore {
                     response_body.into(),
                     expires_at.into(),
                     IdempotencyStatus::InProgress.as_str().into(),
+                    lease_token.into(),
                 ],
             ))
             .await
@@ -187,16 +193,17 @@ impl IdempotencyStore for PgIdempotencyStore {
         Ok(())
     }
 
-    async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError> {
+    async fn release(&self, scope: &str, key: &str, lease_token: Uuid) -> Result<(), DomainError> {
         self.db
             .execute_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
                 "DELETE FROM idempotency_keys \
-                 WHERE scope = $1 AND idempotency_key = $2 AND status = $3",
+                 WHERE scope = $1 AND idempotency_key = $2 AND status = $3 AND lease_token = $4",
                 [
                     scope.into(),
                     key.into(),
                     IdempotencyStatus::InProgress.as_str().into(),
+                    lease_token.into(),
                 ],
             ))
             .await
@@ -286,6 +293,7 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
             };
         }
 
+        let lease_token = Uuid::now_v7();
         guard.insert(
             map_key,
             IdempotencyRecord {
@@ -295,16 +303,18 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
                 status: IdempotencyStatus::InProgress,
                 response_status: None,
                 response_body: None,
+                lease_token: Some(lease_token),
                 expires_at: now + Duration::seconds(lease_secs),
             },
         );
-        Ok(IdempotencyBeginResult::Acquired)
+        Ok(IdempotencyBeginResult::Acquired { lease_token })
     }
 
     async fn complete(
         &self,
         scope: &str,
         key: &str,
+        lease_token: Uuid,
         response_status: i16,
         response_body: Value,
         ttl_secs: i64,
@@ -314,24 +324,25 @@ impl IdempotencyStore for InMemoryIdempotencyStore {
         })?;
         if let Some(entry) = guard.get_mut(&(scope.to_owned(), key.to_owned()))
             && entry.status == IdempotencyStatus::InProgress
+            && entry.lease_token == Some(lease_token)
         {
             entry.status = IdempotencyStatus::Completed;
             entry.response_status = Some(response_status);
             entry.response_body = Some(response_body);
+            entry.lease_token = None;
             entry.expires_at = Utc::now() + Duration::seconds(ttl_secs);
         }
         Ok(())
     }
 
-    async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError> {
+    async fn release(&self, scope: &str, key: &str, lease_token: Uuid) -> Result<(), DomainError> {
         let mut guard = self.inner.lock().map_err(|err| {
             DomainError::Infrastructure(format!("idempotency mutex poisoned: {err}"))
         })?;
         let map_key = (scope.to_owned(), key.to_owned());
-        if guard
-            .get(&map_key)
-            .is_some_and(|entry| entry.status == IdempotencyStatus::InProgress)
-        {
+        if guard.get(&map_key).is_some_and(|entry| {
+            entry.status == IdempotencyStatus::InProgress && entry.lease_token == Some(lease_token)
+        }) {
             guard.remove(&map_key);
         }
         Ok(())
@@ -369,19 +380,20 @@ mod tests {
     #[tokio::test]
     async fn completed_idempotency_entry_is_fenced_from_late_release_or_overwrite() {
         let store = InMemoryIdempotencyStore::new();
-        assert_eq!(
-            store.begin("scope", "k1", "hash-1", 60).await.unwrap(),
-            IdempotencyBeginResult::Acquired
-        );
+        let IdempotencyBeginResult::Acquired { lease_token } =
+            store.begin("scope", "k1", "hash-1", 60).await.unwrap()
+        else {
+            panic!("expected Acquired");
+        };
         store
-            .complete("scope", "k1", 200, json!({"ok": true}), 300)
+            .complete("scope", "k1", lease_token, 200, json!({"ok": true}), 300)
             .await
             .unwrap();
 
         // Late release and late complete must not mutate or remove the COMPLETED record.
-        store.release("scope", "k1").await.unwrap();
+        store.release("scope", "k1", lease_token).await.unwrap();
         store
-            .complete("scope", "k1", 500, json!({"bad": true}), 300)
+            .complete("scope", "k1", lease_token, 500, json!({"bad": true}), 300)
             .await
             .unwrap();
 
@@ -390,6 +402,48 @@ mod tests {
             IdempotencyBeginResult::Replay {
                 response_status: 200,
                 response_body: json!({"ok": true}),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_in_progress_lease_fences_stale_release_and_complete() {
+        let store = InMemoryIdempotencyStore::new();
+        let IdempotencyBeginResult::Acquired {
+            lease_token: lease_a,
+        } = store.begin("scope", "k-race", "hash-a", 0).await.unwrap()
+        else {
+            panic!("expected Acquired for A");
+        };
+        let IdempotencyBeginResult::Acquired {
+            lease_token: lease_b,
+        } = store.begin("scope", "k-race", "hash-b", 60).await.unwrap()
+        else {
+            panic!("expected Acquired for B");
+        };
+        assert_ne!(lease_a, lease_b);
+
+        // Stale caller A attempting release or complete must not affect caller B's lease.
+        store.release("scope", "k-race", lease_a).await.unwrap();
+        store
+            .complete("scope", "k-race", lease_a, 200, json!({"owner": "A"}), 300)
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.begin("scope", "k-race", "hash-b", 60).await,
+            Err(DomainError::IdempotencyInProgress { .. })
+        ));
+
+        // Caller B completes successfully with its own fencing token.
+        store
+            .complete("scope", "k-race", lease_b, 200, json!({"owner": "B"}), 300)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.begin("scope", "k-race", "hash-b", 60).await.unwrap(),
+            IdempotencyBeginResult::Replay {
+                response_status: 200,
+                response_body: json!({"owner": "B"}),
             }
         );
     }

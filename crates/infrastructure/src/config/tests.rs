@@ -1173,7 +1173,7 @@ fn notification_outbox_config_rejects_out_of_range_values() {
     for (key, bad) in [
         ("NOTIFICATION_OUTBOX_POLL_INTERVAL_SECS", "0"),
         ("NOTIFICATION_OUTBOX_BATCH_SIZE", "501"),
-        ("NOTIFICATION_OUTBOX_LEASE_SECS", "14"),
+        ("NOTIFICATION_OUTBOX_LEASE_SECS", "29"),
         ("NOTIFICATION_OUTBOX_MAX_ATTEMPTS", "0"),
         ("NOTIFICATION_OUTBOX_RETENTION_DAYS", "0"),
         ("ORPHAN_ATTACHMENT_RETENTION_DAYS", "366"),

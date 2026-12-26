@@ -66,8 +66,9 @@ pub enum GatewayError {
 /// Result of attempting to acquire an idempotency slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdempotencyBeginResult {
-    /// Caller owns the in-progress lock and must either `complete` or `release` it.
-    Acquired,
+    /// Caller owns the in-progress lock fenced by `lease_token` and must either
+    /// `complete` or `release` it using that token.
+    Acquired { lease_token: Uuid },
     /// Request with matching key and payload hash already completed; replay cached response.
     Replay {
         response_status: i16,
@@ -448,17 +449,20 @@ pub trait IdempotencyStore: Send + Sync {
         lease_secs: i64,
     ) -> Result<IdempotencyBeginResult, DomainError>;
 
-    /// Marks `(scope, key)` as `Completed` and promotes its expiration to `ttl_secs` from now.
+    /// Marks `(scope, key)` as `Completed` if `lease_token` still owns the `InProgress` slot,
+    /// promoting its expiration to `ttl_secs` from now.
     async fn complete(
         &self,
         scope: &str,
         key: &str,
+        lease_token: Uuid,
         response_status: i16,
         response_body: serde_json::Value,
         ttl_secs: i64,
     ) -> Result<(), DomainError>;
 
-    async fn release(&self, scope: &str, key: &str) -> Result<(), DomainError>;
+    /// Releases `(scope, key)` if `lease_token` still owns the `InProgress` slot.
+    async fn release(&self, scope: &str, key: &str, lease_token: Uuid) -> Result<(), DomainError>;
 
     /// Deletes up to `batch_limit` expired idempotency entries (`expires_at <= now`).
     async fn purge_expired(&self, now: DateTime<Utc>, batch_limit: u64)

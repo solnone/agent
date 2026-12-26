@@ -725,17 +725,21 @@ async fn line_webhook_recovers_from_expired_in_progress_idempotency_lease() {
             .unwrap()
     };
 
-    ctx.idempotency
+    let domain::IdempotencyBeginResult::Acquired { lease_token } = ctx
+        .idempotency
         .begin("line:webhook", event_id, &fingerprint, 60)
         .await
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected Acquired");
+    };
     let pending = router.clone().oneshot(request()).await.unwrap();
     assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(ctx.workflow_dispatcher.line_messages().len(), 0);
 
     // Model expiry without waiting for the lease timeout.
     ctx.idempotency
-        .release("line:webhook", event_id)
+        .release("line:webhook", event_id, lease_token)
         .await
         .unwrap();
     ctx.idempotency

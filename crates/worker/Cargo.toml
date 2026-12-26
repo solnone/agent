@@ -21,6 +21,7 @@ sea-orm.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+temporalio-client.workspace = true
 temporalio-sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true
