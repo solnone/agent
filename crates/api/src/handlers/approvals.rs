@@ -21,7 +21,8 @@ use uuid::Uuid;
 use crate::{
     error::{ApiError, ErrorEnvelope},
     handlers::common::{
-        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, append_audit_logged, load_case,
+        APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, MAX_REVIEW_NOTE_CHARS, append_audit_logged,
+        load_case, paginate_params, validate_bounded_text,
     },
     idempotency_guard::{extract_optional_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -119,11 +120,12 @@ pub async fn list_pending_approvals(
 ) -> Result<Json<Vec<ApprovalTaskDto>>, ApiError> {
     require_role(&user, APPROVAL_QUEUE_ROLES, &trace_id)?;
 
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_APPROVAL_PAGE_LIMIT)
-        .clamp(1, MAX_APPROVAL_PAGE_LIMIT);
-    let offset = query.offset.unwrap_or(0);
+    let (limit, offset) = paginate_params(
+        query.limit,
+        query.offset,
+        DEFAULT_APPROVAL_PAGE_LIMIT,
+        MAX_APPROVAL_PAGE_LIMIT,
+    );
 
     let tasks = state
         .approvals
@@ -280,6 +282,14 @@ async fn process_approval_decision(
     task_id: Uuid,
     req: &ApprovalDecisionRequest,
 ) -> Result<ApprovalTaskDto, ApiError> {
+    let note = validate_bounded_text(
+        req.note.as_deref(),
+        "note",
+        MAX_REVIEW_NOTE_CHARS,
+        false,
+        trace_id,
+    )?;
+
     let task = state
         .approvals
         .find_by_id(task_id)
@@ -305,14 +315,14 @@ async fn process_approval_decision(
             task.id,
             user.sub,
             req.decision,
-            req.note.as_deref(),
+            note.as_deref(),
         )
         .await
         .map_err(|err| ApiError::from(err).with_trace_id(trace_id))?;
 
     let updated = match state
         .approvals
-        .record_decision(task.id, user.sub, req.decision, req.note.clone())
+        .record_decision(task.id, user.sub, req.decision, note.clone())
         .await
     {
         Ok(saved) => saved,
@@ -355,7 +365,7 @@ async fn process_approval_decision(
                 "case_id": case.id,
                 "decision": req.decision.as_str(),
                 "role": user.role.as_str(),
-                "note": req.note,
+                "note": note,
             }),
         },
     )

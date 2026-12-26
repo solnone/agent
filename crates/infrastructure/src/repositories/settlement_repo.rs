@@ -3,8 +3,9 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use domain::{
-    DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome, Order,
-    RefundCase, RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTxStatus,
+    DomainError, ManualResolutionKind, ManualResolveCaseCommand, ManualResolveCaseOutcome,
+    NewAuditLog, NewNotificationOutbox, NotificationOutboxEntry, Order, RefundCase,
+    RefundCaseStatus, RefundSettlementRepository, RefundTransaction, RefundTxStatus,
     ReserveRefundCommand, SettleRefundCommand, SettleRefundOutcome, TransitionRefundTxCommand,
     TransitionRefundTxOutcome,
 };
@@ -57,6 +58,31 @@ impl PgRefundSettlementRepository {
     pub fn with_audit_hmac_key(mut self, audit_hmac_key: Option<SecretString>) -> Self {
         self.audit_hmac_key = audit_hmac_key;
         self
+    }
+
+    /// Enqueues durable notification outbox entries strictly BEFORE acquiring the audit
+    /// advisory lock to preserve the global lock order:
+    /// `refund_cases` -> `refund_transactions` -> `orders` -> `notification_outbox` -> audit lock.
+    async fn finalize_tx_side_effects(
+        &self,
+        db_tx: &DatabaseTransaction,
+        outbox_notification: Option<NewNotificationOutbox>,
+        audit_entry: Option<NewAuditLog>,
+    ) -> Result<Option<NotificationOutboxEntry>, DomainError> {
+        let outbox_entry = match outbox_notification {
+            Some(notif) => Some(enqueue_outbox_in_tx(db_tx, notif).await?.0),
+            None => None,
+        };
+        if let Some(entry) = audit_entry {
+            append_audit_in_tx(
+                db_tx,
+                self.audit_shard_count,
+                self.audit_hmac_key.as_ref(),
+                entry,
+            )
+            .await?;
+        }
+        Ok(outbox_entry)
     }
 }
 
@@ -169,25 +195,9 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         let final_case =
             persist_settlement_case_status_in_tx(&db_tx, domain_case, next_case_status).await?;
 
-        // Enqueue durable notification inside the same DB transaction strictly BEFORE
-        // acquiring the audit advisory lock to preserve global lock ordering:
-        // refund_cases -> refund_transactions -> orders -> notification_outbox -> audit lock.
-        let outbox_notification = match cmd.outbox_notification {
-            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
-            None => None,
-        };
-
-        // Acquire the audit advisory lock strictly AFTER row locks on tx, case, and order
-        // to preserve a consistent global lock order and prevent deadlocks.
-        if let Some(audit_entry) = cmd.audit_entry {
-            append_audit_in_tx(
-                &db_tx,
-                self.audit_shard_count,
-                self.audit_hmac_key.as_ref(),
-                audit_entry,
-            )
+        let outbox_notification = self
+            .finalize_tx_side_effects(&db_tx, cmd.outbox_notification, cmd.audit_entry)
             .await?;
-        }
 
         db_tx.commit().await.map_err(|err| {
             DomainError::Infrastructure(format!("settlement tx commit failed: {err}"))
@@ -221,21 +231,9 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
         let updated_case =
             update_case_status_in_tx(&db_tx, domain_case, cmd.next_case_status).await?;
 
-        let outbox_notification = match cmd.outbox_notification {
-            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
-            None => None,
-        };
-
-        // Acquire the audit advisory lock strictly AFTER row locks on tx and case.
-        if let Some(audit_entry) = cmd.audit_entry {
-            append_audit_in_tx(
-                &db_tx,
-                self.audit_shard_count,
-                self.audit_hmac_key.as_ref(),
-                audit_entry,
-            )
+        let outbox_notification = self
+            .finalize_tx_side_effects(&db_tx, cmd.outbox_notification, cmd.audit_entry)
             .await?;
-        }
 
         db_tx.commit().await.map_err(|err| {
             DomainError::Infrastructure(format!("transition tx commit failed: {err}"))
@@ -299,20 +297,9 @@ impl RefundSettlementRepository for PgRefundSettlementRepository {
 
         let final_case = persist_case_status_in_tx(&db_tx, domain_case, next_status).await?;
 
-        let outbox_notification = match cmd.outbox_notification {
-            Some(notif) => Some(enqueue_outbox_in_tx(&db_tx, notif).await?.0),
-            None => None,
-        };
-
-        if let Some(audit_entry) = cmd.audit_entry {
-            append_audit_in_tx(
-                &db_tx,
-                self.audit_shard_count,
-                self.audit_hmac_key.as_ref(),
-                audit_entry,
-            )
+        let outbox_notification = self
+            .finalize_tx_side_effects(&db_tx, cmd.outbox_notification, cmd.audit_entry)
             .await?;
-        }
 
         db_tx.commit().await.map_err(|err| {
             DomainError::Infrastructure(format!("manual resolve tx commit failed: {err}"))

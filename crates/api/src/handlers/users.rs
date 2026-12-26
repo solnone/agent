@@ -20,6 +20,7 @@ use crate::{
     error::ApiError,
     handlers::common::{
         ADMIN_ONLY_ROLES, actor_type_for_role, append_audit_logged, hash_password_blocking,
+        paginate_params,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -120,11 +121,12 @@ pub async fn list_users(
 ) -> Result<Json<Vec<UserDto>>, ApiError> {
     require_role(&actor, ADMIN_ONLY_ROLES, &trace_id)?;
 
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_USER_PAGE_LIMIT)
-        .clamp(1, MAX_USER_PAGE_LIMIT);
-    let offset = query.offset.unwrap_or(0);
+    let (limit, offset) = paginate_params(
+        query.limit,
+        query.offset,
+        DEFAULT_USER_PAGE_LIMIT,
+        MAX_USER_PAGE_LIMIT,
+    );
 
     let users = state
         .users

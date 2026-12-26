@@ -19,7 +19,7 @@ use crate::{
     error::ApiError,
     handlers::common::{
         APPROVAL_DECISION_ROLES, APPROVAL_QUEUE_ROLES, ORDER_READ_ROLES, append_audit_logged,
-        load_case,
+        load_case, paginate_params,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -118,11 +118,12 @@ pub async fn list_notifications(
         .transpose()
         .map_err(|err| ApiError::from(err).with_trace_id(&trace_id))?;
 
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_NOTIFICATION_LIST_LIMIT)
-        .clamp(1, MAX_NOTIFICATION_LIST_LIMIT);
-    let offset = query.offset.unwrap_or(0);
+    let (limit, offset) = paginate_params(
+        query.limit,
+        query.offset,
+        DEFAULT_NOTIFICATION_LIST_LIMIT,
+        MAX_NOTIFICATION_LIST_LIMIT,
+    );
 
     let items = state
         .notification_outbox

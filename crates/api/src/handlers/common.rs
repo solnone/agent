@@ -114,10 +114,82 @@ pub async fn append_audit_logged(state: &AppState, entry: NewAuditLog) {
     }
 }
 
+pub const MAX_LIST_OFFSET: u64 = 100_000;
+
+pub const MAX_REVIEW_NOTE_CHARS: usize = 500;
+
+/// Normalizes `(limit, offset)` query parameters with a consistent upper bound on `offset`
+/// to prevent PostgreSQL `BIGINT` overflow and unbounded offset scans.
+pub fn paginate_params(
+    limit: Option<u64>,
+    offset: Option<u64>,
+    default_limit: u64,
+    max_limit: u64,
+) -> (u64, u64) {
+    let clamped_limit = limit.unwrap_or(default_limit).clamp(1, max_limit.max(1));
+    let clamped_offset = offset.unwrap_or(0).min(MAX_LIST_OFFSET);
+    (clamped_limit, clamped_offset)
+}
+
+/// Trims an optional text field, enforcing presence when `required` and a Unicode character cap.
+pub fn validate_bounded_text(
+    raw: Option<&str>,
+    field: &str,
+    max_chars: usize,
+    required: bool,
+    trace_id: &str,
+) -> Result<Option<String>, ApiError> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(val) = trimmed else {
+        if required {
+            return Err(
+                ApiError::bad_request(format!("{field} is required")).with_trace_id(trace_id)
+            );
+        }
+        return Ok(None);
+    };
+    if val.chars().count() > max_chars {
+        return Err(ApiError::bad_request(format!(
+            "{field} must not exceed {max_chars} characters"
+        ))
+        .with_trace_id(trace_id));
+    }
+    Ok(Some(val.to_owned()))
+}
+
 pub async fn hash_password_blocking(password: SecretString) -> Result<String, DomainError> {
     tokio::task::spawn_blocking(move || PasswordService::hash_password(&password))
         .await
         .map_err(|err| {
             DomainError::Infrastructure(format!("password hashing task failed: {err}"))
         })?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paginate_params_clamps_limit_and_bounds_offset() {
+        assert_eq!(paginate_params(None, None, 100, 500), (100, 0));
+        assert_eq!(
+            paginate_params(Some(0), Some(u64::MAX), 100, 500),
+            (1, MAX_LIST_OFFSET)
+        );
+        assert_eq!(paginate_params(Some(999), Some(25), 100, 500), (500, 25));
+    }
+
+    #[test]
+    fn validate_bounded_text_trims_and_enforces_required_and_max_chars() {
+        assert_eq!(
+            validate_bounded_text(Some("   "), "note", 5, false, "t1").unwrap(),
+            None
+        );
+        assert!(validate_bounded_text(Some("   "), "note", 5, true, "t1").is_err());
+        assert_eq!(
+            validate_bounded_text(Some("  ok  "), "note", 5, true, "t1").unwrap(),
+            Some("ok".to_owned())
+        );
+        assert!(validate_bounded_text(Some("123456"), "note", 5, false, "t1").is_err());
+    }
 }

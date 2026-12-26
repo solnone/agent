@@ -265,56 +265,51 @@ where
     }
 }
 
-pub(super) fn parse_i64_env<F>(get: &F, key: &'static str, default: i64) -> Result<i64, ConfigError>
+fn parse_parsed_env<T, F>(
+    get: &F,
+    key: &'static str,
+    default: T,
+    type_label: &str,
+) -> Result<T, ConfigError>
 where
+    T: std::str::FromStr,
     F: Fn(&str) -> Option<String>,
 {
     match env_non_empty(get, key) {
         None => Ok(default),
-        Some(raw) => raw.parse::<i64>().map_err(|_| ConfigError::InvalidValue {
+        Some(raw) => raw.parse::<T>().map_err(|_| ConfigError::InvalidValue {
             key,
-            reason: format!("invalid integer '{raw}'"),
+            reason: format!("invalid {type_label} '{raw}'"),
         }),
     }
+}
+
+pub(super) fn parse_i64_env<F>(get: &F, key: &'static str, default: i64) -> Result<i64, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    parse_parsed_env(get, key, default, "integer")
 }
 
 pub(super) fn parse_u32_env<F>(get: &F, key: &'static str, default: u32) -> Result<u32, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    match env_non_empty(get, key) {
-        None => Ok(default),
-        Some(raw) => raw.parse::<u32>().map_err(|_| ConfigError::InvalidValue {
-            key,
-            reason: format!("invalid unsigned integer '{raw}'"),
-        }),
-    }
+    parse_parsed_env(get, key, default, "unsigned integer")
 }
 
 pub(super) fn parse_u16_env<F>(get: &F, key: &'static str, default: u16) -> Result<u16, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    match env_non_empty(get, key) {
-        None => Ok(default),
-        Some(raw) => raw.parse::<u16>().map_err(|_| ConfigError::InvalidValue {
-            key,
-            reason: format!("invalid unsigned integer '{raw}'"),
-        }),
-    }
+    parse_parsed_env(get, key, default, "unsigned integer")
 }
 
 pub(super) fn parse_u64_env<F>(get: &F, key: &'static str, default: u64) -> Result<u64, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    match env_non_empty(get, key) {
-        None => Ok(default),
-        Some(raw) => raw.parse::<u64>().map_err(|_| ConfigError::InvalidValue {
-            key,
-            reason: format!("invalid unsigned integer '{raw}'"),
-        }),
-    }
+    parse_parsed_env(get, key, default, "unsigned integer")
 }
 
 pub(super) fn parse_optional_u64_env<F>(
@@ -344,13 +339,7 @@ pub(super) fn parse_usize_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    match env_non_empty(get, key) {
-        None => Ok(default),
-        Some(raw) => raw.parse::<usize>().map_err(|_| ConfigError::InvalidValue {
-            key,
-            reason: format!("invalid unsigned integer '{raw}'"),
-        }),
-    }
+    parse_parsed_env(get, key, default, "unsigned integer")
 }
 
 pub(super) fn parse_db_pool_config<F>(get: &F) -> Result<DatabasePoolConfig, ConfigError>
@@ -630,13 +619,8 @@ pub(super) fn parse_otel_config<F>(get: &F) -> Result<OtelConfig, ConfigError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    let sample_ratio = match env_non_empty(get, "OTEL_TRACE_SAMPLE_RATIO") {
-        None => 1.0,
-        Some(raw) => raw.parse::<f64>().map_err(|_| ConfigError::InvalidValue {
-            key: "OTEL_TRACE_SAMPLE_RATIO",
-            reason: format!("invalid floating-point number '{raw}'"),
-        })?,
-    };
+    let sample_ratio =
+        parse_parsed_env(get, "OTEL_TRACE_SAMPLE_RATIO", 1.0, "floating-point number")?;
     Ok(OtelConfig {
         otlp_endpoint: env_non_empty(get, "OTEL_EXPORTER_OTLP_ENDPOINT"),
         service_name: env_non_empty(get, "OTEL_SERVICE_NAME"),

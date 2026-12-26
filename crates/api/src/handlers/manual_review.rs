@@ -23,7 +23,9 @@ use crate::{
     error::{ApiError, ErrorEnvelope},
     handlers::{
         cases_audit::RefundCaseDto,
-        common::{MANUAL_RESOLUTION_ROLES, load_case},
+        common::{
+            MANUAL_RESOLUTION_ROLES, MAX_REVIEW_NOTE_CHARS, load_case, validate_bounded_text,
+        },
     },
     idempotency_guard::{extract_required_idempotency_key, run_idempotent},
     middleware::{AuthenticatedUser, TraceId, require_role},
@@ -32,7 +34,6 @@ use crate::{
 
 const MANUAL_RESOLUTION_SCOPE: &str = "api:case:manual_resolution";
 const MAX_MANUAL_REFERENCE_CHARS: usize = 128;
-const MAX_MANUAL_NOTE_CHARS: usize = 500;
 
 /// Request payload for resolving a `FailedManualReview` case manually.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -61,32 +62,6 @@ struct ValidatedManualRequest {
     notify_customer: bool,
 }
 
-fn validate_optional_bounded(
-    raw: Option<&str>,
-    field: &str,
-    max_chars: usize,
-    required: bool,
-    trace_id: &str,
-) -> Result<Option<String>, ApiError> {
-    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
-    let Some(val) = trimmed else {
-        if required {
-            return Err(
-                ApiError::bad_request(format!("{field} is required for this resolution"))
-                    .with_trace_id(trace_id),
-            );
-        }
-        return Ok(None);
-    };
-    if val.chars().count() > max_chars {
-        return Err(ApiError::bad_request(format!(
-            "{field} must not exceed {max_chars} characters"
-        ))
-        .with_trace_id(trace_id));
-    }
-    Ok(Some(val.to_owned()))
-}
-
 fn validate_manual_request(
     req: &ManualResolveCaseRequest,
     trace_id: &str,
@@ -95,17 +70,17 @@ fn validate_manual_request(
         ManualResolutionKind::MarkRefunded => (true, false),
         ManualResolutionKind::CloseRejected => (false, true),
     };
-    let manual_reference = validate_optional_bounded(
+    let manual_reference = validate_bounded_text(
         req.manual_reference.as_deref(),
         "manual_reference",
         MAX_MANUAL_REFERENCE_CHARS,
         ref_required,
         trace_id,
     )?;
-    let note = validate_optional_bounded(
+    let note = validate_bounded_text(
         req.note.as_deref(),
         "note",
-        MAX_MANUAL_NOTE_CHARS,
+        MAX_REVIEW_NOTE_CHARS,
         note_required,
         trace_id,
     )?;

@@ -2,7 +2,10 @@
 //! and deterministic offline `MockRefundAgent` exercising the exact same read-only tools.
 
 mod audit;
+mod factory;
 mod fallback;
+mod finalization;
+mod tool_loop;
 mod usage;
 
 #[cfg(test)]
@@ -15,16 +18,13 @@ use std::{
 
 use async_trait::async_trait;
 use domain::{AuditLogRepository, OrderRepository, RefundCaseRepository, RefundPolicyConfig};
-use infrastructure::{AppConfig, DEFAULT_LLM_CALL_TIMEOUT_SECS, LlmProviderKind};
+use infrastructure::DEFAULT_LLM_CALL_TIMEOUT_SECS;
 use rig_core::{
-    completion::{
-        CompletionRequest, Message,
-        message::{AssistantContent, ToolCall, ToolResultContent, UserContent},
-    },
+    completion::{CompletionRequest, Message, message::ToolCall},
     driver::DynModel,
     operation::Completion,
     providers::{gemini, openai},
-    tool::{Tool, tool_definition},
+    tool::tool_definition,
 };
 use secrecy::{ExposeSecret, SecretString};
 use tracing::{error, info, warn};
@@ -43,6 +43,7 @@ use crate::{
 };
 
 pub use crate::mock_agent::MockRefundAgent;
+pub use factory::build_refund_agent;
 pub use fallback::FallbackRefundAgent;
 pub use usage::LlmUsageSummary;
 
@@ -51,120 +52,29 @@ pub(crate) use audit::{
     finalize_analysis, record_analysis_audit,
 };
 
+use finalization::{
+    FINALIZE_INSTRUCTION, build_finalization_messages, finalization_preamble,
+    parse_decision_or_clarify, try_parse_decision,
+};
+use tool_loop::execute_turn_tool_calls;
 use usage::{
     LlmUsageAccumulator, effective_total_tokens, has_token_counts, record_call_usage_metrics,
 };
+
+#[cfg(test)]
+use infrastructure::{AppConfig, LlmProviderKind};
+#[cfg(test)]
+use rig_core::{
+    completion::message::{ToolResultContent, UserContent},
+    tool::Tool,
+};
+#[cfg(test)]
+use tool_loop::execute_read_only_calls;
 
 const MAX_TOOL_TURNS: usize = 4;
 pub(super) const MAX_TOTAL_ANALYSIS_BUDGET_SECS: u64 = 150;
 pub(super) const PRIMARY_FAILOVER_BUDGET_SECS: u64 = 75;
 const RIG_ACTOR_ID: &str = "rig-refund-agent";
-const FINALIZE_PREAMBLE_SUFFIX: &str = "\n\nFINALIZATION MODE:\n- Do NOT invoke any tools.\n- Convert the conversation and summarized tool findings into ONLY a valid JSON object matching the provided schema.";
-const FINALIZE_INSTRUCTION: &str = "Convert the conversation and tool findings into a JSON object matching {\"decision\": <RefundIntentDecision>}.";
-
-fn finalization_preamble() -> String {
-    format!("{SYSTEM_PREAMBLE}{FINALIZE_PREAMBLE_SUFFIX}")
-}
-
-fn render_user_message_text(content: &[UserContent]) -> String {
-    let mut parts = Vec::with_capacity(content.len());
-    for item in content {
-        match item {
-            UserContent::Text(t) => parts.push(t.text.clone()),
-            UserContent::ToolResult(tr) => {
-                let body = tr
-                    .content
-                    .iter()
-                    .map(|c| {
-                        c.as_text().map_or_else(
-                            || serde_json::to_string(c).unwrap_or_default(),
-                            str::to_owned,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                parts.push(format!("[tool_result {}] {body}", tr.name.as_str()));
-            }
-            other => {
-                if let Ok(json) = serde_json::to_string(other) {
-                    parts.push(json);
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn render_assistant_message_text(content: &[AssistantContent]) -> String {
-    let mut parts = Vec::with_capacity(content.len());
-    for item in content {
-        match item {
-            AssistantContent::Text(t) => parts.push(t.text.clone()),
-            AssistantContent::ToolCall(tc) => {
-                parts.push(format!(
-                    "[tool_call {}] {}",
-                    tc.function.name.as_str(),
-                    tc.function.arguments_value()
-                ));
-            }
-            other => {
-                if let Ok(json) = serde_json::to_string(other) {
-                    parts.push(json);
-                }
-            }
-        }
-    }
-    parts.join("\n")
-}
-
-fn build_finalization_messages(messages: &[Message], instruction: &str) -> (Vec<Message>, Message) {
-    let mut turns: Vec<(bool, String)> = Vec::new();
-    for msg in messages {
-        let (is_user, text) = match msg {
-            Message::User { content } => (true, render_user_message_text(content)),
-            Message::Assistant(assistant) => {
-                (false, render_assistant_message_text(&assistant.content))
-            }
-            Message::System { content } => (true, content.clone()),
-        };
-        if text.trim().is_empty() {
-            continue;
-        }
-        if turns.is_empty() && !is_user {
-            continue;
-        }
-        if let Some((last_is_user, last_text)) = turns.last_mut()
-            && *last_is_user == is_user
-        {
-            last_text.push('\n');
-            last_text.push_str(&text);
-        } else {
-            turns.push((is_user, text));
-        }
-    }
-
-    if let Some((true, last_text)) = turns.last_mut() {
-        last_text.push('\n');
-        last_text.push_str(instruction);
-    } else {
-        turns.push((true, instruction.to_owned()));
-    }
-
-    let mut plain_messages: Vec<Message> = turns
-        .into_iter()
-        .map(|(is_user, text)| {
-            if is_user {
-                Message::user(text)
-            } else {
-                Message::assistant(text)
-            }
-        })
-        .collect();
-    let prompt = plain_messages
-        .pop()
-        .unwrap_or_else(|| Message::user(instruction));
-    (plain_messages, prompt)
-}
 
 struct ModelMetadata {
     provider: &'static str,
@@ -852,271 +762,4 @@ impl RigRefundAgent {
             .await;
         Ok((decision, usage.finish()))
     }
-}
-
-async fn execute_turn_tool_calls(
-    lookup_tool: &LookupOrderTool,
-    policy_tool: &CheckRefundPolicyTool,
-    decision_tool: &SubmitRefundDecisionTool,
-    calls: &[ToolCall],
-) -> Result<(Vec<UserContent>, Option<RefundIntentDecision>), AgentError> {
-    let mut read_calls = Vec::new();
-    let mut decision_calls = Vec::new();
-    for call in calls {
-        if call.function.name.as_str() == SubmitRefundDecisionTool::NAME {
-            decision_calls.push(call);
-        } else {
-            read_calls.push(call.clone());
-        }
-    }
-
-    let mut results = execute_read_only_calls(lookup_tool, policy_tool, &read_calls).await?;
-    let mut accepted = None;
-
-    if !read_calls.is_empty() && !decision_calls.is_empty() {
-        for call in decision_calls {
-            results.push(UserContent::tool_result(
-                call.id.clone(),
-                call.function.name.clone(),
-                vec![ToolResultContent::json(serde_json::json!({
-                    "error": "cannot call submit_refund_decision in the same turn as read-only tools; review the tool results first and submit your decision on the next turn"
-                }))],
-            ));
-        }
-        return Ok((results, None));
-    }
-
-    if decision_calls.len() > 1 {
-        for call in decision_calls {
-            results.push(UserContent::tool_result(
-                call.id.clone(),
-                call.function.name.clone(),
-                vec![ToolResultContent::json(serde_json::json!({
-                    "error": "submit_refund_decision must be called only once per turn"
-                }))],
-            ));
-        }
-        return Ok((results, None));
-    }
-
-    if let Some(call) = decision_calls.first() {
-        match decision_tool.parse_checked(call.function.arguments_value()) {
-            Ok(decision) => {
-                accepted = Some(decision);
-                results.push(UserContent::tool_result(
-                    call.id.clone(),
-                    call.function.name.clone(),
-                    vec![ToolResultContent::json(
-                        serde_json::json!({ "accepted": true }),
-                    )],
-                ));
-            }
-            Err(err_msg) => {
-                results.push(UserContent::tool_result(
-                    call.id.clone(),
-                    call.function.name.clone(),
-                    vec![ToolResultContent::json(
-                        serde_json::json!({ "error": err_msg }),
-                    )],
-                ));
-            }
-        }
-    }
-    Ok((results, accepted))
-}
-
-async fn execute_read_only_calls(
-    lookup_tool: &LookupOrderTool,
-    policy_tool: &CheckRefundPolicyTool,
-    calls: &[ToolCall],
-) -> Result<Vec<UserContent>, AgentError> {
-    let futures = calls.iter().map(|call| async move {
-        let name = call.function.name.as_str();
-        let args_val = call.function.arguments_value();
-        let payload = match name {
-            LookupOrderTool::NAME => lookup_tool.execute_checked(args_val).await?,
-            CheckRefundPolicyTool::NAME => policy_tool.execute_checked(args_val).await?,
-            unknown => {
-                serde_json::json!({ "error": format!("tool '{unknown}' is not permitted") })
-            }
-        };
-
-        Ok::<UserContent, AgentError>(UserContent::tool_result(
-            call.id.clone(),
-            call.function.name.clone(),
-            vec![ToolResultContent::json(payload)],
-        ))
-    });
-
-    futures::future::try_join_all(futures).await
-}
-
-fn parse_decision_slice(slice: &str) -> Option<RefundIntentDecision> {
-    if let Ok(env) = serde_json::from_str::<RefundIntentEnvelope>(slice) {
-        return Some(env.decision);
-    }
-    serde_json::from_str::<RefundIntentDecision>(slice).ok()
-}
-
-fn try_parse_decision(raw_text: &str) -> Option<RefundIntentDecision> {
-    let trimmed = raw_text.trim();
-    if let Some(parsed) = parse_decision_slice(trimmed) {
-        return Some(parsed);
-    }
-    // Scan balanced JSON objects so prose containing unrelated braces does not defeat extraction.
-    let bytes = trimmed.as_bytes();
-    let mut start = 0usize;
-    while let Some(rel) = trimmed[start..].find('{') {
-        let obj_start = start + rel;
-        let mut depth = 0usize;
-        let mut in_string = false;
-        let mut escape = false;
-        for (idx, &b) in bytes[obj_start..].iter().enumerate() {
-            if in_string {
-                if escape {
-                    escape = false;
-                } else if b == b'\\' {
-                    escape = true;
-                } else if b == b'"' {
-                    in_string = false;
-                }
-                continue;
-            }
-            match b {
-                b'"' => in_string = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        let candidate = &trimmed[obj_start..=obj_start + idx];
-                        if let Some(parsed) = parse_decision_slice(candidate) {
-                            return Some(parsed);
-                        }
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        start = obj_start + 1;
-    }
-    None
-}
-
-fn parse_decision_or_clarify(raw_text: &str) -> RefundIntentDecision {
-    if let Some(parsed) = try_parse_decision(raw_text) {
-        return sanitize_agent_decision(parsed);
-    }
-    warn!("LLM returned non-JSON or invalid RefundIntentDecision; falling back to clarification");
-    RefundIntentDecision::NeedClarification {
-        missing_fields: vec!["order_no".to_owned(), "reason".to_owned()],
-        reply_text: "請提供您的訂單編號與退款原因，我來為您確認是否符合退款資格。".to_owned(),
-    }
-}
-
-fn apply_rig_tuning(agent: RigRefundAgent, config: &AppConfig) -> RigRefundAgent {
-    agent
-        .with_call_timeout(Duration::from_secs(config.llm_call_timeout_secs))
-        .with_max_tokens(config.llm_max_tokens)
-        .with_context_limits(config.llm_max_history_turns, config.llm_max_turn_chars)
-}
-
-fn build_provider_agent(
-    provider: LlmProviderKind,
-    config: &AppConfig,
-    orders: Arc<dyn OrderRepository>,
-    cases: Arc<dyn RefundCaseRepository>,
-    audit_logs: Arc<dyn AuditLogRepository>,
-    policy: RefundPolicyConfig,
-) -> Result<Arc<dyn RefundAgent>, AgentError> {
-    if config.app_env == infrastructure::AppEnvironment::Production
-        && provider == LlmProviderKind::Mock
-    {
-        return Err(AgentError::Configuration(
-            "mock LLM provider is forbidden in production".to_owned(),
-        ));
-    }
-    match provider {
-        LlmProviderKind::Mock => Ok(Arc::new(MockRefundAgent::new(
-            orders, cases, audit_logs, policy,
-        ))),
-        LlmProviderKind::OpenAi => {
-            let api_key = require_api_key(config.openai_api_key.as_ref(), "OPENAI_API_KEY")?;
-            let agent = RigRefundAgent::from_openai(
-                api_key,
-                &config.openai_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            );
-            Ok(Arc::new(apply_rig_tuning(agent, config)))
-        }
-        LlmProviderKind::Gemini => {
-            let api_key = require_api_key(config.gemini_api_key.as_ref(), "GEMINI_API_KEY")?;
-            let agent = RigRefundAgent::from_gemini(
-                api_key,
-                &config.gemini_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            );
-            Ok(Arc::new(apply_rig_tuning(agent, config)))
-        }
-        LlmProviderKind::Sidrune => {
-            let api_key = require_api_key(config.sidrune_api_key.as_ref(), "SIDRUNE_API_KEY")?;
-            let agent = RigRefundAgent::from_sidrune(
-                api_key,
-                &config.sidrune_base_url,
-                &config.sidrune_model,
-                orders,
-                cases,
-                audit_logs,
-                policy,
-            );
-            Ok(Arc::new(apply_rig_tuning(agent, config)))
-        }
-    }
-}
-
-/// Builds the configured `RefundAgent` implementation from `AppConfig`.
-pub fn build_refund_agent(
-    config: &AppConfig,
-    orders: Arc<dyn OrderRepository>,
-    cases: Arc<dyn RefundCaseRepository>,
-    audit_logs: Arc<dyn AuditLogRepository>,
-    policy: RefundPolicyConfig,
-) -> Result<Arc<dyn RefundAgent>, AgentError> {
-    let primary = build_provider_agent(
-        config.llm_provider,
-        config,
-        Arc::clone(&orders),
-        Arc::clone(&cases),
-        Arc::clone(&audit_logs),
-        policy.clone(),
-    )?;
-
-    let Some(fallback_kind) = config.llm_fallback_provider else {
-        return Ok(primary);
-    };
-    if fallback_kind == config.llm_provider {
-        return Err(AgentError::Configuration(
-            "LLM_FALLBACK_PROVIDER must differ from LLM_PROVIDER".to_owned(),
-        ));
-    }
-    let fallback = build_provider_agent(fallback_kind, config, orders, cases, audit_logs, policy)?;
-    Ok(Arc::new(FallbackRefundAgent::new(
-        primary,
-        fallback,
-        config.llm_provider.as_str(),
-        fallback_kind.as_str(),
-    )))
-}
-
-fn require_api_key<'a>(
-    key: Option<&'a SecretString>,
-    env_name: &str,
-) -> Result<&'a SecretString, AgentError> {
-    key.ok_or_else(|| AgentError::Configuration(format!("missing {env_name}")))
 }

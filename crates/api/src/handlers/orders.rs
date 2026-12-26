@@ -21,7 +21,7 @@ use crate::{
     error::ApiError,
     handlers::common::{
         ORDER_ELIGIBILITY_ROLES, ORDER_READ_ROLES, ORDER_WRITE_ROLES, actor_type_for_role,
-        append_audit_logged, load_order, parse_money,
+        append_audit_logged, load_order, paginate_params, parse_money,
     },
     middleware::{AuthenticatedUser, TraceId, require_role},
     state::AppState,
@@ -29,7 +29,6 @@ use crate::{
 
 const DEFAULT_ORDER_LIST_LIMIT: u64 = 100;
 const MAX_ORDER_LIST_LIMIT: u64 = 500;
-const MAX_ORDER_LIST_OFFSET: u64 = 100_000;
 
 /// Serialized order view returned by `POST /api/v1/orders`, `GET /api/v1/orders`, and `GET /api/v1/orders/{order_no}`.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -288,11 +287,12 @@ pub async fn list_orders(
     let customer_line_id =
         require_non_empty(&query.customer_line_id, "customer_line_id", &trace_id)?;
 
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_ORDER_LIST_LIMIT)
-        .clamp(1, MAX_ORDER_LIST_LIMIT);
-    let offset = query.offset.unwrap_or(0).min(MAX_ORDER_LIST_OFFSET);
+    let (limit, offset) = paginate_params(
+        query.limit,
+        query.offset,
+        DEFAULT_ORDER_LIST_LIMIT,
+        MAX_ORDER_LIST_LIMIT,
+    );
 
     let orders = state
         .orders
